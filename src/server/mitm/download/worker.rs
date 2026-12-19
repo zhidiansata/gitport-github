@@ -124,11 +124,13 @@ struct RobotState {
     dying: bool,
     t1_ms: u64,
     t2_ms: u64,
+    /// 起跑速度 B/ms：第一片（样本充足）测出的来源速度，全程用它，不被后续小片覆盖。
+    start_speed: f64,
     chans: Vec<ChanStat>,
 }
 
 impl RobotState {
-    /// 现算快照：速度取每条通道 last_meter 的鲁棒速率（样本不足记 0）。
+    /// 现算快照：速度直接取起跑速度（来源级），不受后续小片样本不足影响。
     fn report(&self) -> RobotReport {
         RobotReport {
             label: self.label.clone(),
@@ -145,11 +147,7 @@ impl RobotState {
                     state: c.state,
                     in_flight: c.in_flight,
                     spans: c.spans.clone(),
-                    speed: c
-                        .last_meter
-                        .as_ref()
-                        .map(|m| m.robust_rate().0)
-                        .unwrap_or(0.0),
+                    speed: self.start_speed,
                 })
                 .collect(),
         }
@@ -721,6 +719,13 @@ async fn download_span(
         if let Some(first_ms) = meter.first_frame_ms() {
             s.t2_ms = first_ms;
         }
+        // 起跑速度：第一片测得速度就记下，全程只写一次——后续小片样本不足不覆盖。
+        if s.start_speed == 0.0 {
+            let (rate, _) = meter.robust_rate();
+            if rate > 0.0 {
+                s.start_speed = rate;
+            }
+        }
         if let Some(c) = chan_mut(&mut s, chan_id) {
             c.in_flight = 0;
             c.last_meter = Some(meter);
@@ -765,6 +770,7 @@ async fn source_worker(
         dying: false,
         t1_ms: 0,
         t2_ms: 0,
+        start_speed: 0.0,
         chans: Vec::new(),
     }));
     // 被问就现查现回——不读任何共享表里的来源状态。
