@@ -68,17 +68,6 @@ impl Meter {
         let ms = (s[s.len() - 1].0 - s[0].0).as_secs_f64() * 1000.0;
         (if ms > 0.0 { total as f64 / ms } else { 0.0 }, 0.0)
     }
-
-    /// 自适应读帧预算：max(中位间隙×k, 下限)，封顶 cap；无节奏样本（TTFB 期）按 cap 给足耐心。
-    pub(crate) fn read_budget(&self, k: f64, floor: Duration, cap: Duration) -> Duration {
-        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        if s.len() < 2 {
-            return cap;
-        }
-        let mut g: Vec<Duration> = s.windows(2).map(|w| w[1].0 - w[0].0).collect();
-        g.sort();
-        g[g.len() / 2].mul_f64(k).clamp(floor, cap)
-    }
 }
 
 /// 开一条新的测速轴，拿全局轴号。
@@ -119,36 +108,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_budget_scales_with_rhythm_and_caps() {
-        let base = Instant::now();
-        let at = |ms_ago: u64| base - Duration::from_millis(ms_ago);
-        // 无样本（TTFB 期）→ 按 cap 给足耐心
-        let cold = Meter {
-            id: 96,
-            t0: base,
-            samples: Mutex::new(Vec::new()),
-            done: AtomicBool::new(false),
-        };
-        assert_eq!(
-            cold.read_budget(8.0, Duration::from_secs(2), Duration::from_secs(30)),
-            Duration::from_secs(30)
-        );
-        // 慢节奏 600ms → 600×8=4800ms（夹在下限 2s 与上限 30s 之间）
-        let slow = Meter {
-            id: 95,
-            t0: at(2400),
-            samples: Mutex::new(vec![
-                (at(2400), 100),
-                (at(1800), 100),
-                (at(1200), 100),
-                (at(600), 100),
-            ]),
-            done: AtomicBool::new(false),
-        };
-        assert_eq!(
-            slow.read_budget(8.0, Duration::from_secs(2), Duration::from_secs(30)),
-            Duration::from_millis(4800)
-        );
-    }
 }
