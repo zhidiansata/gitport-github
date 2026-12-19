@@ -1281,8 +1281,9 @@ async fn source_worker(
                 if cancel_streaming || s.dying {
                     break;
                 }
-                // 起跑 3s 到点：从第一条通道时间轴现算一次来源级速度，记下并对外说 ok。
-                // 只算一次；没样本（首片还没吐字节）就记 0，但照样说 ok，交给 TTFB 下架。
+                // 起跑 3s 到点：从第一条通道时间轴现算一次来源级速度。
+                // 速度>0 才记下并对外说 ok；速度=0 不发 ok——首帧3s/传输帧2s 的超时路径会把它下架，
+                // 它从"在场"消失后不阻塞其余来源收齐 ok。
                 if !s.speed_ready {
                     let due = s
                         .run_at
@@ -1295,10 +1296,12 @@ async fn source_worker(
                             .and_then(|c| c.last_meter.as_ref())
                             .map(|m| m.robust_rate().0)
                             .unwrap_or(0.0);
-                        s.speed = speed;
-                        s.speed_ready = true;
-                        drop(s);
-                        (log)(&format!("[就绪] {label} 起跑3s ok, 来源速度 {speed:.3} B/ms"));
+                        if speed > 0.0 {
+                            s.speed = speed;
+                            s.speed_ready = true;
+                            drop(s);
+                            (log)(&format!("[就绪] {label} 起跑3s ok, 来源速度 {speed:.3} B/ms"));
+                        }
                     }
                 }
             }
