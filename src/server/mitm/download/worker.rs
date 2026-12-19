@@ -54,6 +54,10 @@ struct ChanStat {
     in_flight: u64,
     /// 本通道手上的完整区间（当前在下的 + 排队待下），来源下架时原样回队。
     spans: Vec<Span>,
+    /// 本通道累计下过的字节（面板显示用）。
+    done: u64,
+    /// 本通道这轮被分配到的总字节（面板显示用，派片时累加）。
+    want: u64,
     /// 最近一片封板的时间轴；空闲也留着，被问速度时现算 robust_rate。
     /// 下一片开新轴替换，全局自增 id 区分。
     last_meter: Option<Arc<meter::Meter>>,
@@ -93,6 +97,9 @@ struct ChanReport {
     state: ChanState,
     in_flight: u64,
     spans: Vec<Span>,
+    /// 本通道累计下过 / 这轮分配到的字节（面板明细）。
+    done: u64,
+    want: u64,
     /// 实测速度 B/ms；样本 <2 记 0（速度未知）。
     speed: f64,
 }
@@ -101,6 +108,8 @@ struct ChanReport {
 #[derive(Clone)]
 struct RobotReport {
     label: String,
+    /// 面板稳定键（label0，直连不带 IP）——初始上板与后续更新用同一个键。
+    panel_key: String,
     alive: bool,
     dying: bool,
     done: u64,
@@ -118,6 +127,8 @@ impl RobotReport {
 /// 机器人自己攥着的状态——表里一份不留，被问才给快照。
 struct RobotState {
     label: String,
+    /// 面板稳定键（label0，直连不带 IP）。
+    panel_key: String,
     base_url: String,
     done: u64,
     alive: bool,
@@ -134,6 +145,7 @@ impl RobotState {
     fn report(&self) -> RobotReport {
         RobotReport {
             label: self.label.clone(),
+            panel_key: self.panel_key.clone(),
             alive: self.alive,
             dying: self.dying,
             done: self.done,
@@ -147,6 +159,8 @@ impl RobotState {
                     state: c.state,
                     in_flight: c.in_flight,
                     spans: c.spans.clone(),
+                    done: c.done,
+                    want: c.want,
                     speed: self.start_speed,
                 })
                 .collect(),
@@ -681,6 +695,7 @@ async fn download_span(
                     file.write_all(&d[..n]).map_err(|e| format!("写盘失败: {e}"))?;
                     s.done += n as u64;
                     if let Some(c) = chan_mut(&mut s, chan_id) {
+                        c.done += n as u64;
                         c.in_flight = cur_end.saturating_sub(start + written + n as u64);
                     }
                     n
@@ -751,19 +766,22 @@ async fn source_worker(
     table: Arc<Mutex<TaskTable>>,
     log: LogFn,
 ) {
-    // 退出即销活：减全局计数；alive 细节归机器人自己，表里不留。
-    struct AliveGuard(Arc<Mutex<TaskTable>>);
+    // 退出即销活 + 面板移除：无论哪条路径 return，都减全局计数、把本来源从面板彻底删掉。
+    struct AliveGuard(Arc<Mutex<TaskTable>>, String);
     impl Drop for AliveGuard {
         fn drop(&mut self) {
             let mut t = self.0.lock().unwrap();
             t.alive_workers = t.alive_workers.saturating_sub(1);
+            drop(t);
+            ui_remove(&self.1);
         }
     }
-    let _alive = AliveGuard(table.clone());
+    let _alive = AliveGuard(table.clone(), label0.clone());
 
     // 机器人自己攥状态；通道子任务共享这份 Arc。
     let robot = Arc::new(Mutex::new(RobotState {
         label: label0.clone(),
+        panel_key: label0.clone(),
         base_url: String::new(),
         done: 0,
         alive: false,
@@ -822,6 +840,8 @@ async fn source_worker(
                 state: ChanState::Idle,
                 in_flight: 0,
                 spans: Vec::new(),
+                done: 0,
+                want: 0,
                 last_meter: None,
             });
         }
@@ -963,6 +983,7 @@ async fn source_worker(
         if let Some(span) = r {
             let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = chan_mut(&mut s, my_chan_id) {
+                c.want += span.1.saturating_sub(span.0);
                 c.spans.push(span);
             }
         }
@@ -1082,6 +1103,8 @@ async fn source_worker(
                                     state: ChanState::Dial,
                                     in_flight: m.span.1.saturating_sub(m.span.0),
                                     spans: vec![m.span],
+                                    done: 0,
+                                    want: m.span.1.saturating_sub(m.span.0),
                                     last_meter: None,
                                 });
                                 true
@@ -1141,6 +1164,7 @@ async fn source_worker(
                                     if c.state == ChanState::Dial || c.spans.len() >= 2 {
                                         false
                                     } else {
+                                        c.want += m.span.1.saturating_sub(m.span.0);
                                         c.spans.push(m.span);
                                         if c.state == ChanState::Idle {
                                             c.state = ChanState::Busy;
@@ -1710,8 +1734,13 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     }
     set_status(|s| {
         s.stage = "探测大小".to_string();
-        s.channels = Vec::new(); // 面板只显示在建通道：建连 ✅ 后由主循环逐拍填充
+        s.channels = Vec::new();
     });
+    // 全量上板：一开始所有来源都出现，标"建连中"——表示全量建线程。
+    // 之后建连成功的由主循环逐拍更新明细；失败的由 AliveGuard 从面板移除。
+    for (label, _) in sources.iter() {
+        ui_upsert(label, label, 0, Vec::new(), "建连中");
+    }
 
     let mut handles = Vec::new();
     for (idx, ((label, kind), rx)) in sources
@@ -1793,17 +1822,24 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 s.percent = done as f64 / total as f64 * 100.0;
             }
             s.stage = if streaming || total > 0 { "下载中" } else { "探测大小" }.to_string();
-            s.channels = reports
+        });
+        // 面板明细：拿到 report 的来源按稳定键更新（显示名用 report.label，通道逐条列已下/要下）。
+        // 没 report 的（还在建连）保留初始"建连中"行；线程退出的由 AliveGuard 移除。
+        for rep in reports.iter().flatten() {
+            if !rep.alive {
+                continue;
+            }
+            let chans: Vec<ChanInfo> = rep
+                .chans
                 .iter()
-                .flatten()
-                .filter(|r| r.alive) // 面板只显示正在工作的来源
-                .map(|r| ChannelInfo {
-                    label: r.label.clone(),
-                    done: r.done,
-                    alive: r.alive,
+                .map(|c| ChanInfo {
+                    id: c.id,
+                    done: c.done,
+                    want: c.want,
                 })
                 .collect();
-        });
+            ui_upsert(&rep.panel_key, &rep.label, rep.done, chans, "");
+        }
         // 加速器：起步分片切好那一刻起 3s，触发一次（不周期、不逐拍切）。
         if !streaming {
             let fire = {

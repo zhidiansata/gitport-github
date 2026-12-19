@@ -20,12 +20,26 @@ const UI_TICK: Duration = Duration::from_millis(100);
 pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 全任务并发通道硬上限。
 pub(crate) const MAX_K: usize = 32;
+/// 单条通道的面板明细：累计下过 / 这轮分配到的字节。
+#[derive(Clone, Serialize)]
+pub struct ChanInfo {
+    pub id: u64,
+    pub done: u64,
+    pub want: u64,
+}
+
 /// 单个来源的对外状态（UI 只显示在用的镜像，一个镜像一行；内部条目不外显）。
 #[derive(Clone, Serialize)]
 pub struct ChannelInfo {
+    /// 面板稳定键（label0，直连不带 IP）。
+    pub key: String,
     pub label: String,
     pub done: u64,
     pub alive: bool,
+    /// 该来源下每条通道的明细。
+    pub chans: Vec<ChanInfo>,
+    /// 状态文字（建连中/下载中/失败原因）。
+    pub reason: String,
 }
 
 /// 下载任务对外状态（webui 查进度）。
@@ -105,6 +119,34 @@ pub fn status() -> DownloadStatus {
 fn set_status(f: impl FnOnce(&mut DownloadStatus)) {
     let mut g = status_slot().lock().unwrap();
     f(&mut g);
+}
+
+/// 面板来源登记/更新：按 label 找到则更新（明细+累计+状态），否则追加。
+/// 一个来源一行；重复 label 覆盖，不产生重复项。
+pub(crate) fn ui_upsert(key: &str, label: &str, done: u64, chans: Vec<ChanInfo>, reason: &str) {
+    set_status(|s| {
+        if let Some(row) = s.channels.iter_mut().find(|c| c.key == key) {
+            row.label = label.to_string();
+            row.done = done;
+            row.chans = chans;
+            row.reason = reason.to_string();
+            row.alive = reason.is_empty();
+        } else {
+            s.channels.push(ChannelInfo {
+                key: key.to_string(),
+                label: label.to_string(),
+                done,
+                alive: reason.is_empty(),
+                chans,
+                reason: reason.to_string(),
+            });
+        }
+    });
+}
+
+/// 面板来源移除：线程退出/失败时彻底从面板删掉这一行。
+pub(crate) fn ui_remove(key: &str) {
+    set_status(|s| s.channels.retain(|c| c.key != key));
 }
 
 /// URL 拼镜像：无模板走前缀裸拼；有模板共用用法探测的 fill_template（含 {url_enc}）。

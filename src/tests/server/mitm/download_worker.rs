@@ -97,6 +97,7 @@ fn source_url_mirror_and_direct() {
 fn test_robot(label: &str, chans: Vec<ChanStat>, t1_ms: u64, t2_ms: u64) -> RobotState {
     RobotState {
         label: label.to_string(),
+        panel_key: label.to_string(),
         base_url: "https://example.com/file.zip".to_string(),
         done: 0,
         alive: true,
@@ -114,6 +115,8 @@ fn test_chan(id: u64, state: ChanState) -> ChanStat {
         state,
         in_flight: 0,
         spans: Vec::new(),
+        done: 0,
+        want: 0,
         last_meter: None,
     }
 }
@@ -156,6 +159,7 @@ fn spawn_fake_robot(
 fn test_report(label: &str, chans: Vec<ChanReport>, t1_ms: u64, t2_ms: u64) -> RobotReport {
     RobotReport {
         label: label.to_string(),
+        panel_key: label.to_string(),
         alive: true,
         dying: false,
         done: 0,
@@ -166,7 +170,7 @@ fn test_report(label: &str, chans: Vec<ChanReport>, t1_ms: u64, t2_ms: u64) -> R
 }
 
 fn test_chan_report(id: u64, state: ChanState, speed: f64, in_flight: u64, spans: Vec<Span>) -> ChanReport {
-    ChanReport { id, state, in_flight, spans, speed }
+    ChanReport { id, state, in_flight, spans, done: 0, want: 0, speed }
 }
 
 #[test]
@@ -248,8 +252,8 @@ fn retire_source_restores_all_spans_and_marks_dying() {
     let mut r = test_robot(
         "源",
         vec![
-            ChanStat { id: 1, state: ChanState::Busy, in_flight: 5, spans: vec![(0, 10), (10, 20)], last_meter: None },
-            ChanStat { id: 2, state: ChanState::Dial, in_flight: 50, spans: vec![(20, 30)], last_meter: None },
+            ChanStat { id: 1, state: ChanState::Busy, in_flight: 5, spans: vec![(0, 10), (10, 20)], done: 0, want: 30, last_meter: None },
+            ChanStat { id: 2, state: ChanState::Dial, in_flight: 50, spans: vec![(20, 30)], done: 0, want: 10, last_meter: None },
         ],
         0,
         0,
