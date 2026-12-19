@@ -56,7 +56,7 @@ struct ChanStat {
     done: u64,
     /// 本通道这轮被分配到的总字节（面板显示用，派片时累加）。
     want: u64,
-    /// 最近一片封板的时间轴；空闲也留着，被问速度时现算 robust_rate。
+    /// 最近一片的时间轴；起跑3s用它算一次来源级速度，之后空闲也留着。
     /// 下一片开新轴替换，全局自增 id 区分。
     last_meter: Option<Arc<meter::Meter>>,
 }
@@ -642,8 +642,8 @@ async fn download_span(
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return Err(format!("期望 206 实得 {}", resp.status()));
     }
-    // 运行中就把轴存进机器人：3s 加速器要看第一批通道的速度，不能等片完封板才有值。
-    // robust_rate 只读 samples，未封板也能现算；片完再存一次封板值覆盖。
+    // 运行中就把轴存进机器人：起跑3s要用第一批通道的时间轴算来源速度，不能等片完封板。
+    // 速率读已有 samples，未封板也能算；片完再存一次封板值覆盖。
     {
         let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = chan_mut(&mut s, chan_id) {
@@ -730,8 +730,8 @@ async fn download_span(
     // 区间读满即片完成：连接保持复用，错误路径已在上方直接返回。
     let _ = file.flush();
     meter.seal();
-    // 把这条封板的时间轴留给机器人——空闲也留着，被问速度时现算 robust_rate。
-    // T2 首帧爬坡写回本来源（加速器的 Ramp_fast 要用）；在途清零。速度不进表。
+    // 把这条封板的时间轴留给机器人——空闲也留着，起跑3s算来源速度用。
+    // T2 首帧爬坡写回本来源；在途清零。速度不进表。
     {
         let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(first_ms) = meter.first_frame_ms() {
