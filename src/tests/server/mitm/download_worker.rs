@@ -269,21 +269,61 @@ fn retire_source_restores_all_spans_and_marks_dying() {
 }
 
 #[test]
-fn cut_formula_leaves_both_sides_and_uses_fast_pair() {
-    // C = (R − Ramp_fast×V_slow) × V_fast / (V_fast + V_slow)
-    // R=100MB, V_slow=1MB/s=1000B/ms, V_fast=4MB/s=4000B/ms, Ramp_fast=(T1+T2)/2=500ms
-    let r = 100_000_000f64;
-    let v_slow = 1000.0f64; // B/ms
-    let v_fast = 4000.0f64; // B/ms
-    let ramp_fast_ms = (800u64 + 200u64) as f64 / 2.0; // (T1+T2)/2 = 500ms
-    let c = (r - ramp_fast_ms * v_slow) * v_fast / (v_fast + v_slow);
-    assert!(c > 0.0, "值得切");
-    assert!(c < r, "切走的小于剩余");
-    // 留下与切走同时跑完：留/R_slow ≈ 切/V_fast + ramp
-    let left = r - c;
-    let left_ms = left / v_slow;
-    let cut_ms = c / v_fast + ramp_fast_ms;
-    assert!((left_ms - cut_ms).abs() < 1.0, "两边完成时刻应相等: 留 {left_ms}ms vs 切 {cut_ms}ms");
+fn cut_to_1_5s_only_when_ect_over_2s() {
+    // 切量：ECT>2s 才切，留=1.5×速度，切=在途−留；ECT≤2s 不切。
+    let keep_ms = 1500.0f64;
+    let cut_over_ms = 2000.0f64;
+    let speed = 1000.0f64; // B/ms = 1MB/s
+    // 在途 100MB：ECT=100000ms > 2s → 切
+    let in_flight = 100_000_000f64;
+    let ect = in_flight / speed;
+    assert!(ect > cut_over_ms);
+    let keep = (keep_ms * speed) as u64; // 1.5MB
+    let cut = (in_flight as u64).saturating_sub(keep);
+    assert_eq!(keep, 1_500_000);
+    assert_eq!(cut, 98_500_000);
+    assert!((((in_flight - cut as f64) / speed) - keep_ms).abs() < 1.0, "切后 ECT 降为 1.5s");
+    // 在途 1.55MB：ECT=1550ms ≤ 2s → 不切
+    let small = 1_550_000f64;
+    assert!(small / speed <= cut_over_ms, "1.55s 不切");
+}
+
+#[test]
+fn split_cuts_uniform_and_conserves_bytes() {
+    // 公式正常路径：m 个不同大小的段切成 X 片，每片 q 或 q+1，总和守恒。
+    // 每段都是 q 的整数倍附近（q=5M），保证 ΣL≤X≤ΣU 可行
+    let segs: Vec<Span> = vec![(0, 50_000_000), (100_000_000, 130_000_000), (200_000_000, 220_000_000)];
+    let total: u64 = segs.iter().map(|(s, e)| e - s).sum();
+    let x = 20usize;
+    let pieces = split_cuts_into(&segs, x);
+    assert_eq!(pieces.len(), x, "片数应为 X");
+    let sum: u64 = pieces.iter().map(|(s, e)| e - s).sum();
+    assert_eq!(sum, total, "总和守恒");
+    let q = total / x as u64;
+    for (s, e) in &pieces {
+        let len = e - s;
+        assert!(len == q || len == q + 1, "每片是 q 或 q+1: {len}");
+    }
+    // 片必须落在原段内、不跨段
+    for (ps, pe) in &pieces {
+        assert!(segs.iter().any(|(s, e)| ps >= s && pe <= e), "片不跨原段");
+    }
+}
+
+#[test]
+fn split_cuts_degrades_when_segment_too_small() {
+    // 不可行路径：某段小于目标片大小，降级后片数仍=X、总和守恒。
+    let segs: Vec<Span> = vec![(0, 5), (100, 103)];
+    let total: u64 = segs.iter().map(|(s, e)| e - s).sum();
+    let x = 5usize;
+    let pieces = split_cuts_into(&segs, x);
+    assert_eq!(pieces.len(), x, "降级也切够 X 片");
+    let sum: u64 = pieces.iter().map(|(s, e)| e - s).sum();
+    assert_eq!(sum, total, "总和守恒");
+    for (ps, pe) in &pieces {
+        assert!(pe > ps, "每片至少 1 字节");
+        assert!(segs.iter().any(|(s, e)| ps >= s && pe <= e), "片不跨原段");
+    }
 }
 
 #[test]

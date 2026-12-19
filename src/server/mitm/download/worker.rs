@@ -1543,11 +1543,112 @@ async fn dispatch_free(
     }
 }
 
+/// 把 m 个切段（每段 [start,end)，大小 a_i）按公式均匀切成 X 片，每片 q 或 q+1。
+/// 正常：L=ceil(a/(q+1)), U=floor(a/q)，ΣL≤X≤ΣU 时先给每段 L 片、再补到 U。
+/// 不可行（有段太小凑不出一片）：按段长比例分配、总和凑够 X，段内均分、最后一片吸收尾差。
+/// 返回 (片区间, 用的 q)；保证所有片首尾落在原段内、总和守恒。
+fn split_cuts_into(seg: &[Span], x: usize) -> Vec<Span> {
+    if seg.is_empty() || x == 0 {
+        return Vec::new();
+    }
+    let sizes: Vec<u64> = seg.iter().map(|(s, e)| e.saturating_sub(*s)).collect();
+    let total: u64 = sizes.iter().sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let x = x.min(total as usize); // 每片至少 1 字节，片数不超过总字节
+    let q = total / x as u64;
+    let r = (total % x as u64) as usize; // r 片是 q+1，其余 q
+
+    // 每段分到的片数 t_i。
+    let t: Vec<usize> = if q > 0 {
+        let lo: Vec<usize> = sizes
+            .iter()
+            .map(|&a| ((a + q) / (q + 1)) as usize) // ceil(a/(q+1))
+            .collect();
+        let hi: Vec<usize> = sizes.iter().map(|&a| (a / q) as usize).collect();
+        let sum_lo: usize = lo.iter().sum();
+        let sum_hi: usize = hi.iter().sum();
+        if sum_lo <= x && x <= sum_hi {
+            let mut t = lo;
+            let mut left = x - sum_lo;
+            // 从段大的优先补到 hi
+            let mut order: Vec<usize> = (0..seg.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+            for i in order {
+                if left == 0 {
+                    break;
+                }
+                let add = (hi[i] - t[i]).min(left);
+                t[i] += add;
+                left -= add;
+            }
+            t
+        } else {
+            // 降级：按段长比例分配，再增减凑够 X
+            let mut t: Vec<usize> = sizes
+                .iter()
+                .map(|&a| ((a as f64 / total as f64) * x as f64).round() as usize)
+                .collect();
+            let mut sum: usize = t.iter().sum();
+            // 多退少补：从最大段开始加/减
+            let mut order: Vec<usize> = (0..seg.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+            while sum < x {
+                for &i in &order {
+                    if sum >= x {
+                        break;
+                    }
+                    t[i] += 1;
+                    sum += 1;
+                }
+            }
+            while sum > x {
+                for &i in &order {
+                    if sum <= x {
+                        break;
+                    }
+                    if t[i] > 0 {
+                        t[i] -= 1;
+                        sum -= 1;
+                    }
+                }
+            }
+            t
+        }
+    } else {
+        // q==0（S<X，每片至少 1 字节）：只切 total 片，每片 1 字节
+        vec![1; seg.len()]
+    };
+    // 每段切成 t_i 片：尽量 q+1，余下 q；最后一片吸收尾差。
+    let mut out = Vec::with_capacity(x);
+    for (i, &(s, e)) in seg.iter().enumerate() {
+        let cnt = t[i];
+        if cnt == 0 {
+            continue;
+        }
+        let a = sizes[i];
+        // 该段里 (q+1) 大片的个数：a - q*cnt（其余是 q）；钳到 [0,cnt]。
+        let big = ((a as i64 - q as i64 * cnt as i64).max(0).min(cnt as i64)) as usize;
+        let mut pos = s;
+        for k in 0..cnt {
+            let len = if k < big { q + 1 } else { q };
+            let end = if k + 1 == cnt { e } else { pos + len }; // 末片吃到段尾，吸收尾差
+            if end > pos {
+                out.push((pos, end));
+            }
+            pos = end;
+        }
+    }
+    let _ = r; // r 仅用于推导 q 的均匀性；实际 by big 分配
+    out
+}
+
 /// 加速器：起跑就位 3s 后触发一次。
 /// 第一步按速度筛来源：全场有速度来源取最快通道速度，V_fast 为全场最大，
 /// 速度不在 [0.6·V_fast, V_fast] 的来源自裁（片回队、线程退出）。速度=0 的归 TTFB 下架，不进筛选。
-/// 第二步切尾：留下的来源里按 ECT 最大选被切通道，切量 = 剩余×被切速度÷V_fast，
-/// 一次批量切到 32−n 刀封顶，尾片一次回队。
+/// 第二步：每个 Busy 通道 ECT>2s 才切，按降到 1.5s 算切量（留 1.5×速度、切 在途−留），
+/// 每通道只切一刀；收集所有切段用公式均分成 32−n 片，一次回队。
 async fn accelerate(
     table: &Arc<Mutex<TaskTable>>,
     handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>],
@@ -1617,84 +1718,80 @@ async fn accelerate(
         return;
     }
 
-    let cap = table.lock().unwrap().accel_cuts;
-    let max_cuts = 32usize.saturating_sub(table.lock().unwrap().built_count);
-    let budget = max_cuts.saturating_sub(cap);
-    if budget == 0 {
+    // 每个 Busy 通道：ECT>2s 才切，按降到 1.5s 算切量；每通道只切一刀。
+    // 收集切段 (来源idx, 通道, 原区间, 切量)。
+    let keep_ms = 1500.0f64; // 留 1.5s 的活
+    let cut_over_ms = 2000.0f64; // ECT 超过 2s 才切
+    let mut cuts_raw: Vec<(usize, ChanReport, Span, u64)> = Vec::new();
+    for (src_i, c) in &holders {
+        let ect_ms = c.in_flight as f64 / c.speed;
+        if ect_ms <= cut_over_ms {
+            continue;
+        }
+        let Some(&(start, end)) = c.spans.first() else { continue };
+        let remaining = c.in_flight.min(end.saturating_sub(start));
+        // 留 = 1.5×速度（B/ms × ms = B）；切 = 在途 − 留。
+        let keep = (keep_ms * c.speed) as u64;
+        let cut = remaining.saturating_sub(keep).min(remaining.saturating_sub(1));
+        if cut == 0 {
+            continue;
+        }
+        cuts_raw.push((*src_i, c.clone(), (start, end), cut));
+    }
+    if cuts_raw.is_empty() {
+        if retired > 0 {
+            (log)(&format!("[加速器] 3s 到点, 淘汰 {retired} 慢来源, 无通道超 2s 可切"));
+        }
         return;
     }
 
-    let mut cuts = 0usize;
-    let mut tail_spans: Vec<Span> = Vec::new();
-    while cuts < budget {
-        // 选 ECT 最大 = 在途÷速度 最大者（忙碌通道，爬坡已过不加 T2）。
-        let mut pick: Option<usize> = None;
-        for (k, (_, c)) in holders.iter().enumerate() {
-            let ect = c.in_flight as f64 / c.speed;
-            if pick.map_or(true, |p| ect > holders[p].1.in_flight as f64 / holders[p].1.speed) {
-                pick = Some(k);
-            }
-        }
-        let Some(k) = pick else { break };
-        let (src_i, c) = &holders[k];
-        let v_slow = c.speed;
-        let Some(&(start, end)) = c.spans.first() else {
-            holders.remove(k);
-            continue;
-        };
-        let remaining = c.in_flight.min(end.saturating_sub(start));
-        // 切量公式：C = 剩余 × 被切通道速度 ÷ 全场最快速度。
-        let c_bytes = remaining as f64 * v_slow / v_fast;
-        // 不能切进已写区：cut < remaining 保证 new_end > 已写位置。
-        let cut = (c_bytes as u64).min(remaining.saturating_sub(1));
-        if cut == 0 {
-            holders.remove(k);
-            continue;
-        }
+    // 一刀一个：改机器人片终点（切尾缩段），留 ack 确认；收集切下来的段。
+    let mut cut_segments: Vec<Span> = Vec::new(); // [new_end, end)
+    let mut done_cuts: Vec<(usize, ChanReport, u64)> = Vec::new();
+    for (src_i, c, (start, end), cut) in &cuts_raw {
         let new_end = end - cut;
-        // 改机器人里该片终点（切尾缩段）；等 ack 确认生效再回队尾片。
-        {
-            let tx = &handles[*src_i];
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            if tx
-                .send(RobotMsg::CutTail {
-                    chan_id: c.id,
-                    start,
-                    new_end,
-                    ack: reply_tx,
-                })
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if handles[*src_i]
+            .send(RobotMsg::CutTail {
+                chan_id: c.id,
+                start: *start,
+                new_end,
+                ack: reply_tx,
+            })
+            .is_err()
+            || tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), reply_rx)
+                .await
                 .is_err()
-                || tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), reply_rx)
-                    .await
-                    .is_err()
-            {
-                holders.remove(k);
-                continue;
-            }
+        {
+            continue;
         }
-        tail_spans.push((new_end, end));
-        // 用切后剩余更新这条候选，下一轮按新 ECT 重选（速度不重测）。
-        if let Some((_, cc)) = holders.get_mut(k) {
-            cc.in_flight = remaining - cut;
-            if let Some(sp) = cc.spans.first_mut() {
-                sp.1 = new_end;
-            }
-        }
-        cuts += 1;
+        cut_segments.push((new_end, *end));
+        done_cuts.push((*src_i, c.clone(), *cut));
     }
+    if cut_segments.is_empty() {
+        return;
+    }
+
+    // 收集到的切段按公式均分成 32−n 片。
+    let built = table.lock().unwrap().built_count;
+    let x = 32usize.saturating_sub(built).max(1);
+    let pieces = split_cuts_into(&cut_segments, x);
+    let cuts = done_cuts.len();
+
     // 尾片一次回队、一次敲钟；刀数累加。
     {
         let mut t = table.lock().unwrap();
-        for s in tail_spans {
+        for s in pieces {
             t.pending.push_back(s);
         }
         t.accel_cuts += cuts;
         t.bell.notify_waiters();
     }
     (log)(&format!(
-        "[加速器] 3s 到点, 淘汰 {retired} 慢来源, 切 {cuts} 刀 (累计 {}/{})",
-        cap + cuts,
-        max_cuts
+        "[加速器] 3s 到点, 淘汰 {retired} 慢来源, {cuts} 通道超 2s 切到 1.5s, 均分 {} 片 (累计 {}/{})",
+        x,
+        table.lock().unwrap().accel_cuts,
+        32usize.saturating_sub(built)
     ));
 }
 
