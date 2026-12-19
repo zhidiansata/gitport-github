@@ -104,7 +104,6 @@ fn test_robot(label: &str, chans: Vec<ChanStat>, t1_ms: u64, t2_ms: u64) -> Robo
         dying: false,
         t1_ms,
         t2_ms,
-        start_speed: 0.0,
         chans,
     }
 }
@@ -327,13 +326,12 @@ fn split_cuts_degrades_when_segment_too_small() {
 }
 
 #[test]
-fn robot_report_uses_start_speed_not_last_meter() {
-    // 上报速度直接取起跑速度，不受 last_meter（小片空轴）影响。
+fn robot_report_reads_speed_from_last_meter() {
+    // last_meter 现算 robust_rate：封板的轴上有样本就能报速度；无轴记 0。
     use crate::server::mitm::download::meter;
     let mut r = test_robot("源", vec![test_chan(1, ChanState::Busy)], 0, 0);
-    assert_eq!(r.report().chans[0].speed, 0.0, "起跑速度未设为 0");
-
-    // 即使 last_meter 有满样本，也不该影响上报——速度只认 start_speed。
+    // 无 meter → 0
+    assert_eq!(r.report().chans[0].speed, 0.0);
     let m = meter::open();
     m.record(1000);
     m.record(1000);
@@ -341,11 +339,7 @@ fn robot_report_uses_start_speed_not_last_meter() {
     if let Some(c) = r.chans.get_mut(0) {
         c.last_meter = Some(m);
     }
-    assert_eq!(r.report().chans[0].speed, 0.0, "last_meter 不再当速度源");
-
-    // 设起跑速度后，所有通道都报这个值。
-    r.start_speed = 2.5;
-    assert_eq!(r.report().chans[0].speed, 2.5, "上报直接取起跑速度");
+    assert!(r.report().chans[0].speed > 0.0, "封板轴应能现算速度");
 }
 
 #[tokio::test]
