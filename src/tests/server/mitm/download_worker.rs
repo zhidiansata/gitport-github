@@ -149,9 +149,6 @@ fn spawn_fake_robot(
                 RobotMsg::CutTail { ack, .. } => {
                     let _ = ack.send(());
                 }
-                RobotMsg::Retire(ack) => {
-                    let _ = ack.send(());
-                }
             }
         }
     });
@@ -275,23 +272,53 @@ fn retire_source_restores_all_spans_and_marks_dying() {
 }
 
 #[test]
-fn cut_to_1_5s_only_when_ect_over_2s() {
-    // 切量：ECT>2s 才切，留=1.5×速度，切=在途−留；ECT≤2s 不切。
-    let keep_ms = 1500.0f64;
-    let cut_over_ms = 2000.0f64;
+fn cut_to_0_9s_only_when_ect_over_1_5s() {
+    // 切量：ECT>1.5s 才切，留=0.9×速度，切=在途−留；ECT≤1.5s 不切。
+    let keep_ms = 900.0f64;
+    let cut_over_ms = 1500.0f64;
     let speed = 1000.0f64; // B/ms = 1MB/s
-    // 在途 100MB：ECT=100000ms > 2s → 切
+    // 在途 100MB：ECT=100000ms > 1.5s → 切
     let in_flight = 100_000_000f64;
     let ect = in_flight / speed;
     assert!(ect > cut_over_ms);
-    let keep = (keep_ms * speed) as u64; // 1.5MB
+    let keep = (keep_ms * speed) as u64; // 0.9MB
     let cut = (in_flight as u64).saturating_sub(keep);
-    assert_eq!(keep, 1_500_000);
-    assert_eq!(cut, 98_500_000);
-    assert!((((in_flight - cut as f64) / speed) - keep_ms).abs() < 1.0, "切后 ECT 降为 1.5s");
-    // 在途 1.55MB：ECT=1550ms ≤ 2s → 不切
-    let small = 1_550_000f64;
-    assert!(small / speed <= cut_over_ms, "1.55s 不切");
+    assert_eq!(keep, 900_000);
+    assert_eq!(cut, 99_100_000);
+    assert!((((in_flight - cut as f64) / speed) - keep_ms).abs() < 1.0, "切后 ECT 降为 0.9s");
+    // 在途 1.4MB：ECT=1400ms ≤ 1.5s → 不切
+    let small = 1_400_000f64;
+    assert!(small / speed <= cut_over_ms, "1.4s 不切");
+}
+
+#[test]
+fn handoff_routes_spans_to_accelerator_while_alive_then_dispatcher() {
+    // 自爆兵：加速器活着时回收片进 accel_held 不派发；自爆后进 pending 交派发器。
+    let table = Arc::new(Mutex::new(TaskTable::new()));
+    assert!(table.lock().unwrap().accel_alive, "初始加速器活着");
+
+    handoff_spans(&table, vec![(0, 100), (100, 200)]);
+    {
+        let t = table.lock().unwrap();
+        assert_eq!(t.accel_held, vec![(0, 100), (100, 200)], "活着：片交加速器");
+        assert!(t.pending.is_empty(), "活着：不直接派发");
+    }
+
+    // 自爆：把 held 取出交派发器（模拟 accelerate 尾段），置死。
+    {
+        let mut t = table.lock().unwrap();
+        let held = std::mem::take(&mut t.accel_held);
+        t.pending.extend(held);
+        t.accel_alive = false;
+    }
+    assert_eq!(table.lock().unwrap().pending.len(), 2);
+
+    handoff_spans(&table, vec![(200, 300)]);
+    {
+        let t = table.lock().unwrap();
+        assert!(t.accel_held.is_empty(), "自爆后不再收片");
+        assert_eq!(t.pending.back(), Some(&(200, 300)), "自爆后直接交派发器");
+    }
 }
 
 #[test]

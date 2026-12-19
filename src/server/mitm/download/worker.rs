@@ -84,8 +84,6 @@ enum RobotMsg {
         new_end: u64,
         ack: tokio::sync::oneshot::Sender<()>,
     },
-    /// 加速器筛选：速度不在区间的来源自裁——片回队、通道 abort、线程退出。
-    Retire(tokio::sync::oneshot::Sender<()>),
 }
 
 /// 单条通道的回执快照：只报通道自身状态，不带速度（速度是来源级，归机器人）。
@@ -200,8 +198,11 @@ struct TaskTable {
     built_count: usize,
     /// 还在跑的来源任务数。
     alive_workers: usize,
-    /// 加速器是否已触发（全程只一次）。
-    accel_done: bool,
+    /// 加速器是否还活着（自爆兵：切完那一波就自爆置 false）。
+    /// 来源线程交片时看它：活着交给加速器，死了直接给派发器。
+    accel_alive: bool,
+    /// 加速器活着期间收下的回收片；触发时按 ECT 切一波再交派发器。
+    accel_held: Vec<Span>,
     /// 已切刀数（故障切尾不计；封顶 32−起步刀数）。
     accel_cuts: usize,
     /// 取消/收尾信号。
@@ -232,7 +233,8 @@ impl TaskTable {
             spans_ready: false,
             built_count: 0,
             alive_workers: 0,
-            accel_done: false,
+            accel_alive: true,
+            accel_held: Vec::new(),
             accel_cuts: 0,
             cancel: false,
             bell: Arc::new(tokio::sync::Notify::new()),
@@ -260,6 +262,21 @@ fn chan_alive(s: &RobotState, chan_id: u64) -> bool {
 fn retire_source(s: &mut RobotState) -> Vec<Span> {
     s.dying = true;
     s.chans.drain(..).flat_map(|c| c.spans).collect()
+}
+
+/// 来源线程交片：加速器活着就交给它（触发时按 ECT 切一波），
+/// 加速器已自爆就直接回派发队列。集中一处，四条自毁路径共用。
+fn handoff_spans(table: &Arc<Mutex<TaskTable>>, spans: Vec<Span>) {
+    if spans.is_empty() {
+        return;
+    }
+    let mut t = table.lock().unwrap();
+    if t.accel_alive {
+        t.accel_held.extend(spans);
+    } else {
+        t.pending.extend(spans);
+        t.bell.notify_waiters();
+    }
 }
 
 /// 按通道数平均分：n 个通道切 n 片，首尾相接、末片恰吃到 total；丢弃空区间。
@@ -1060,21 +1077,6 @@ async fn source_worker(
                 }
                 let _ = ack.send(());
             }
-            SrcEv::Msg(RobotMsg::Retire(ack)) => {
-                // 加速器筛选淘汰：片原样回队、撤销本来源所有通道、线程退出（AliveGuard 减活）。
-                let _ = ack.send(());
-                let spans = retire_source(&mut robot.lock().unwrap_or_else(|e| e.into_inner()));
-                {
-                    let mut t = table.lock().unwrap();
-                    for r in spans {
-                        t.pending.push_back(r);
-                    }
-                    t.bell.notify_waiters();
-                }
-                (log)(&format!("[加速器] {label} 速度不达标, 来源退役, 片回队"));
-                js.abort_all();
-                return;
-            }
             SrcEv::Msg(RobotMsg::Dispatch(m)) => {
                 match m.target {
                     DispatchTarget::NewChannel => {
@@ -1226,13 +1228,9 @@ async fn source_worker(
                     );
                     let all: Vec<Span> = spans.into_iter().chain(extra).collect();
                     let n = all.len();
-                    let mut t = table.lock().unwrap();
-                    for r in all {
-                        t.pending.push_back(r);
-                    }
-                    t.bell.notify_waiters();
+                    handoff_spans(&table, all);
                     (log)(&format!(
-                        "[来源] {label} 通道#{chan_id} 片中断: {reason}, 来源下架, {n} 片回队"
+                        "[来源] {label} 通道#{chan_id} 片中断: {reason}, 来源下架, {n} 片交出"
                     ));
                     js.abort_all();
                     return;
@@ -1249,14 +1247,8 @@ async fn source_worker(
                             .map(|c| std::mem::take(&mut c.spans))
                             .unwrap_or_default();
                         s.chans.retain(|c| c.id != chan_id);
-                        if !spans.is_empty() {
-                            drop(s);
-                            let mut t = table.lock().unwrap();
-                            for r in spans {
-                                t.pending.push_back(r);
-                            }
-                            t.bell.notify_waiters();
-                        }
+                        drop(s);
+                        handoff_spans(&table, spans);
                     }
                 }
             },
@@ -1272,13 +1264,9 @@ async fn source_worker(
                 );
                 let all: Vec<Span> = spans.into_iter().chain(extra).collect();
                 let n = all.len();
-                let mut t = table.lock().unwrap();
-                for r in all {
-                    t.pending.push_back(r);
-                }
-                t.bell.notify_waiters();
+                handoff_spans(&table, all);
                 (log)(&format!(
-                    "[来源] {label} 通道任务异常: {e}, 来源下架, {n} 片回队"
+                    "[来源] {label} 通道任务异常: {e}, 来源下架, {n} 片交出"
                 ));
                 js.abort_all();
                 return;
@@ -1659,11 +1647,10 @@ fn split_cuts_into(seg: &[Span], x: usize) -> Vec<Span> {
     out
 }
 
-/// 加速器：起跑就位 3s 后触发一次。
-/// 第一步按速度筛来源：全场有速度来源取最快通道速度，V_fast 为全场最大，
-/// 速度不在 [0.6·V_fast, V_fast] 的来源自裁（片回队、线程退出）。速度=0 的归 TTFB 下架，不进筛选。
-/// 第二步：每个 Busy 通道 ECT>2s 才切，按降到 1.5s 算切量（留 1.5×速度、切 在途−留），
-/// 每通道只切一刀；收集所有切段用公式均分成 32−n 片，一次回队。
+/// 加速器：自爆兵，收齐在场来源的起跑 ok 后触发一次，干完就自爆。
+/// 不淘汰来源——派发器按 ECT 自然选快的；慢来源留着，靠切尾把它的在途压到 ECT=0.9s。
+/// 触发时：活着期间来源自毁交上来的片 + 各 Busy 通道切下来的尾段，一起按公式均分成 32−n 片，
+/// 一次交派发器。切完置 accel_alive=false，此后来源自毁的片直接回派发队列。
 async fn accelerate(
     table: &Arc<Mutex<TaskTable>>,
     handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>],
@@ -1671,7 +1658,7 @@ async fn accelerate(
 ) {
     let reports = ask_robots(handles).await;
 
-    // 速度是来源级（起跑3s记下），直接取机器人报上来的 speed；速度=0 的不进筛选。
+    // 来源级速度（起跑3s记下）：只看 >0 的，速度未知(0)的来源不参与切（交给 TTFB 下架）。
     let mut src_speed: Vec<f64> = vec![0.0; reports.len()];
     for (i, rep) in reports.iter().enumerate() {
         let Some(rep) = rep else { continue };
@@ -1680,36 +1667,12 @@ async fn accelerate(
         }
         src_speed[i] = rep.speed;
     }
-    let v_fast = src_speed.iter().copied().fold(0.0f64, f64::max);
-    if v_fast <= 0.0 {
-        return;
-    }
 
-    // 第一步：速度不达标（< 0.6·V_fast，且 >0 已在上面筛掉 0）的来源自裁。
-    let floor = 0.6 * v_fast;
-    let mut retired = 0usize;
-    for (i, &s) in src_speed.iter().enumerate() {
-        if s == 0.0 || s >= floor {
-            continue; // 没速度的交给 TTFB；达标或不低于下界的留下
-        }
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if handles[i]
-            .send(RobotMsg::Retire(reply_tx))
-            .is_err()
-            || tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), reply_rx)
-                .await
-                .is_err()
-        {
-            continue;
-        }
-        retired += 1;
-    }
-
-    // 第二步：留下的来源（速度达标或全场最快）里，汇集忙碌且有速度的通道。
+    // 汇集所有 Busy 通道（有速度的来源才切）；速度是来源级，本源所有通道共用。
     let mut holders: Vec<(usize, ChanReport)> = Vec::new();
     for (i, rep) in reports.iter().enumerate() {
-        if src_speed[i] == 0.0 || src_speed[i] < floor {
-            continue; // 被淘汰/没速度的来源，其通道不参与切
+        if src_speed[i] <= 0.0 {
+            continue;
         }
         let Some(rep) = rep else { continue };
         if !rep.alive || rep.dying {
@@ -1721,17 +1684,10 @@ async fn accelerate(
             }
         }
     }
-    if holders.is_empty() {
-        if retired > 0 {
-            (log)(&format!("[加速器] 3s 到点, 淘汰 {retired} 个慢来源, 无通道可切"));
-        }
-        return;
-    }
 
-    // 每个 Busy 通道：ECT>2s 才切，按降到 1.5s 算切量；每通道只切一刀。
-    // 收集切段 (来源idx, 通道, 原区间, 切量)。
-    let keep_ms = 1500.0f64; // 留 1.5s 的活
-    let cut_over_ms = 2000.0f64; // ECT 超过 2s 才切
+    // 每个 Busy 通道：ECT>1.5s 才切，按降到 0.9s 算切量（留 0.9×速度、切 在途−留）。
+    let keep_ms = 900.0f64; // 留 0.9s 的活
+    let cut_over_ms = 1500.0f64; // ECT 超过 1.5s 才切
     let mut cuts_raw: Vec<(usize, ChanReport, Span, u64)> = Vec::new();
     for (src_i, c) in &holders {
         let src_speed_i = src_speed[*src_i];
@@ -1741,7 +1697,7 @@ async fn accelerate(
         }
         let Some(&(start, end)) = c.spans.first() else { continue };
         let remaining = c.in_flight.min(end.saturating_sub(start));
-        // 留 = 1.5×速度（B/ms × ms = B）；切 = 在途 − 留。
+        // 留 = 0.9×速度（B/ms × ms = B）；切 = 在途 − 留。
         let keep = (keep_ms * src_speed_i) as u64;
         let cut = remaining.saturating_sub(keep).min(remaining.saturating_sub(1));
         if cut == 0 {
@@ -1749,16 +1705,9 @@ async fn accelerate(
         }
         cuts_raw.push((*src_i, c.clone(), (start, end), cut));
     }
-    if cuts_raw.is_empty() {
-        if retired > 0 {
-            (log)(&format!("[加速器] 3s 到点, 淘汰 {retired} 慢来源, 无通道超 2s 可切"));
-        }
-        return;
-    }
 
     // 一刀一个：改机器人片终点（切尾缩段），留 ack 确认；收集切下来的段。
     let mut cut_segments: Vec<Span> = Vec::new(); // [new_end, end)
-    let mut done_cuts: Vec<(usize, ChanReport, u64)> = Vec::new();
     for (src_i, c, (start, end), cut) in &cuts_raw {
         let new_end = end - cut;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -1777,29 +1726,31 @@ async fn accelerate(
             continue;
         }
         cut_segments.push((new_end, *end));
-        done_cuts.push((*src_i, c.clone(), *cut));
     }
-    if cut_segments.is_empty() {
-        return;
-    }
+    let cuts = cut_segments.len();
 
-    // 收集到的切段按公式均分成 32−n 片。
-    let built = table.lock().unwrap().built_count;
+    // 活着期间收下的回收片 + 切下来的尾段，一起按公式均分成 32−n 片，一次交派发器。
+    let (built, held) = {
+        let mut t = table.lock().unwrap();
+        let held = std::mem::take(&mut t.accel_held);
+        (t.built_count, held)
+    };
+    cut_segments.extend(held);
     let x = 32usize.saturating_sub(built).max(1);
     let pieces = split_cuts_into(&cut_segments, x);
-    let cuts = done_cuts.len();
 
-    // 尾片一次回队、一次敲钟；刀数累加。
+    // 尾片一次入队、一次敲钟；刀数累加；然后自爆——此后交片直接给派发器。
     {
         let mut t = table.lock().unwrap();
         for s in pieces {
             t.pending.push_back(s);
         }
         t.accel_cuts += cuts;
+        t.accel_alive = false; // 自爆
         t.bell.notify_waiters();
     }
     (log)(&format!(
-        "[加速器] 3s 到点, 淘汰 {retired} 慢来源, {cuts} 通道超 2s 切到 1.5s, 均分 {} 片 (累计 {}/{})",
+        "[加速器] 收齐ok触发, {cuts} 通道 ECT>1.5s 切到0.9s, 连同回收片均分 {} 片交派发器, 自爆 (累计 {}/{})",
         x,
         table.lock().unwrap().accel_cuts,
         32usize.saturating_sub(built)
@@ -1953,7 +1904,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
         if !streaming {
             let fire = {
                 let t = table.lock().unwrap();
-                if t.accel_done {
+                if !t.accel_alive {
                     false
                 } else {
                     let present: Vec<&RobotReport> = reports
@@ -1965,8 +1916,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 }
             };
             if fire {
-                table.lock().unwrap().accel_done = true;
-                accelerate(&table, &robot_txs, &log).await;
+                accelerate(&table, &robot_txs, &log).await; // 内部切完自爆置 accel_alive=false
             }
         }
         if streaming {
