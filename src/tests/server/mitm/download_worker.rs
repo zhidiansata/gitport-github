@@ -104,6 +104,9 @@ fn test_robot(label: &str, chans: Vec<ChanStat>, t1_ms: u64, t2_ms: u64) -> Robo
         dying: false,
         t1_ms,
         t2_ms,
+        speed: 0.0,
+        speed_ready: false,
+        run_at: None,
         chans,
     }
 }
@@ -155,7 +158,7 @@ fn spawn_fake_robot(
     (tx, drx)
 }
 
-fn test_report(label: &str, chans: Vec<ChanReport>, t1_ms: u64, t2_ms: u64) -> RobotReport {
+fn test_report(label: &str, chans: Vec<ChanReport>, speed: f64, t1_ms: u64, t2_ms: u64) -> RobotReport {
     RobotReport {
         label: label.to_string(),
         panel_key: label.to_string(),
@@ -164,12 +167,14 @@ fn test_report(label: &str, chans: Vec<ChanReport>, t1_ms: u64, t2_ms: u64) -> R
         done: 0,
         t1_ms,
         t2_ms,
+        speed,
+        speed_ready: speed > 0.0,
         chans,
     }
 }
 
-fn test_chan_report(id: u64, state: ChanState, speed: f64, in_flight: u64, spans: Vec<Span>) -> ChanReport {
-    ChanReport { id, state, in_flight, spans, done: 0, want: 0, speed }
+fn test_chan_report(id: u64, state: ChanState, in_flight: u64, spans: Vec<Span>) -> ChanReport {
+    ChanReport { id, state, in_flight, spans, done: 0, want: 0 }
 }
 
 #[test]
@@ -189,7 +194,8 @@ async fn dispatch_new_channel_sends_message_only() {
     // 忙碌通道 spans.len()==1 会参选，ECT=(1000+100000)/1；新建=1000/1+150。新建赢。
     let report = test_report(
         "源",
-        vec![test_chan_report(1, ChanState::Busy, 1.0, 100_000, vec![(0, 1000)])],
+        vec![test_chan_report(1, ChanState::Busy, 100_000, vec![(0, 1000)])],
+        1.0,
         100,
         50,
     );
@@ -211,7 +217,8 @@ async fn dispatch_idle_channel_sends_channel_id_only() {
     t.dispatch_era = true;
     let report = test_report(
         "源",
-        vec![test_chan_report(7, ChanState::Idle, 1.0, 0, vec![])],
+        vec![test_chan_report(7, ChanState::Idle, 0, vec![])],
+        1.0,
         0,
         0,
     );
@@ -236,9 +243,9 @@ async fn dispatch_keeps_pending_when_no_candidate() {
     t.dispatch_era = true;
     // 全部忙碌且队列满(spans.len()==2)，无空闲、达到 MAX_K → 无候选。
     let chans: Vec<ChanReport> = (1..=MAX_K as u64)
-        .map(|id| test_chan_report(id, ChanState::Busy, 1.0, 0, vec![(0, 1), (1, 2)]))
+        .map(|id| test_chan_report(id, ChanState::Busy, 0, vec![(0, 1), (1, 2)]))
         .collect();
-    let (handle, mut rx) = spawn_fake_robot(test_report("源", chans, 0, 0));
+    let (handle, mut rx) = spawn_fake_robot(test_report("源", chans, 1.0, 0, 0));
     t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
     dispatch_free(&table, &[handle], &log).await;
@@ -326,20 +333,18 @@ fn split_cuts_degrades_when_segment_too_small() {
 }
 
 #[test]
-fn robot_report_reads_speed_from_last_meter() {
-    // last_meter 现算 robust_rate：封板的轴上有样本就能报速度；无轴记 0。
-    use crate::server::mitm::download::meter;
-    let mut r = test_robot("源", vec![test_chan(1, ChanState::Busy)], 0, 0);
-    // 无 meter → 0
-    assert_eq!(r.report().chans[0].speed, 0.0);
-    let m = meter::open();
-    m.record(1000);
-    m.record(1000);
-    m.seal();
-    if let Some(c) = r.chans.get_mut(0) {
-        c.last_meter = Some(m);
-    }
-    assert!(r.report().chans[0].speed > 0.0, "封板轴应能现算速度");
+fn robot_report_carries_source_speed_not_per_chan() {
+    // 速度是来源级：report 报机器人存好的 speed，通道快照不带速度。
+    let mut r = test_robot("源", vec![test_chan(1, ChanState::Busy), test_chan(2, ChanState::Idle)], 0, 0);
+    assert_eq!(r.report().speed, 0.0, "未记速度时来源速度为 0");
+
+    r.speed = 2.5;
+    r.speed_ready = true;
+    let rep = r.report();
+    assert_eq!(rep.speed, 2.5, "上报来源级速度");
+    assert!(rep.speed_ready, "起跑 ok 对外可见");
+    // 通道快照里没有速度字段——所有通道共用来源级那一个值。
+    assert_eq!(rep.chans.len(), 2);
 }
 
 #[tokio::test]

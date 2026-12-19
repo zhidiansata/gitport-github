@@ -16,10 +16,8 @@ use std::time::{Duration, Instant};
 const PROBE_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 下载读单帧预算（服务端间歇给字节也算，别太激进）。
 const FRAME_BUDGET: Duration = Duration::from_secs(30);
-/// 火警阈值：静默 > max(中位间隙×k, 下限) 即触警下架。自校准基线——慢通道中位间隙大，不误杀；
-/// 四轮实测健康帧间隙全在毫秒级，2s 下限 = 百倍裕度。
-const READ_GAP_K: f64 = 8.0;
-const READ_GAP_FLOOR: Duration = Duration::from_secs(2);
+/// 传输期硬火警：跑起来后某一帧超过 2s 没到 = 通道坏了，报警下架整来源。
+const FRAME_STALL: Duration = Duration::from_secs(2);
 /// 等 total / 等片的轮询间隔。
 const POLL: Duration = Duration::from_millis(80);
 /// 派发器/加速器问机器人的回执超时（与主循环一拍对齐）。
@@ -90,7 +88,7 @@ enum RobotMsg {
     Retire(tokio::sync::oneshot::Sender<()>),
 }
 
-/// 单条通道的回执快照（速度从 last_meter 现算）。
+/// 单条通道的回执快照：只报通道自身状态，不带速度（速度是来源级，归机器人）。
 #[derive(Clone)]
 struct ChanReport {
     id: u64,
@@ -100,8 +98,6 @@ struct ChanReport {
     /// 本通道累计下过 / 这轮分配到的字节（面板明细）。
     done: u64,
     want: u64,
-    /// 实测速度 B/ms；样本 <2 记 0（速度未知）。
-    speed: f64,
 }
 
 /// 机器人回执：被问时现查现回，不读任何共享表里的来源状态。
@@ -115,6 +111,10 @@ struct RobotReport {
     done: u64,
     t1_ms: u64,
     t2_ms: u64,
+    /// 来源级速度 B/ms：起跑 3s 时从第一条通道时间轴现算一次记下，之后固定。
+    speed: f64,
+    /// 起跑 3s 到点对外说 ok——加速器据此判定该源已就绪。
+    speed_ready: bool,
     chans: Vec<ChanReport>,
 }
 
@@ -135,11 +135,18 @@ struct RobotState {
     dying: bool,
     t1_ms: u64,
     t2_ms: u64,
+    /// 来源级速度 B/ms：起跑 3s 时从第一条通道时间轴算一次，之后固定不变。
+    speed: f64,
+    /// 起跑 3s 到点对外说 ok。
+    speed_ready: bool,
+    /// 起跑基准时刻（第一条通道开跑），用于计时 3s。
+    run_at: Option<Instant>,
     chans: Vec<ChanStat>,
 }
 
 impl RobotState {
-    /// 现算快照：速度取每条通道 last_meter 时间轴的鲁棒速率（样本不足记 0）。
+    /// 被问时现查快照：速度取来源级存好的值（不是每条通道各算各的）；
+    /// 通道快照只报自身状态/在途，不带速度。
     fn report(&self) -> RobotReport {
         RobotReport {
             label: self.label.clone(),
@@ -149,6 +156,8 @@ impl RobotState {
             done: self.done,
             t1_ms: self.t1_ms,
             t2_ms: self.t2_ms,
+            speed: self.speed,
+            speed_ready: self.speed_ready,
             chans: self
                 .chans
                 .iter()
@@ -159,11 +168,6 @@ impl RobotState {
                     spans: c.spans.clone(),
                     done: c.done,
                     want: c.want,
-                    speed: c
-                        .last_meter
-                        .as_ref()
-                        .map(|m| m.robust_rate().0)
-                        .unwrap_or(0.0),
                 })
                 .collect(),
         }
@@ -196,8 +200,6 @@ struct TaskTable {
     built_count: usize,
     /// 还在跑的来源任务数。
     alive_workers: usize,
-    /// 加速器起跑基准时刻（起步分片切好那一刻），3s 后触发一次。
-    accel_at: Option<Instant>,
     /// 加速器是否已触发（全程只一次）。
     accel_done: bool,
     /// 已切刀数（故障切尾不计；封顶 32−起步刀数）。
@@ -230,7 +232,6 @@ impl TaskTable {
             spans_ready: false,
             built_count: 0,
             alive_workers: 0,
-            accel_at: None,
             accel_done: false,
             accel_cuts: 0,
             cancel: false,
@@ -661,9 +662,9 @@ async fn download_span(
         if written >= end_now - start {
             break; // 写满当前（可能被切小过的）终点
         }
-        // 自适应预算：爬坡期（首帧未到）按 TTFB_BUDGET 快速下架滞留者；传输期按节奏自校准。
+        // 硬阈值：首帧未到给 3s（TTFB_BUDGET），跑起来后某帧 2s 不到即判坏（FRAME_STALL）。
         let budget = if meter.has_samples() {
-            meter.read_budget(READ_GAP_K, READ_GAP_FLOOR, FRAME_BUDGET)
+            FRAME_STALL
         } else {
             TTFB_BUDGET
         };
@@ -783,6 +784,9 @@ async fn source_worker(
         dying: false,
         t1_ms: 0,
         t2_ms: 0,
+        speed: 0.0,
+        speed_ready: false,
+        run_at: None,
         chans: Vec::new(),
     }));
     // 被问就现查现回——不读任何共享表里的来源状态。
@@ -1284,9 +1288,30 @@ async fn source_worker(
                     let t = table.lock().unwrap();
                     t.cancel || t.streaming
                 };
-                let dying = robot.lock().unwrap_or_else(|e| e.into_inner()).dying;
-                if cancel_streaming || dying {
+                let now = Instant::now();
+                let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                if cancel_streaming || s.dying {
                     break;
+                }
+                // 起跑 3s 到点：从第一条通道时间轴现算一次来源级速度，记下并对外说 ok。
+                // 只算一次；没样本（首片还没吐字节）就记 0，但照样说 ok，交给 TTFB 下架。
+                if !s.speed_ready {
+                    let due = s
+                        .run_at
+                        .map(|at| now.duration_since(at) >= Duration::from_secs(3))
+                        .unwrap_or(false);
+                    if due {
+                        let speed = s
+                            .chans
+                            .first()
+                            .and_then(|c| c.last_meter.as_ref())
+                            .map(|m| m.robust_rate().0)
+                            .unwrap_or(0.0);
+                        s.speed = speed;
+                        s.speed_ready = true;
+                        drop(s);
+                        (log)(&format!("[就绪] {label} 起跑3s ok, 来源速度 {speed:.3} B/ms"));
+                    }
                 }
             }
         }
@@ -1367,6 +1392,10 @@ async fn channel_task(
             if let Some(c) = chan_mut(&mut r, chan_id) {
                 c.state = ChanState::Busy;
                 c.in_flight = end.saturating_sub(start);
+            }
+            // 来源起跑基准：第一条通道开跑那一刻记下，来源线程据此计时 3s 记速度并说 ok。
+            if r.run_at.is_none() {
+                r.run_at = Some(Instant::now());
             }
         }
         match download_span(&mut conn, &mut url, start, end, &table, &robot, chan_id, &log).await {
@@ -1464,24 +1493,25 @@ async fn dispatch_free(
             continue;
         }
         let dialing = rep.chans.iter().any(|c| c.state == ChanState::Dial);
+        // 速度是来源级（机器人起跑3s记下），本来源所有通道共用；没速度(0)的来源不参选。
+        let src_speed = rep.speed;
+        if src_speed <= 0.0 {
+            continue;
+        }
         for c in &rep.chans {
-            // 速度取这条通道 last_meter 现算值；无样本(0)的通道不参选。
-            if c.speed <= 0.0 {
-                continue;
-            }
             let ect = match c.state {
                 ChanState::Dial => continue,
                 ChanState::Idle => {
                     if !c.spans.is_empty() {
                         continue;
                     }
-                    piece as f64 / c.speed + rep.t2_ms as f64
+                    piece as f64 / src_speed + rep.t2_ms as f64
                 }
                 ChanState::Busy => {
                     if c.spans.len() != 1 {
                         continue;
                     }
-                    (piece as f64 + c.in_flight as f64) / c.speed + rep.t2_ms as f64
+                    (piece as f64 + c.in_flight as f64) / src_speed + rep.t2_ms as f64
                 }
             };
             if best.as_ref().map_or(true, |(e, _)| ect < *e) {
@@ -1489,18 +1519,9 @@ async fn dispatch_free(
             }
         }
         if !dialing && total_chans < MAX_K {
-            // 新建候选用本来源速度：取它最快通道的现算速度（没有则用 0 不参选）。
-            let src_speed = rep
-                .chans
-                .iter()
-                .filter(|c| c.speed > 0.0)
-                .map(|c| c.speed)
-                .fold(0.0f64, f64::max);
-            if src_speed > 0.0 {
-                let ect = piece as f64 / src_speed + (rep.t1_ms + rep.t2_ms) as f64;
-                if best.as_ref().map_or(true, |(e, _)| ect < *e) {
-                    best = Some((ect, Pick::New(i)));
-                }
+            let ect = piece as f64 / src_speed + (rep.t1_ms + rep.t2_ms) as f64;
+            if best.as_ref().map_or(true, |(e, _)| ect < *e) {
+                best = Some((ect, Pick::New(i)));
             }
         }
     }
@@ -1650,19 +1671,14 @@ async fn accelerate(
 ) {
     let reports = ask_robots(handles).await;
 
-    // 每个来源取它最快通道的速度（只认 Busy 且有速度的通道）；速度=0 的不进筛选。
+    // 速度是来源级（起跑3s记下），直接取机器人报上来的 speed；速度=0 的不进筛选。
     let mut src_speed: Vec<f64> = vec![0.0; reports.len()];
     for (i, rep) in reports.iter().enumerate() {
         let Some(rep) = rep else { continue };
         if !rep.alive || rep.dying {
             continue;
         }
-        src_speed[i] = rep
-            .chans
-            .iter()
-            .filter(|c| c.state == ChanState::Busy && c.speed > 0.0)
-            .map(|c| c.speed)
-            .fold(0.0f64, f64::max);
+        src_speed[i] = rep.speed;
     }
     let v_fast = src_speed.iter().copied().fold(0.0f64, f64::max);
     if v_fast <= 0.0 {
@@ -1700,7 +1716,7 @@ async fn accelerate(
             continue;
         }
         for c in &rep.chans {
-            if c.state == ChanState::Busy && c.speed > 0.0 {
+            if c.state == ChanState::Busy {
                 holders.push((i, c.clone()));
             }
         }
@@ -1718,14 +1734,15 @@ async fn accelerate(
     let cut_over_ms = 2000.0f64; // ECT 超过 2s 才切
     let mut cuts_raw: Vec<(usize, ChanReport, Span, u64)> = Vec::new();
     for (src_i, c) in &holders {
-        let ect_ms = c.in_flight as f64 / c.speed;
+        let src_speed_i = src_speed[*src_i];
+        let ect_ms = c.in_flight as f64 / src_speed_i;
         if ect_ms <= cut_over_ms {
             continue;
         }
         let Some(&(start, end)) = c.spans.first() else { continue };
         let remaining = c.in_flight.min(end.saturating_sub(start));
         // 留 = 1.5×速度（B/ms × ms = B）；切 = 在途 − 留。
-        let keep = (keep_ms * c.speed) as u64;
+        let keep = (keep_ms * src_speed_i) as u64;
         let cut = remaining.saturating_sub(keep).min(remaining.saturating_sub(1));
         if cut == 0 {
             continue;
@@ -1931,15 +1948,21 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 .collect();
             ui_upsert(&rep.panel_key, &rep.label, rep.done, chans, "");
         }
-        // 加速器：起步分片切好那一刻起 3s，触发一次（不周期、不逐拍切）。
+        // 加速器：加速器不自己计时——收齐在场所有来源线程的起跑3s ok 才正式启动一次。
+        // 在场 = 还活着、有回执的来源；已下架/没回执的不算，不卡住触发器。
         if !streaming {
             let fire = {
-                let mut t = table.lock().unwrap();
-                if t.spans_ready && t.accel_at.is_none() {
-                    t.accel_at = Some(Instant::now());
+                let t = table.lock().unwrap();
+                if t.accel_done {
+                    false
+                } else {
+                    let present: Vec<&RobotReport> = reports
+                        .iter()
+                        .flatten()
+                        .filter(|r| r.alive && !r.dying)
+                        .collect();
+                    !present.is_empty() && present.iter().all(|r| r.speed_ready)
                 }
-                let due = t.accel_at.map(|at| at.elapsed() >= Duration::from_secs(3)).unwrap_or(false);
-                due && !t.accel_done
             };
             if fire {
                 table.lock().unwrap().accel_done = true;
