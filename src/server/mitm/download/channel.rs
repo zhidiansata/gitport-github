@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::server::mitm::download::worker::{chan_alive, chan_mut, stopped, RobotState, Span, TaskTable};
-use crate::robot::dial_h1;
 use crate::server::mitm::download::{cache, probe};
 use crate::server::upstream::{self};
 use crate::util::LogFn;

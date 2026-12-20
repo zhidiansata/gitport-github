@@ -138,52 +138,6 @@ fn with_accept(mut b: http::request::Builder, host: &str) -> http::request::Buil
     b
 }
 
-/// viewscreen 类专用整包拉取：每个请求独占一条 h1.1 连接（向 robot 要，竞速/串发/表外
-/// 三态都在 dial_h1），用完即弃——该域 h2 同连接并发流会被后端串行化+限速（实测三路
-/// 同发头 2.6~4.8s、体 6KB/s、JS 流 45s 饿死），h1.1 天然单流互不挤。
-/// 装死/失败换新连接重试一次。
-pub(in crate::server::mitm) async fn pull_whole_h1(
-    host: &str,
-    url: &str,
-    log: &LogFn,
-    conds: &[(String, String)],
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            (log)(&format!("[库存] {host} h1 换新连接重试整包拉取"));
-        }
-        let (dialed, _) = crate::robot::dial_h1(host, log).await?;
-        let mut sender = upstream::h1_connect(dialed).await?;
-        let req = whole_request(url, host, conds)?;
-        let resp = match upstream::h1_send_on(
-            &mut sender,
-            req,
-            std::time::Duration::from_secs(HEAD_STALL_SECS),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        let (parts, body) = resp.into_parts();
-        observe(host, background_accept(host).as_deref(), &parts.headers, log);
-        let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
-            .await
-            .map_err(|e| format!("收体失败({e})"))?;
-        let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
-        (log)(&format!(
-            "[库存] {host} h1 拉取完成 ({}B, 连接用毕即弃)",
-            collected.len()
-        ));
-        return Ok((parts.status.as_u16(), hdrs, collected));
-    }
-    Err(last_err)
-}
-
 /// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
 fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
     let got = headers
