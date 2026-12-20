@@ -72,8 +72,6 @@ struct ChanReport {
     state: ChanState,
     in_flight: u64,
     spans: Vec<Span>,
-    /// 本通道累计下过 / 这轮分配到的字节（面板明细）。
-    done: u64,
     want: u64,
     /// 这条通道在当前片上的实际速率 B/ms（本片字节 ÷ 自本片首字节以来的时间）；
     /// 不足 OWN_RATE_MIN_SPAN 的历史不予采信，记 None。
@@ -194,7 +192,6 @@ impl RobotState {
                     state: c.state,
                     in_flight: c.in_flight,
                     spans: c.spans.clone(),
-                    done: c.done,
                     want: c.want,
                     own_rate: c.piece_at.and_then(|at| {
                         let span = now.saturating_duration_since(at);
@@ -1215,7 +1212,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     // 全量上板：一开始所有来源都出现，标"建连中"——表示全量建线程。
     // 之后建连成功的由主循环逐拍更新明细；失败的由 AliveGuard 从面板移除。
     for (label, _) in sources.iter() {
-        ui_upsert(label, label, 0, Vec::new(), "建连中");
+        ui_upsert(label, label, 0, 0, 0, 0, "建连中");
     }
 
     let mut handles = Vec::new();
@@ -1303,16 +1300,10 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             if rep.dying {
                 continue;
             }
-            let chans: Vec<ChanInfo> = rep
-                .chans
-                .iter()
-                .map(|c| ChanInfo {
-                    id: c.id,
-                    done: c.done,
-                    want: c.want,
-                })
-                .collect();
-            ui_upsert(&rep.panel_key, &rep.label, rep.done, chans, "");
+            // 来源一行：负责总字节 = 名下所有通道 want 之和；速度机器人报 B/ms，面板按 B/s。
+            let want: u64 = rep.chans.iter().map(|c| c.want).sum();
+            let speed = (rep.speed * 1000.0) as u64;
+            ui_upsert(&rep.panel_key, &rep.label, rep.done, want, rep.chans.len(), speed, "");
         }
         // 加速器：待派队列空了（没活可派）且在场来源都报了起跑3s ok 才启动——
         // 快通道闲着、慢通道攥着大片，正是该切尾的时候。

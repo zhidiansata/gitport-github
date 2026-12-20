@@ -234,14 +234,13 @@ function renderDl(s) {
     + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
   const chans = s.channels || [];
   $('dlChannels').innerHTML = chans.map(c => {
-    // 失败来源已由后端从列表移除，这里剩下的：建连中 / 下载中 / 完成。
+    // 失败来源已由后端从列表移除，这里剩下的：建连中 / 下载中 / 完成。一来源一行。
     const state = c.reason || (c.alive ? '进行中' : '段完');
-    // 每条通道：累计已下 / 这轮分配到的字节。
-    const detail = (c.chans || []).map(ch =>
-      '<div class="meta" style="padding-left:1.2em">通道#' + ch.id + ' ' +
-      fmtBytes(ch.done || 0) + '/' + fmtBytes(ch.want || 0) + '</div>'
-    ).join('');
-    return '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + ' · ' + state + '</div>' + detail;
+    const want = c.want ? ' / ' + fmtBytes(c.want) : '';
+    const n = c.chan_count ? ' · ' + c.chan_count + ' 通道' : '';
+    const spd = c.speed ? ' · ' + fmtBytes(c.speed) + '/s' : '';
+    return '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + want
+      + n + spd + ' · ' + state + '</div>';
   }).join('');
 }
 // 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。

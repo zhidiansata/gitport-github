@@ -163,7 +163,7 @@ fn test_report(label: &str, chans: Vec<ChanReport>, speed: f64, t1_ms: u64, t2_m
 }
 
 fn test_chan_report(id: u64, state: ChanState, in_flight: u64, spans: Vec<Span>) -> ChanReport {
-    ChanReport { id, state, in_flight, spans, done: 0, want: 0, own_rate: None }
+    ChanReport { id, state, in_flight, spans, want: 0, own_rate: None }
 }
 
 #[test]
