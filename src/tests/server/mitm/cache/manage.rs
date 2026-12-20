@@ -61,7 +61,7 @@ async fn sweep_if_due_claims_and_updates() {
 fn sweep_images_grace_window() {
     let (dir, _g) = own_dir("grace");
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/1", 25);
-    put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 31 * 24);
+    put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 32 * 24);
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/3", 1);
     store::sweep_images();
     assert!(
@@ -70,7 +70,7 @@ fn sweep_images_grace_window() {
     );
     assert!(
         !dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/2")).exists(),
-        "31 天无人访问的条目应被删"
+        "32 天无人访问的条目应被删"
     );
     assert!(
         dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/3")).exists(),

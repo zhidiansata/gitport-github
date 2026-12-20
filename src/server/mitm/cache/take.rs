@@ -90,8 +90,9 @@ pub(in crate::server::mitm) async fn get(
                     "direct",
                 ))
             }
-            store::Kind::Content => store::serve_content(log, req, host, path).await,
-            store::Kind::Media => store::serve_content(log, req, host, path).await,
+            store::Kind::Content | store::Kind::Media => {
+                store::serve_content(log, req, host, path).await
+            }
             store::Kind::Whole => store::serve_whole(log, req, host, path).await,
             store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });

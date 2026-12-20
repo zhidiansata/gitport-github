@@ -262,11 +262,6 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     ))
 }
 
-/// 刷新索引时间戳为现在（管向 GitHub 确认"没失效"（304）之后调）。只改内存，不写文件 mtime。
-pub(crate) fn touch(url: &str, _host: &str) {
-    index::touch(url);
-}
-
 // ---------- 写：入库 + 越界淘汰 ----------
 
 /// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
@@ -498,11 +493,6 @@ fn revalidate_conds(
     v
 }
 
-/// 304 续期：GitHub 确认"没失效"——把时间戳重置为现在（保鲜期重新起算），条目不动。
-fn touch_revalidate(url: &str, host: &str) {
-    touch(url, host);
-}
-
 /// 回退：无条件 GET 整包重拉，200 才落盘覆盖（非 200 条目不动，旧版继续顶上）。
 async fn fallback_pull(u: &str, h: &str, lg: &LogFn) -> Result<Cached, String> {
     let (up, _) = crate::pool::get_or_build(h, lg).await?;
@@ -539,7 +529,8 @@ pub(crate) fn revalidate(
             Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &conds).await {
                 Ok((st, _hdrs, _body)) => match classify_probe(st) {
                     ProbeAction::Revalidate => {
-                        touch_revalidate(&u, &h);
+                        // 304 续期：GitHub 确认"没失效"——时间戳重置为现在（保鲜期重新起算），条目不动。
+                        index::touch(&u);
                         Ok(Cached {
                             status: 304,
                             hdrs: Vec::new(),

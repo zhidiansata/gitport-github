@@ -184,20 +184,20 @@ async fn pending_merge_and_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 摸新钉子：取命中永不碰时间戳，只有管 304 确认"没失效"后 touch 刷到现在。
+/// 摸新钉子：取命中永不碰索引时间戳，只有管 304 确认"没失效"后 touch 刷到现在。
 #[test]
-fn touch_refreshes_mtime() {
+fn touch_refreshes_ts() {
     let (dir, _g) = own_dir("touch");
-    let _ = put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
-    backdate(&dir, "https://x/t.js");
-    let path = dir.join(crate::util::stable_hash16("https://x/t.js"));
-    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
-    take("https://x/t.js").expect("应命中");
-    let untouched = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let url = "https://x/t.js";
+    let _ = put(url, "github.githubassets.com", 200, &js_hdrs(), b"t");
+    backdate(&dir, url);
+    let before = super::index::get(url).unwrap().ts;
+    take(url).expect("应命中");
+    let untouched = super::index::get(url).unwrap().ts;
     assert_eq!(untouched, before, "取命中不许碰时间戳（刷新只在管 304 后）");
-    touch("https://x/t.js", "github.githubassets.com");
-    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(after >= untouched, "管确认没失效后必须把时间戳刷到现在");
+    super::index::touch(url);
+    let after = super::index::get(url).unwrap().ts;
+    assert!(after > untouched, "管确认没失效后必须把时间戳刷到现在");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

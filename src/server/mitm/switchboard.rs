@@ -1,12 +1,12 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
 use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
-use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
+use super::super::upstream::stream_on;
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 简单请求判定：GET/HEAD 才有缓存语义。
@@ -211,66 +211,6 @@ fn request_budget(host: &str) -> Duration {
     }
 }
 
-/// 复用失败分断链（连接已没）与超时（对端不答，烧满预算）；不可混为一谈。
-pub(super) fn reuse_failure_text(why: &str, budget: Duration) -> String {
-    if why == ERR_BUDGET_TIMEOUT {
-        format!("响应超时({}s) 放弃复用", budget.as_secs())
-    } else {
-        format!("连接已断({why})")
-    }
-}
-
-/// 复用失败首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
-fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
-    struct Acc {
-        n: u32,
-        timeouts: u32,
-        last_ip: String,
-        last_text: String,
-        since: std::time::Instant,
-    }
-    static ACC: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Acc>>> =
-        std::sync::OnceLock::new();
-
-    let timeout = why == ERR_BUDGET_TIMEOUT;
-    let text = reuse_failure_text(why, budget);
-    let mut g = ACC
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if g.len() >= 128 {
-        g.clear();
-    }
-    let e = g.entry(host.to_string()).or_insert_with(|| Acc {
-        n: 0,
-        timeouts: 0,
-        last_ip: String::new(),
-        last_text: String::new(),
-        since: std::time::Instant::now(),
-    });
-    e.n += 1;
-    if timeout {
-        e.timeouts += 1;
-    }
-    e.last_ip = ip.to_string();
-    e.last_text = text.clone();
-
-    if e.n == 1 {
-        (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
-        return;
-    }
-    if e.since.elapsed() >= Duration::from_secs(60) {
-        let (n, t, last_ip, last_text) = (e.n, e.timeouts, e.last_ip.clone(), e.last_text.clone());
-        (log)(&format!(
-            "[MITM] {host} 60s 内复用失败 {n} 次(超时 {t} / 断开 {}), 最近: {last_text}, IP {last_ip}",
-            n - t
-        ));
-        e.n = 0;
-        e.timeouts = 0;
-        e.since = std::time::Instant::now();
-    }
-}
-
 /// 直连腿：发请求与记账；复用失败与新通道首流失败各给一次重试（失败 IP 记账暂缓），全败才认输。
 pub(super) async fn get_direct(
     log: &LogFn,
@@ -337,7 +277,7 @@ pub(super) async fn get_direct(
                         up.ip
                     ));
                 } else {
-                    note_reuse_failure(log, host, &up.ip, &e, budget);
+                    quiet::note_reuse_failure(log, host, &up.ip, &e, budget);
                 }
                 let quota_left = if fresh { !fresh_retried } else { !retried };
                 if !quota_left {
