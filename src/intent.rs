@@ -213,6 +213,15 @@ pub(crate) fn is_media_suffix(path: &str) -> bool {
     suffixes.iter().any(|e| p.ends_with(*e))
 }
 
+/// 库存落盘判定用：路径（剥掉查询串）是否以资产后缀字典（js/mjs/css/woff/woff2/ttf/otf）
+/// 结尾。与路由表 `.{asset}` 通配同字典，语义同源——viewscreen 页面/埋点不是资产，
+/// 只拉直答不落盘；CSS/JS 才入库。
+pub(crate) fn is_asset_suffix(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    let (_, suffixes): &(&str, &[&str]) = &DICTS[0]; // DICTS[0] = asset 字典
+    suffixes.iter().any(|e| p.ends_with(*e))
+}
+
 #[cfg(test)]
 #[path = "tests/intent.rs"]
 mod intent_tests;

@@ -811,7 +811,8 @@ pub(in crate::server::mitm) async fn serve_assets(
 // ---------- 整包直答（viewscreen）：每请求独占一条 h1.1，单流互不挤 ----------
 
 /// viewscreen 直答：向 robot 要一条 h1.1（竞速/串发/表外三态在 dial_h1），发不带 Range
-/// 的整包 GET，拉完入库，连接用完即弃——该域 h2 同连接并发流会被后端串行化+限速（实测）。
+/// 的整包 GET，连接用完即弃——该域 h2 同连接并发流会被后端串行化+限速（实测）。
+/// 落盘判定：只有资产后缀（css/js/...）入库；页面/埋点只拉直答不落盘（库存不收 HTML 壳与埋点）。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
     host: &str,
@@ -821,8 +822,10 @@ pub(in crate::server::mitm) async fn serve_whole(
         let h = host.to_string();
         Ok(async move {
             let (st, hdrs, body) = super::fetch::pull_whole_h1(&h, &u, &lg, &[]).await?;
-            if let Err(e) = put(&u, &h, st, &hdrs, &body) {
-                (lg)(&format!("[库存] {u} 入库失败({e})"));
+            if crate::intent::is_asset_suffix(&u) {
+                if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                    (lg)(&format!("[库存] {u} 入库失败({e})"));
+                }
             }
             Ok(Cached {
                 status: st,
