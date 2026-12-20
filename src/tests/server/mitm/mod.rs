@@ -4,18 +4,13 @@ use super::*;
 /// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
 #[test]
 fn inventory_mark_survives_into_no_store_decision() {
-    let mut resp = crate::server::mitm::cache::store::response_from_strings(
-        200,
-        &[],
-        bytes::Bytes::new(),
-        None,
-    );
+    let mut resp = crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new());
     resp.extensions_mut().insert(InventoryBacked);
     let (parts, _) = resp.into_parts();
     assert!(parts.extensions.get::<InventoryBacked>().is_some());
 
     let plain =
-        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new(), None);
+        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new());
     let (parts, _) = plain.into_parts();
     assert!(parts.extensions.get::<InventoryBacked>().is_none());
 }

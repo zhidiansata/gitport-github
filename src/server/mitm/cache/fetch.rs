@@ -42,15 +42,26 @@ pub(in crate::server::mitm) async fn pull(
     fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
 }
 
-/// 资产任务拉取（存在途任务用）：调用方给池通道 + 拒流重试；不带条件头（要全量 200 入库，不替浏览器做 304 舞），防盗链域带 Referer。
-pub(in crate::server::mitm) async fn pull_on(
-    up: crate::pool::ledger::H2Upstream,
-    url: &str,
-    host: &str,
-    referer: Option<&str>,
+/// 分片整包交付（取的资格表分支/总机 Shard 路由共用）：拉取→组装，失败记日志回 502。
+pub(in crate::server::mitm) async fn deliver(
     log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    fetch_retried(&up, host, url, referer, &[], log).await
+    req: &hyper::Request<Incoming>,
+    host: &str,
+    path: &str,
+) -> Result<
+    (axum::response::Response<BoxBody>, &'static str),
+    axum::response::Response<BoxBody>,
+> {
+    match pull(log, req, host).await {
+        Ok((st, hdrs, body)) => Ok((
+            super::store::response_from_strings(st, &hdrs, body),
+            "shard",
+        )),
+        Err(e) => {
+            (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
+            Err(super::super::plain_502())
+        }
+    }
 }
 
 /// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET；
@@ -125,20 +136,30 @@ fn whole_request(
         .header("accept", "*/*")
         .header("user-agent", upstream::BROWSER_UA);
     b = with_accept(b, host);
-    for (k, v) in conds {
-        let name: &'static str = if k == "if-modified-since" {
-            "if-modified-since"
-        } else {
-            "if-none-match"
-        };
-        b = b.header(
-            name,
-            hyper::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("条件头 {k} 构造失败: {e}"))?,
-        );
+    for (name, value) in cond_headers(conds)? {
+        b = b.header(name, value);
     }
     b.body(upstream::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))
+}
+
+/// 条件头名字回映到 'static 字面量（conds 只会来自这两个固定头名）。
+fn cond_headers(
+    conds: &[(String, String)],
+) -> Result<Vec<(&'static str, hyper::header::HeaderValue)>, String> {
+    conds
+        .iter()
+        .map(|(k, v)| {
+            let name: &'static str = if k == "if-modified-since" {
+                "if-modified-since"
+            } else {
+                "if-none-match"
+            };
+            let value = hyper::header::HeaderValue::from_str(v)
+                .map_err(|e| format!("条件头 {k} 构造失败: {e}"))?;
+            Ok((name, value))
+        })
+        .collect()
 }
 
 fn path_of_url(url: &str) -> &str {
@@ -172,8 +193,8 @@ where
     }
 }
 
-/// H2 整单拉取 + 拒流重试（重试协议见 retry_on_refused）。
-async fn fetch_retried(
+/// H2 整单拉取 + 拒流重试（重试协议见 retry_on_refused）；资产任务拉取（存在途任务用）也走此。
+pub(in crate::server::mitm) async fn fetch_retried(
     up: &crate::pool::ledger::H2Upstream,
     host: &str,
     url: &str,
@@ -201,7 +222,14 @@ async fn fetch_bytes(
     conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     // 初片请求：按压缩标记申请 + Range 首段；防盗链域（如 pximg）带上 Referer。
-    let req2 = probe_request(url, host, referer, conds)?;
+    let req2 = range_request(
+        url,
+        0,
+        SEGMENT_BYTES - 1,
+        background_accept(host).as_deref(),
+        referer,
+        conds,
+    )?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
         upstream::h2_send(up, &req2, &None::<Bytes>),
@@ -336,52 +364,15 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// 初片请求构造（h1/h2 两路共用）：按压缩标记申请 + Range 首段、防盗链域带 Referer；conds = 浏览器条件头，库存传空表要全量 200。
-fn probe_request(
-    url: &str,
-    host: &str,
-    referer: Option<&str>,
-    conds: &[(String, String)],
-) -> Result<hyper::Request<BoxBody>, String> {
-    let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![(
-        "accept",
-        hyper::header::HeaderValue::from_static("*/*"),
-    )];
-    if let Some(enc) = background_accept(host) {
-        let value = hyper::header::HeaderValue::from_str(&enc)
-            .map_err(|e| format!("段压缩头构造失败: {e}"))?;
-        extra.push(("accept-encoding", value));
-    }
-    for (k, v) in conds {
-        // 名字回映到 'static 字面量（conds 只会来自这两个固定头名）。
-        let name: &'static str = if k == "if-modified-since" {
-            "if-modified-since"
-        } else {
-            "if-none-match"
-        };
-        extra.push((
-            name,
-            hyper::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("条件头 {k} 构造失败: {e}"))?,
-        ));
-    }
-    if let Some(r) = referer {
-        extra.push((
-            "referer",
-            hyper::header::HeaderValue::from_str(r)
-                .map_err(|e| format!("referer 头构造失败: {e}"))?,
-        ));
-    }
-    upstream::get_range(url, 0, SEGMENT_BYTES - 1, extra)
-}
-
-/// 段请求构造（h1/h2 两腿共用）：用初片实际编码申请（全程同编码防漂移），防盗链域带 Referer。
+/// Range GET 统一构造（初片/续段共用）：按压缩标记申请（全程同编码防漂移）+ Range、
+/// 防盗链域带 Referer；conds = 浏览器条件头，续段与库存传空表。
 fn range_request(
     url: &str,
     a: u64,
     b: u64,
     enc: Option<&str>,
     referer: Option<&str>,
+    conds: &[(String, String)],
 ) -> Result<hyper::Request<BoxBody>, String> {
     let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![(
         "accept",
@@ -392,6 +383,7 @@ fn range_request(
             .map_err(|e| format!("段压缩头构造失败: {e}"))?;
         extra.push(("accept-encoding", value));
     }
+    extra.extend(cond_headers(conds)?);
     if let Some(r) = referer {
         extra.push((
             "referer",
@@ -459,7 +451,7 @@ async fn pull_range(
         }
         let seg: Result<Vec<u8>, String> = async {
             // 用初片实际编码申请段，保证全程同编码；初片没压（None）则段也不申请。
-            let req = range_request(url, a, b, anchor_enc, referer)?;
+            let req = range_request(url, a, b, anchor_enc, referer, &[])?;
             let resp = tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
                 upstream::h2_send(up, &req, &None::<Bytes>),

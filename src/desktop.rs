@@ -319,6 +319,19 @@ fn spawn_tray(
                         return;
                     }
                 };
+                // 系统默认图标兜底：重试用 LR_SHARED 共享句柄。
+                let sys_icon = |shared: bool| {
+                    LoadImageW(
+                        None,
+                        IDI_APPLICATION,
+                        IMAGE_ICON,
+                        32,
+                        32,
+                        if shared { LR_SHARED } else { LR_DEFAULTCOLOR },
+                    )
+                    .map(|h| HICON(h.0))
+                    .unwrap_or_default()
+                };
                 // 图标取 exe 内嵌资源 1（assets/app.rc），失败退系统默认。
                 let hicon: HICON = match LoadImageW(
                     Some(hinst),
@@ -329,19 +342,13 @@ fn spawn_tray(
                     LR_DEFAULTCOLOR,
                 ) {
                     Ok(h) => HICON(h.0),
-                    Err(_) => {
-                        LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
-                            .map(|h| HICON(h.0))
-                            .unwrap_or_default()
-                    }
+                    Err(_) => sys_icon(false),
                 };
                 TRAY_ICON.store(hicon.0 as isize, Ordering::Relaxed);
                 let (mut ok, mut err) = tray_add(hwnd, hicon);
                 if !ok {
                     // 图标句柄有问题时换系统默认图标再试。
-                    let sys_icon = LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, 32, 32, LR_SHARED)
-                        .map(|h| HICON(h.0))
-                        .unwrap_or_default();
+                    let sys_icon = sys_icon(true);
                     let (ok2, err2) = tray_add(hwnd, sys_icon);
                     if ok2 {
                         TRAY_ICON.store(sys_icon.0 as isize, Ordering::Relaxed);
@@ -676,14 +683,19 @@ fn show_or_open(
     }
 }
 
-/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
-fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
-    save_window_rect(slot);
-    tray_hidden.store(true, Ordering::SeqCst);
+/// 清窗槽：释放 WebView2 与窗口句柄，熄窗标记（收托盘/退出/外部销毁共用）。
+fn clear_slot(slot: &Mutex<WinSlot>) {
     let mut g = slot.lock().unwrap();
     g.wv = None;
     g.win = None;
     WIN_ALIVE.store(false, Ordering::SeqCst);
+}
+
+/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
+fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
+    save_window_rect(slot);
+    tray_hidden.store(true, Ordering::SeqCst);
+    clear_slot(slot);
 }
 
 pub struct DesktopArgs {
@@ -717,12 +729,7 @@ pub fn run(args: DesktopArgs) -> ! {
         if !quitting2.swap(true, Ordering::SeqCst) {
             save_window_rect(&slot2);
             // 先释放 WebView2，浏览器退出后用户数据目录才解锁。
-            {
-                let mut g = slot2.lock().unwrap();
-                g.wv = None;
-                g.win = None;
-                WIN_ALIVE.store(false, Ordering::SeqCst);
-            }
+            clear_slot(&slot2);
             (on_quit2)(); // 撤系统代理 + 停代理核心
             *cf = ControlFlow::Exit;
         }
@@ -801,12 +808,7 @@ pub fn run(args: DesktopArgs) -> ! {
                 event: WindowEvent::Destroyed,
                 ..
             } => {
-                {
-                    let mut g = slot.lock().unwrap();
-                    g.win = None;
-                    g.wv = None;
-                    WIN_ALIVE.store(false, Ordering::SeqCst);
-                }
+                clear_slot(&slot);
                 if !WV_FAILED.load(Ordering::SeqCst)
                     && !quitting.load(Ordering::SeqCst)
                     && !tray_hidden.swap(false, Ordering::SeqCst)

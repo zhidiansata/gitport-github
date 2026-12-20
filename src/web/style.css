@@ -93,7 +93,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .head-row{margin-top:0}
 .view-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
 #view-logs .view-toolbar{margin-bottom:4px} /* 日志页：工具栏贴紧日志框，多让出显示空间 */
-.view-toolbar .hint{margin:0}
 
 .btn{border:1px solid var(--line-strong);background:var(--panel-2);border-radius:8px;
      padding:7px 15px;font-size:13px;font-weight:500;cursor:pointer;color:var(--mid);
@@ -150,10 +149,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 /* 用法试探没过：标红不进链，留着让用户改或删 */
 .text-input.invalid{border-color:var(--red-line);color:var(--red)}
 .text-input::placeholder{color:var(--faint)}
-/* Worker 代码块：mono、可滚动、深一层底 */
-.code{margin-top:9px;background:var(--panel-2);border:1px solid var(--line-strong);border-radius:9px;
-      padding:12px 14px;font:12px var(--mono);color:var(--mid);line-height:1.7;white-space:pre-wrap;
-      word-break:break-all;max-height:260px;overflow:auto}
 /* 自定义镜像行：地址 + 启停 + 垃圾桶 */
 .mirror-row{display:flex;gap:10px;align-items:center;margin-bottom:10px}
 .mirror-row .text-input{margin-top:0;flex:1;max-width:none}
@@ -163,9 +158,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
           transition:color .15s,border-color .15s;flex-shrink:0}
 .icon-btn:hover{color:var(--red);border-color:var(--red-line)}
 .icon-btn svg{display:block}
-/* 部署教程步骤截图 */
-.guide-step{margin-top:10px}
-.guide-step img{width:100%;max-width:640px;border:1px solid var(--line-strong);border-radius:10px;display:block}
 
 .set-row{display:flex;align-items:center;gap:20px;padding:6px 0}
 .set-row + .set-row{margin-top:10px;padding-top:16px;border-top:1px solid var(--line)}

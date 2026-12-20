@@ -204,7 +204,7 @@ impl ProxyServer {
 
         if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
             if recv > 0 {
-                pool::cursor_note(&host, &ip, true);
+                pool::cursor_note(&host, &ip);
             } else {
                 pool::note_failure(&host, &ip, None).await;
             }
@@ -302,7 +302,7 @@ impl ProxyServer {
         };
         if crate::robot::route::is_managed(&host) && ip != "system-dns" {
             if recv > 0 {
-                pool::cursor_note(&host, &ip, true);
+                pool::cursor_note(&host, &ip);
             } else {
                 pool::note_failure(&host, &ip, None).await;
             }

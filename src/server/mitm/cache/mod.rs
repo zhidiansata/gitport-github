@@ -10,11 +10,6 @@ pub(in crate::server::mitm) mod fetch;
 
 // ---------- 内容资格表：哪些请求算"内容类"，该进缓存这扇门 ----------
 
-/// 内容资格表：URL 表没命中的请求里，剩媒体后缀路径判断。后缀字典在 intent 表，此处只查。
-pub(in crate::server::mitm) fn takes(path_with_query: &str) -> bool {
-    crate::intent::is_media_suffix(path_with_query)
-}
-
 /// 缓存门准入：GET、不带 Range、不带 no-cache（强刷必须绕过缓存）。
 pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::HeaderMap) -> bool {
     method == http::Method::GET

@@ -24,8 +24,7 @@ pub struct App {
 impl App {
     /// LogFn 拼装的唯一出口。
     fn log_fn(&self) -> crate::util::LogFn {
-        let logs = self.logs.clone();
-        Arc::new(move |m: &str| logs.log(m))
+        self.logs.log_fn()
     }
 }
 

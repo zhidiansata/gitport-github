@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use crate::pool::ledger::{
     cached_for_host, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
@@ -18,14 +18,7 @@ async fn mk_up(ip: &str) -> H2Upstream {
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    H2Upstream {
-        ip: ip.to_string(),
-        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        hosts: vec![ip.to_string()],
-        inflight: Arc::new(AtomicU32::new(0)),
-        close: std::sync::Arc::new(tokio::sync::Notify::new()),
-        send,
-    }
+    H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
 }
 
 /// 造能回 200 并把 `:authority` 回显到响应头的活连接。
@@ -55,14 +48,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    H2Upstream {
-        ip: ip.to_string(),
-        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        hosts: vec![ip.to_string()],
-        inflight: Arc::new(AtomicU32::new(0)),
-        close: std::sync::Arc::new(tokio::sync::Notify::new()),
-        send,
-    }
+    H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
 }
 
 /// 池按 id 存：一条通道一个坑，同 IP 两条也各占一坑、互不覆盖。
@@ -543,7 +529,7 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .key
         .clone();
     // 前提：先驻留 head 且给它非零延迟，才能验证失败后是被清空而非填下一个。
-    crate::pool::cursor_note("github.com", &head, true);
+    crate::pool::cursor_note("github.com", &head);
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用腿的失败也必须作废——这是本次改动的核心。

@@ -1,13 +1,14 @@
 ﻿//! 独立来源编排纯逻辑单测：区间均分、待派队列弹出/回队、抢探路、派发通知、来源收口、URL 装配。
 
 use super::*;
+use super::channel::stream_to_file;
 
 #[test]
 fn spans_are_split_by_channel_count_not_fixed_size() {
     // 片数 = 通道数，不是固定大小。12 个通道切 12 片。
     let total = 132_861_859u64;
     let channels = 12usize;
-    let spans = plan_spans(total, channels);
+    let spans = plan_spans_with_head(total, channels, 0);
     assert_eq!(spans.len(), channels, "片数必须等于通道数");
     assert_eq!(spans.first().unwrap().0, 0);
     assert_eq!(spans.last().unwrap().1, total, "末片恰吃到 total");
@@ -25,7 +26,7 @@ fn spans_are_split_by_channel_count_not_fixed_size() {
 fn spans_one_channel_one_span() {
     // 单通道：一片吃下全部。
     let total = 500_000u64;
-    let spans = plan_spans(total, 1);
+    let spans = plan_spans_with_head(total, 1, 0);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0], (0, total));
 }
@@ -33,7 +34,7 @@ fn spans_one_channel_one_span() {
 #[test]
 fn spans_more_channels_than_bytes_skips_empty_ranges() {
     // 通道比字节还多：只产出有字节的区间，空片直接丢弃。
-    let spans = plan_spans(3, 8);
+    let spans = plan_spans_with_head(3, 8, 0);
     assert_eq!(spans.len(), 3);
     assert_eq!(spans, vec![(0, 1), (1, 2), (2, 3)]);
     let covered: u64 = spans.iter().map(|(s, e)| e - s).sum();
@@ -88,7 +89,6 @@ fn test_robot(label: &str, chans: Vec<ChanStat>, t1_ms: u64, t2_ms: u64) -> Robo
         panel_key: label.to_string(),
         base_url: "https://example.com/file.zip".to_string(),
         done: 0,
-        alive: true,
         dying: false,
         t1_ms,
         t2_ms,
@@ -151,7 +151,6 @@ fn test_report(label: &str, chans: Vec<ChanReport>, speed: f64, t1_ms: u64, t2_m
     RobotReport {
         label: label.to_string(),
         panel_key: label.to_string(),
-        alive: true,
         dying: false,
         done: 0,
         t1_ms,

@@ -12,7 +12,7 @@ use crate::settings;
 use crate::util::{lock, LogFn};
 use hands::Dialed;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
@@ -283,7 +283,6 @@ pub async fn h2_from_dialed(
     ip: &str,
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
-    use ledger::NEXT_ID;
     // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度不预分配内存，连接级须一次给足。
     let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
     let mut cb = h2::client::Builder::new();
@@ -309,26 +308,17 @@ pub async fn h2_from_dialed(
     } else {
         vec![host.to_string()]
     };
-    // id 建连时定下，驱动据此精确自摘。
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let close = Arc::new(tokio::sync::Notify::new());
-    // 连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
+    // id 建连时定下，驱动据此精确自摘；连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
+    let up = H2Upstream::new(ip.to_string(), hosts, send);
     ledger::spawn_conn_driver(ledger::ConnDriver {
-        ip: ip.to_string(),
-        id,
+        ip: up.ip.clone(),
+        id: up.id,
         conn,
         session,
-        close: close.clone(),
+        close: up.close.clone(),
         log: log.clone(),
     });
-    Ok(H2Upstream {
-        ip: ip.to_string(),
-        id,
-        hosts,
-        inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        close,
-        send,
-    })
+    Ok(up)
 }
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */

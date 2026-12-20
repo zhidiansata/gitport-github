@@ -5,7 +5,6 @@ use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -119,11 +118,10 @@ async fn doh_json_query(
     name: &str,
     rr: u16,
 ) -> Result<String, String> {
-    use crate::pool::ledger::{H2Upstream, NEXT_ID};
+    use crate::pool::ledger::H2Upstream;
     use crate::server::upstream::empty_body;
     use crate::server::upstream::h2_send;
     use http_body_util::BodyExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
     let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
         .map_err(|e| format!("DoH {ip} SNI 失败: {e}"))?;
@@ -146,14 +144,7 @@ async fn doh_json_query(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let up = H2Upstream {
-        ip: ip.to_string(),
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        hosts: Vec::new(),
-        inflight: Arc::new(AtomicU32::new(0)),
-        close: Arc::new(tokio::sync::Notify::new()),
-        send,
-    };
+    let up = H2Upstream::new(ip.to_string(), Vec::new(), send);
     // h2 从绝对 URI 取 :authority/:path，不用再手塞 host 头。
     let req = hyper::Request::builder()
         .method(http::Method::GET)

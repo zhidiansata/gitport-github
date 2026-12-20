@@ -47,33 +47,34 @@ pub(crate) fn first_time(tag: &str, host: &str) -> bool {
     g.insert(format!("{tag}\u{1}{host}"))
 }
 
-/// 复用连接成功记账：每 host 每 60s 汇总一行（含最近 IP）。
-pub(super) fn note_reuse(log: &LogFn, host: &str, ip: &str, ms: u64) {
+/// 复用记账共用骨架：表满清空 → 取/建本 host 窗口 → 计数 + 记最近 IP → 交给调用方补差异。
+fn with_window(key: String, ip: &str, f: impl FnOnce(&mut Win)) {
     let mut g = windows().lock().unwrap();
     if g.len() >= 128 {
         g.clear();
     }
-    let e = g
-        .entry(format!("ok\u{1}{host}"))
-        .or_insert_with(Win::start);
+    let e = g.entry(key).or_insert_with(Win::start);
     e.n += 1;
-    e.sum += ms;
     e.last_ip = ip.to_string();
-    if e.since.elapsed() >= Duration::from_secs(60) {
-        let last = e.last_ip.clone();
-        (log)(&format!(
-            "[上游] {host} 复用连接 {} 次, 均 {}ms, 最近 {last}",
-            e.n,
-            e.sum / e.n
-        ));
-        *e = Win {
-            n: 0,
-            sum: 0,
-            since: Instant::now(),
-            last_ip: last,
-            last_text: String::new(),
-        };
-    }
+    f(e);
+}
+
+/// 复用连接成功记账：每 host 每 60s 汇总一行（含最近 IP）。
+pub(super) fn note_reuse(log: &LogFn, host: &str, ip: &str, ms: u64) {
+    with_window(format!("ok\u{1}{host}"), ip, |e| {
+        e.sum += ms;
+        if e.since.elapsed() >= Duration::from_secs(60) {
+            let last = e.last_ip.clone();
+            (log)(&format!(
+                "[上游] {host} 复用连接 {} 次, 均 {}ms, 最近 {last}",
+                e.n,
+                e.sum / e.n
+            ));
+            e.n = 0;
+            e.sum = 0;
+            e.since = Instant::now();
+        }
+    });
 }
 
 /// 复用失败分断链（连接已没）与超时（对端不答，烧满预算）；不可混为一谈。
@@ -89,31 +90,24 @@ pub(super) fn reuse_failure_text(why: &str, budget: Duration) -> String {
 pub(super) fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
     let timeout = why == ERR_BUDGET_TIMEOUT;
     let text = reuse_failure_text(why, budget);
-    let mut g = windows().lock().unwrap();
-    if g.len() >= 128 {
-        g.clear();
-    }
-    let e = g
-        .entry(format!("fail\u{1}{host}"))
-        .or_insert_with(Win::start);
-    e.n += 1;
-    if timeout {
-        e.sum += 1;
-    }
-    e.last_ip = ip.to_string();
-    e.last_text = text.clone();
-    if e.n == 1 {
-        (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
-        return;
-    }
-    if e.since.elapsed() >= Duration::from_secs(60) {
-        let (n, t, last_ip, last_text) = (e.n, e.sum, e.last_ip.clone(), e.last_text.clone());
-        (log)(&format!(
-            "[MITM] {host} 60s 内复用失败 {n} 次(超时 {t} / 断开 {}), 最近: {last_text}, IP {last_ip}",
-            n - t
-        ));
-        e.n = 0;
-        e.sum = 0;
-        e.since = Instant::now();
-    }
+    with_window(format!("fail\u{1}{host}"), ip, |e| {
+        if timeout {
+            e.sum += 1;
+        }
+        e.last_text = text.clone();
+        if e.n == 1 {
+            (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
+            return;
+        }
+        if e.since.elapsed() >= Duration::from_secs(60) {
+            let (n, t, last_ip, last_text) = (e.n, e.sum, e.last_ip.clone(), e.last_text.clone());
+            (log)(&format!(
+                "[MITM] {host} 60s 内复用失败 {n} 次(超时 {t} / 断开 {}), 最近: {last_text}, IP {last_ip}",
+                n - t
+            ));
+            e.n = 0;
+            e.sum = 0;
+            e.since = Instant::now();
+        }
+    });
 }

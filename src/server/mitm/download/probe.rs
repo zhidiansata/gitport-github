@@ -16,7 +16,7 @@ pub(crate) enum FirstFrame {
     Timeout,
 }
 
-/// 限时等首个非空数据帧（探路与流式下载共用）：空帧（h2 头帧）跳过，错误/流尽/超时收手；body 所有权原样奉还。
+/// 限时等首个非空数据帧（200 流式切换专用）：空帧（h2 头帧）跳过，错误/流尽/超时收手；body 所有权原样奉还。
 pub(crate) async fn first_data_frame(body: BoxBody, deadline: Instant) -> (FirstFrame, BoxBody) {
     let mut body = body;
     loop {

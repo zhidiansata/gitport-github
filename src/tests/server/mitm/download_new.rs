@@ -81,7 +81,7 @@ fn target_path_never_overwrites_existing_file() {
     let url = "https://github.com/a/b/releases/download/v1/app.exe";
     std::fs::write(dir.join("app.exe"), b"old").expect("写原文件");
 
-    let p = target_path(dir.to_str().expect("utf8 路径"), url).expect("取保存路径");
+    let p = target_path_named(dir.to_str().expect("utf8 路径"), &file_name_of(url)).expect("取保存路径");
     assert_eq!(
         p.file_name().and_then(|s| s.to_str()),
         Some("app (1).exe"),

@@ -3,7 +3,6 @@
 //! 200 单源流式写到底。meter 时间轴驱动自适应警报，异常来源下架、未完成区间回队重派。
 
 pub(crate) mod cache;
-pub(crate) mod meter;
 pub(crate) mod probe;
 pub(crate) mod worker;
 
@@ -12,7 +11,7 @@ use crate::util::LogFn;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 显示采样周期：速度与进度按这个节奏刷新。
 const UI_TICK: Duration = Duration::from_millis(100);
@@ -81,32 +80,12 @@ fn status_slot() -> &'static Mutex<DownloadStatus> {
 /// 总落盘字节（含首片）——恒等于账本 done，独立采样任务读它算速度与进度。
 pub(crate) static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
 
-/// run() 存活期间挂着采样任务，任何 return 都随 Drop 掐掉；UI 进度采样与首包胜出共用。
+/// run() 存活期间挂着 UI 速度采样任务，任何 return 都随 Drop 掐掉。
 pub(crate) struct SamplerGuard(tokio::task::JoinHandle<()>);
 impl Drop for SamplerGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// 速度采样（与首包胜出同口径）：100ms 一拍读 TOTAL_DONE，速度 = 相邻两拍差值 ÷ 实际经过时间；每拍回调 (速度, 当前字节)。
-pub(crate) fn spawn_speed_sampler(
-    mut on_tick: impl FnMut(u64, u64) + Send + 'static,
-) -> SamplerGuard {
-    SamplerGuard(tokio::spawn(async move {
-        let mut prev = TOTAL_DONE.load(Ordering::Relaxed);
-        let mut at = Instant::now();
-        loop {
-            tokio::time::sleep(UI_TICK).await;
-            let now_at = Instant::now();
-            let elapsed = now_at.duration_since(at).as_secs_f64();
-            let now = TOTAL_DONE.load(Ordering::Relaxed);
-            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
-            prev = now;
-            at = now_at;
-            on_tick(speed, now);
-        }
-    }))
 }
 
 /// 查当前下载进度。
@@ -219,24 +198,16 @@ fn target_path_named(dir: &str, name: &str) -> Result<std::path::PathBuf, String
     Err("同名文件过多(999 个)，请换保存目录".to_string())
 }
 
-/// 从 URL 末尾取文件名；剥查询串、只留最后一段、过滤目录分隔符，空名兜底。
+/// 从 URL 末尾取文件名；剥查询串、只留最后一段（'/' 或 '\' 之后）、空名兜底。
 fn file_name_of(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    let name = without_query
-        .rsplit('/')
+    url.split('?')
         .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download.bin");
-    name.rsplit('\\')
+        .unwrap_or(url)
+        .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("download.bin")
         .to_string()
-}
-
-/// 保存路径：URL 自带文件名（分段模式用）。
-fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
-    target_path_named(dir, &file_name_of(url))
 }
 
 /// 落盘文件名：服务器给了名字（Content-Disposition）就优先用，没有才退回 URL 末段。
@@ -248,7 +219,7 @@ fn target_path_named_or_url(
 ) -> Result<std::path::PathBuf, String> {
     match name {
         Some(n) => target_path_named(dir, n),
-        None => target_path(dir, url),
+        None => target_path_named(dir, &file_name_of(url)),
     }
 }
 

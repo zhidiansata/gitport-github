@@ -313,7 +313,7 @@ async fn stream_passthrough(
     match timed {
         Ok(Ok(resp)) => {
             *info.lock().unwrap() = (up.ip.clone(), up.id);
-            pool::cursor_note(host, &up.ip, true);
+            pool::cursor_note(host, &up.ip);
             (log)(&format!(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
                 t0.elapsed().as_millis()

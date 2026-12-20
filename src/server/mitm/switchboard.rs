@@ -136,16 +136,7 @@ pub(super) async fn dispatch(
         }
         // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘。
         // 分片无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
-        Route::Shard => match cache::fetch::pull(log, req, host).await {
-            Ok((st, hdrs, body)) => Ok((
-                cache::store::response_from_strings(st, &hdrs, body, None),
-                "shard",
-            )),
-            Err(e) => {
-                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
-                Err(super::plain_502())
-            }
-        },
+        Route::Shard => cache::fetch::deliver(log, req, host, path).await,
         // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
         Route::Direct => {
             let resp = direct_full(log, req, out_body, host, path, info, replay).await;
@@ -260,7 +251,7 @@ pub(super) async fn get_direct(
                 }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。
-                pool::cursor_note(host, &ip, true);
+                pool::cursor_note(host, &ip);
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
                 } else {
@@ -321,7 +312,7 @@ fn meter_body(
         first_frame: std::sync::Mutex<Option<std::time::Instant>>,
     }
     impl WatchInner {
-        fn on_frame(&self, _n: usize) {
+        fn on_frame(&self) {
             let mut g = self.first_frame.lock().unwrap();
             if g.is_none() {
                 *g = Some(std::time::Instant::now());
@@ -361,8 +352,8 @@ fn meter_body(
     }
     // 闭包持有 inner，生命周期跟 body 走。
     let body = http_body_util::BodyExt::map_frame(body, move |frame| {
-        if let Some(d) = frame.data_ref() {
-            inner.on_frame(d.len());
+        if frame.data_ref().is_some() {
+            inner.on_frame();
         }
         frame
     });

@@ -3,7 +3,6 @@
 
 use super::fetch;
 use super::store;
-use super::takes;
 use crate::server::mitm::UpstreamInfo;
 use crate::server::upstream::BoxBody;
 use crate::util::LogFn;
@@ -63,8 +62,7 @@ pub(in crate::server::mitm) async fn get(
                     super::index::touch(&url);
                 }
             }
-            let resp =
-                store::response_from_strings(cached.status, &cached.hdrs, cached.body, None);
+            let resp = store::response_from_strings(cached.status, &cached.hdrs, cached.body);
             return Some(Ok((resp, "store")));
         }
         // 未命中按拉法叫存。
@@ -93,22 +91,13 @@ pub(in crate::server::mitm) async fn get(
             store::Kind::Content | store::Kind::Media => {
                 store::serve_content(log, req, host, path).await
             }
-            store::Kind::Whole => store::serve_whole(log, req, host, path).await,
+            store::Kind::Whole => store::serve_whole(log, host, path).await,
             store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });
     }
     // 内容资格表（表外媒体）：分片只拉不存，不登记、不落盘。
-    if takes(path) {
-        return Some(match fetch::pull(log, req, host).await {
-            Ok((st, hdrs, body)) => Ok((
-                store::response_from_strings(st, &hdrs, body, None),
-                "shard",
-            )),
-            Err(e) => {
-                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
-                Err(super::super::plain_502())
-            }
-        });
+    if crate::intent::is_media_suffix(path) {
+        return Some(fetch::deliver(log, req, host, path).await);
     }
     None
 }

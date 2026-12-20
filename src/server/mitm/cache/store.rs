@@ -61,7 +61,7 @@ fn path_of_url(url: &str) -> String {
 /// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，
 /// 按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
 fn is_media_asset(host: &str, path: &str) -> bool {
-    host == "github.githubassets.com" && super::takes(path)
+    host == "github.githubassets.com" && crate::intent::is_media_suffix(path)
 }
 
 /// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
@@ -264,18 +264,6 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
 
 // ---------- 写：入库 + 越界淘汰 ----------
 
-/// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
-/// 主站 worker（github.com + worker 前缀路径）按资产待遇，与 githubassets/viewscreen 同门。
-fn is_assets_line(host: &str, path: &str) -> bool {
-    if is_media_asset(host, path) {
-        return false; // 图片归图库待遇，不走资产类型门
-    }
-    matches!(
-        host,
-        "github.githubassets.com" | "viewscreen.githubusercontent.com"
-    ) || (host == "github.com" && is_worker_path(path))
-}
-
 /// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
 fn asset_cap(host: &str, path: &str) -> u64 {
     if host == "github.com" && is_worker_path(path) {
@@ -300,8 +288,9 @@ pub(crate) fn put(
         return Err(format!("非 200({status})"));
     }
     let url_path = path_of_url(url);
-    // 资产类过类型门（js/css/font）；图片/首页照单全收。
-    if is_assets_line(host, &url_path) && !storeable_hdrs(hdrs) {
+    // 资产行（Assets/Whole）过类型门（js/css/font）；图片/首页照单全收。分类以 kind() 为唯一源。
+    let is_assets = matches!(kind(host, &url_path), Some(Kind::Assets) | Some(Kind::Whole));
+    if is_assets && !storeable_hdrs(hdrs) {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
     let dir = dir_for(host, &url_path);
@@ -318,7 +307,7 @@ pub(crate) fn put(
     // 登记索引（时间戳=现在，板块按 host/path 定死）；重名覆盖即刷新。
     index::put(url, shelf_of(host, &url_path), name, crate::util::now_ms());
     // 资产夹层超量：通知管函数按索引时间戳淘汰（事件驱动，不等工作轮）。
-    if is_assets_line(host, &url_path) {
+    if is_assets {
         let limit = cap(asset_cap(host, &url_path));
         if total_of(&dir) > limit {
             evict_if_over(host, &url_path, limit);
@@ -387,7 +376,7 @@ where
     };
     match res {
         Ok(c) => Ok((
-            response_from_strings(c.status, &c.hdrs, c.body, None),
+            response_from_strings(c.status, &c.hdrs, c.body),
             "store",
         )),
         Err(e) => {
@@ -558,12 +547,11 @@ pub(crate) fn revalidate(
 }
 // ---------- 响应构造与首页随请求入库 ----------
 
-/// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器，tag=Some 打 x-gitport-cache 标。
+/// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器。
 pub(crate) fn response_from_strings(
     status: u16,
     hdrs: &[Vec<String>],
     body: Bytes,
-    tag: Option<&str>,
 ) -> axum::response::Response<BoxBody> {
     let pairs: Vec<_> = hdrs
         .iter()
@@ -583,12 +571,6 @@ pub(crate) fn response_from_strings(
         .body(crate::server::upstream::full_body(body))
         .unwrap();
     *resp.headers_mut() = hdrmap;
-    if let Some(tag) = tag {
-        resp.headers_mut().insert(
-            "x-gitport-cache",
-            hyper::header::HeaderValue::from_str(tag).unwrap(),
-        );
-    }
     resp
 }
 
@@ -765,35 +747,36 @@ pub(in crate::server::mitm) fn sweep_keep() {
     sweep_bucket_by_age("github.com", "", 7 * 24 * 60 * 60 * 1000);
 }
 
-// ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
+// ---------- 资产行叫存：在途合并 + 独立任务拉取入库 ----------
 
-/// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
-pub(in crate::server::mitm) async fn serve_assets(
+/// 资产行直答共用外壳（githubassets / viewscreen）：未命中登记在途（同 URL 并发等一份），
+/// 独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（log_put 控制首条入库日志）。
+async fn serve_pulled<F, Fut>(
     log: &LogFn,
-    req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
-) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    serve_via(log, host, path, |u, lg| {
-        let referer = req
-            .headers()
-            .get("referer")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+    log_put: bool,
+    pull: F,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>>
+where
+    F: FnOnce(crate::pool::ledger::H2Upstream, String, String, LogFn) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(u16, Vec<Vec<String>>, Bytes), String>> + Send + 'static,
+{
+    serve_via(log, host, path, move |u, lg| {
         let h = host.to_string();
+        let store_log = log.clone();
         Ok(async move {
             match crate::pool::get_or_build(&h, &lg).await {
-                Ok((up, _)) => match super::fetch::pull_on(up, &u, &h, referer.as_deref(), &lg).await
-                {
+                Ok((up, _)) => match pull(up, u.clone(), h.clone(), lg.clone()).await {
                     Ok((st, hdrs, body)) => {
-                        let p = u.split("//").nth(1).unwrap_or(&u).to_string();
-                        match put(&u, &h, st, &hdrs, &body) {
-                            Ok(_) => {
-                                if super::super::quiet::first_time("storeput", &p) {
-                                    (lg)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
-                                }
+                        if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                            (store_log)(&format!("[库存] {u} 入库失败({e})"));
+                        }
+                        if log_put {
+                            let p = u.split("//").nth(1).unwrap_or(&u).to_string();
+                            if super::super::quiet::first_time("storeput", &p) {
+                                (store_log)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
                             }
-                            Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
                         }
                         Ok(Cached {
                             status: st,
@@ -810,35 +793,34 @@ pub(in crate::server::mitm) async fn serve_assets(
     .await
 }
 
-// ---------- 整包直答（viewscreen）：存函数自己取通道、自己拉、超时自己管 ----------
-
-/// viewscreen 直答：自己从通道池取通道（get_or_build）、发不带 Range 的整包 GET（停滞界自管，不蹭 get_direct 的预算与记账），拉完入库。
-pub(in crate::server::mitm) async fn serve_whole(
+/// 资产行（githubassets）叫存：独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
+pub(in crate::server::mitm) async fn serve_assets(
     log: &LogFn,
-    _req: &hyper::Request<Incoming>,
+    req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    serve_via(log, host, path, |u, lg| {
-        let h = host.to_string();
-        Ok(async move {
-            match crate::pool::get_or_build(&h, &lg).await {
-                Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await {
-                    Ok((st, hdrs, body)) => {
-                        if let Err(e) = put(&u, &h, st, &hdrs, &body) {
-                            (lg)(&format!("[库存] {u} 入库失败({e})"));
-                        }
-                        Ok(Cached {
-                            status: st,
-                            hdrs,
-                            body,
-                        })
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(format!("要通道失败: {e}")),
-            }
-        })
+    let referer = req
+        .headers()
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    serve_pulled(log, host, path, true, move |up, u, h, lg| async move {
+        super::fetch::fetch_retried(&up, &h, &u, referer.as_deref(), &[], &lg).await
+    })
+    .await
+}
+
+// ---------- 整包直答（viewscreen）：停滞界自管，不蹭 get_direct 的预算与记账 ----------
+
+/// viewscreen 直答：发不带 Range 的整包 GET，拉完入库。
+pub(in crate::server::mitm) async fn serve_whole(
+    log: &LogFn,
+    host: &str,
+    path: &str,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    serve_pulled(log, host, path, false, |up, u, h, lg| async move {
+        super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await
     })
     .await
 }

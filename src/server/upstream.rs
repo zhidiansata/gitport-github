@@ -277,16 +277,8 @@ pub(crate) async fn h1_send(
     dialed: Dialed,
     req: hyper::Request<BoxBody>,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    let req = h1_origin_form(req)?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
-        .await
-        .map_err(|e| format!("h1 握手失败: {e}"))?;
-    tokio::spawn(conn);
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("h1 发送: {e}"))?;
-    Ok(resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
+    let mut sender = h1_connect(dialed).await?;
+    h1_send_on(&mut sender, req, Duration::MAX).await
 }
 
 /// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
@@ -347,26 +339,6 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     false
 }
 
-/// 客户端是否接受 gzip：缓存分桶与强制压缩的判定之一。
-pub fn accepts_gzip<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "gzip")
-}
-
-/// 客户端是否接受 br（Brotli，比 gzip 小约 16%）。
-pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "br")
-}
-
-/// 客户端是否接受 zstd（Zstandard，解压最快）。
-pub fn accepts_zstd<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "zstd")
-}
-
-/// 客户端是否接受 deflate（HTTP 传统 zlib 包裹档）。
-pub fn accepts_deflate<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "deflate")
-}
-
 /// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商。
 /// 标记来自总机查表：查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集）；
 /// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。
@@ -394,10 +366,10 @@ pub fn upstream_request<B>(
     }
     let mark = crate::settings::encoding_of(host);
     if let Some(enc) = mark.accept_value(
-        accepts_brotli(req),
-        accepts_zstd(req),
-        accepts_gzip(req),
-        accepts_deflate(req),
+        accepts_token(req, "br"),
+        accepts_token(req, "zstd"),
+        accepts_token(req, "gzip"),
+        accepts_token(req, "deflate"),
     ) {
         out = out.header("accept-encoding", enc);
     }

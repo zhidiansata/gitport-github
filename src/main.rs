@@ -86,10 +86,7 @@ fn run() {
     let web_url = format!("http://127.0.0.1:{}", config::webui_port());
 
     let logs = Arc::new(logger::Logger::new(headless));
-    let log_fn: util::LogFn = {
-        let l = logs.clone();
-        Arc::new(move |msg: &str| l.log(msg))
-    };
+    let log_fn: util::LogFn = logs.log_fn();
     crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
@@ -153,11 +150,14 @@ fn run() {
         let app = app.clone();
         let rt = rt.clone();
         let logs = logs.clone();
-        logger::spawn("webui", move || {
-            if let Err(e) = rt.block_on(webui::serve(app)) {
-                logs.log(&format!("管理界面未启动: {e}"));
-            }
-        });
+        std::thread::Builder::new()
+            .name("webui".to_string())
+            .spawn(move || {
+                if let Err(e) = rt.block_on(webui::serve(app)) {
+                    logs.log(&format!("管理界面未启动: {e}"));
+                }
+            })
+            .ok();
     }
 
     if headless {

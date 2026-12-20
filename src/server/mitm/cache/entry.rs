@@ -23,11 +23,9 @@ pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: 
     buf
 }
 
-/// 解码单条目：校验长度/截断/元数据/键。
-pub(in crate::server::mitm) fn decode(
-    raw: &[u8],
-    want_key: &str,
-) -> Result<DiskEntry, &'static str> {
+/// 文件头段解析（共用）：`[4B 头长][json]` 校验长度/截断/溢出，返回头 json 字节位置语义。
+/// 错误文案与 decode 契约一致（文件过短/头部长度溢出/条目截断）。
+fn header_bounds(raw: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
     }
@@ -36,7 +34,17 @@ pub(in crate::server::mitm) fn decode(
     if raw.len() < end {
         return Err("条目截断"); // miss 自愈
     }
-    let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).map_err(|_| "元数据损坏")?;
+    Ok(4..end)
+}
+
+/// 解码单条目：校验长度/截断/元数据/键。
+pub(in crate::server::mitm) fn decode(
+    raw: &[u8],
+    want_key: &str,
+) -> Result<DiskEntry, &'static str> {
+    let bounds = header_bounds(raw)?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&raw[bounds.clone()]).map_err(|_| "元数据损坏")?;
     if header.get("key").and_then(|k| k.as_str()) != Some(want_key) {
         return Err("哈希碰撞"); // 不服务错页
     }
@@ -60,21 +68,13 @@ pub(in crate::server::mitm) fn decode(
     }
     Ok(DiskEntry {
         headers,
-        body: Bytes::copy_from_slice(&raw[end..]),
+        body: Bytes::copy_from_slice(&raw[bounds.end..]),
     })
 }
 
 /// 只读文件头的 key(url)：索引重建用；坏文件返回 None。
 pub(in crate::server::mitm) fn key_of_file(path: &std::path::Path) -> Option<String> {
     let raw = std::fs::read(path).ok()?;
-    if raw.len() < 4 {
-        return None;
-    }
-    let hlen = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    let end = 4usize.checked_add(hlen)?;
-    if raw.len() < end {
-        return None;
-    }
-    let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&raw[header_bounds(&raw).ok()?]).ok()?;
     header.get("key")?.as_str().map(str::to_string)
 }

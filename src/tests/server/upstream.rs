@@ -11,15 +11,15 @@ fn accepts_gzip_respects_explicit_reject() {
             .body(())
             .unwrap()
     };
-    assert!(accepts_gzip(&mk("gzip, deflate")));
-    assert!(accepts_gzip(&mk("GZIP")));
-    assert!(accepts_gzip(&mk("br, gzip;q=1")));
-    assert!(!accepts_gzip(&mk("gzip;q=0")));
-    assert!(!accepts_gzip(&mk("br")));
+    assert!(accepts_token(&mk("gzip, deflate"), "gzip"));
+    assert!(accepts_token(&mk("GZIP"), "gzip"));
+    assert!(accepts_token(&mk("br, gzip;q=1"), "gzip"));
+    assert!(!accepts_token(&mk("gzip;q=0"), "gzip"));
+    assert!(!accepts_token(&mk("br"), "gzip"));
     // 分号/等号两侧空白合法(HTTP OWS)，仍算明确拒绝。
-    assert!(!accepts_gzip(&mk("gzip; q=0")));
-    assert!(!accepts_gzip(&mk("gzip ; q=0")));
-    assert!(!accepts_gzip(&mk("br, gzip;q=0")));
+    assert!(!accepts_token(&mk("gzip; q=0"), "gzip"));
+    assert!(!accepts_token(&mk("gzip ; q=0"), "gzip"));
+    assert!(!accepts_token(&mk("br, gzip;q=0"), "gzip"));
 }
 
 /// br 同款 q 值解析：接受/拒绝矩阵与 gzip 一致。
@@ -31,15 +31,15 @@ fn accepts_brotli_respects_explicit_reject() {
             .body(())
             .unwrap()
     };
-    assert!(accepts_brotli(&mk("br, gzip")));
-    assert!(accepts_brotli(&mk("BR")));
-    assert!(accepts_brotli(&mk("gzip;q=1, br")));
-    assert!(!accepts_brotli(&mk("br;q=0")));
-    assert!(!accepts_brotli(&mk("gzip")));
+    assert!(accepts_token(&mk("br, gzip"), "br"));
+    assert!(accepts_token(&mk("BR"), "br"));
+    assert!(accepts_token(&mk("gzip;q=1, br"), "br"));
+    assert!(!accepts_token(&mk("br;q=0"), "br"));
+    assert!(!accepts_token(&mk("gzip"), "br"));
     // 分号/等号两侧空白合法(HTTP OWS)，仍算明确拒绝。
-    assert!(!accepts_brotli(&mk("br; q=0")));
-    assert!(!accepts_brotli(&mk("br ; q=0")));
-    assert!(!accepts_brotli(&mk("gzip, br;q=0")));
+    assert!(!accepts_token(&mk("br; q=0"), "br"));
+    assert!(!accepts_token(&mk("br ; q=0"), "br"));
+    assert!(!accepts_token(&mk("gzip, br;q=0"), "br"));
 }
 
 /// zstd/deflate 同款 q 值解析：接受/拒绝矩阵与 gzip/br 一致。
@@ -51,16 +51,16 @@ fn accepts_zstd_and_deflate_respect_explicit_reject() {
             .body(())
             .unwrap()
     };
-    assert!(accepts_zstd(&mk("gzip, deflate, br, zstd")));
-    assert!(accepts_zstd(&mk("ZSTD")));
-    assert!(!accepts_zstd(&mk("gzip, deflate, br")));
-    assert!(!accepts_zstd(&mk("zstd;q=0")));
-    assert!(!accepts_zstd(&mk("zstd ; q=0")));
-    assert!(accepts_deflate(&mk("gzip, deflate")));
-    assert!(accepts_deflate(&mk("DEFLATE")));
-    assert!(!accepts_deflate(&mk("gzip, br")));
-    assert!(!accepts_deflate(&mk("deflate;q=0")));
-    assert!(!accepts_deflate(&mk("deflate ; q=0")));
+    assert!(accepts_token(&mk("gzip, deflate, br, zstd"), "zstd"));
+    assert!(accepts_token(&mk("ZSTD"), "zstd"));
+    assert!(!accepts_token(&mk("gzip, deflate, br"), "zstd"));
+    assert!(!accepts_token(&mk("zstd;q=0"), "zstd"));
+    assert!(!accepts_token(&mk("zstd ; q=0"), "zstd"));
+    assert!(accepts_token(&mk("gzip, deflate"), "deflate"));
+    assert!(accepts_token(&mk("DEFLATE"), "deflate"));
+    assert!(!accepts_token(&mk("gzip, br"), "deflate"));
+    assert!(!accepts_token(&mk("deflate;q=0"), "deflate"));
+    assert!(!accepts_token(&mk("deflate ; q=0"), "deflate"));
 }
 
 /// 上行泵（git push 请求体）：2MB 体须一字节不差送达。

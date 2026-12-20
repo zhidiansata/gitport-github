@@ -19,7 +19,7 @@ fn strand_count_formula() {
 /// 引路判定钉子：资格表只剩媒体扩展名（域级全域已全部进 URL 表），query 不碍事。
 #[test]
 fn takes_routing() {
-    use crate::server::mitm::cache::takes;
+    use crate::intent::is_media_suffix as takes;
     // 媒体后缀：任何域。
     assert!(takes("/doc/logo.svg"));
     assert!(takes("/a/b/c.png?token=x"));

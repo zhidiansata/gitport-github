@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `ips` 块一条：IP + 支持的路由键。
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct IpSpec {
     #[serde(default)]
     pub ip: String,
@@ -352,26 +352,35 @@ pub fn route_for(host: &str) -> Option<Hit> {
     Some(Hit { topo, idx })
 }
 
+/// 迭代器 → 去重展开 NodeIp（ip/latency/ech），来源序。
+fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
+    let mut out: Vec<NodeIp> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for node in it {
+        if !seen.insert(node.ip.as_str()) {
+            continue;
+        }
+        out.push(NodeIp {
+            ip: node.ip.clone(),
+            latency: node.latency.load(Ordering::Relaxed),
+            ech: node.ech.clone(),
+        });
+    }
+    out
+}
+
 /// 查询管线：host → 邻接节点展开 IP → 去重；None = 不在表，Some(空) = 表坏。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = route_for(host)?.idx;
     let key = &topo.rows[row_idx].key;
-    let mut out: Vec<NodeIp> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for &ni in topo.host_index.get(key).into_iter().flatten() {
-        let node = &topo.nodes[ni];
-        let ip = &node.ip;
-        if !seen.insert(ip.as_str()) {
-            continue;
-        }
-        out.push(NodeIp {
-            ip: ip.clone(),
-            latency: node.latency.load(Ordering::Relaxed),
-            ech: node.ech.clone(),
-        });
-    }
-    Some(out)
+    let nodes = topo
+        .host_index
+        .get(key)
+        .into_iter()
+        .flatten()
+        .map(|&ni| &topo.nodes[ni]);
+    Some(collect_nodes(nodes))
 }
 
 /// 按 IP 反查节点声明的全部路由键（通道使用说明）；不在表内返回 None。
@@ -399,19 +408,7 @@ pub fn probe_targets() -> Vec<NodeIp> {
         Some(t) => t.clone(),
         None => return Vec::new(),
     };
-    let mut out: Vec<NodeIp> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for node in &topo.nodes {
-        if !seen.insert(node.ip.as_str()) {
-            continue;
-        }
-        out.push(NodeIp {
-            ip: node.ip.clone(),
-            latency: node.latency.load(Ordering::Relaxed),
-            ech: node.ech.clone(),
-        });
-    }
-    out
+    collect_nodes(topo.nodes.iter())
 }
 
 /// 受管（会进代理、有路由行）的域名？

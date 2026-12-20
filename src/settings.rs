@@ -1237,29 +1237,15 @@ fn git_save_entries(path: &Path, entries: &[GitEntry]) -> Result<(), String> {
         .map_err(|e| format!("写 .gitconfig 失败({e})"))
 }
 
-/// 写一个全局键（替换最后一次出现），改动才落盘。
-fn git_set_key(key: &str, value: &str) -> Result<(), String> {
+/// 写/删一个全局键（替换最后一次出现），改动才落盘；删键不存在不建文件。
+fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
     };
     let target =
         git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
     let mut entries = git_load_entries()?;
-    if git_apply(&mut entries, target, GitEdit::Set(value.to_string())) {
-        git_save_entries(&path, &entries)?;
-    }
-    Ok(())
-}
-
-/// 删全局键最后出现；改动才落盘，键不存在不建文件。
-fn git_unset_key(key: &str) -> Result<(), String> {
-    let Some(path) = git_config_path() else {
-        return Err("找不到 git 全局配置位置".into());
-    };
-    let target =
-        git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
-    let mut entries = git_load_entries()?;
-    if git_apply(&mut entries, target, GitEdit::Unset) {
+    if git_apply(&mut entries, target, edit) {
         git_save_entries(&path, &entries)?;
     }
     Ok(())
@@ -1300,7 +1286,7 @@ fn ensure_git_proxy() -> String {
         state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
-        let _ = git_set_key(key, &ours);
+        let _ = git_edit_key(key, GitEdit::Set(ours.to_string()));
     }
     let ca = exe_dir().join("ca.crt");
     if ca.exists() {
@@ -1309,7 +1295,7 @@ fn ensure_git_proxy() -> String {
             // 用户自己的 CA 信任不动。
             let cur = git_get(&map, key).unwrap_or_default();
             if cur.is_empty() || cur == ca_str {
-                let _ = git_set_key(key, &ca_str);
+                let _ = git_edit_key(key, GitEdit::Set(ca_str.clone()));
             }
         }
     }
@@ -1348,11 +1334,11 @@ fn remove_git_proxy() -> String {
         let backup = backups.get(i).map(|s| s.as_str()).unwrap_or("");
         match git_key_action(git_get(&map, key).as_deref(), &ours, backup) {
             GitKeyAction::Restore(v) => {
-                let _ = git_set_key(key, &v);
+                let _ = git_edit_key(key, GitEdit::Set(v));
                 touched = true;
             }
             GitKeyAction::Unset => {
-                let _ = git_unset_key(key);
+                let _ = git_edit_key(key, GitEdit::Unset);
                 touched = true;
             }
             GitKeyAction::Keep => {}
@@ -1361,7 +1347,7 @@ fn remove_git_proxy() -> String {
     let ca_str = exe_dir().join("ca.crt").to_string_lossy().to_string();
     for key in GIT_CA_KEYS {
         if git_get(&map, key).as_deref() == Some(ca_str.as_str()) {
-            let _ = git_unset_key(key);
+            let _ = git_edit_key(key, GitEdit::Unset);
             touched = true;
         }
     }

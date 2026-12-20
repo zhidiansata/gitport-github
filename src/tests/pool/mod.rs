@@ -1,4 +1,4 @@
-﻿// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
+// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
 use std::path::PathBuf;
@@ -375,7 +375,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     let target = base[2].clone();
     assert_ne!(head_before, target, "测试前提: 目标条目不在表头");
     let file_before = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    cursor_note("github.com", &target, true);
+    cursor_note("github.com", &target);
     // 表序冻结:成功驻留只动内存游标,不动物理顺序、不触发写盘
     assert_eq!(target_ips("github.com")[0], head_before, "表序冻结");
     assert_eq!(
@@ -390,8 +390,8 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     );
 }
 
-#[test]
-fn cursor_cleared_on_failure_then_park_on_success() {
+#[tokio::test]
+async fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
@@ -404,7 +404,7 @@ fn cursor_cleared_on_failure_then_park_on_success() {
     let next = base[1].clone();
 
     // 先驻留 head、并给它一条非零延迟，才能看出失败时是否被清 0。
-    cursor_note("github.com", &head, true);
+    cursor_note("github.com", &head);
     route::set_latency(&head, 500);
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
@@ -412,8 +412,8 @@ fn cursor_cleared_on_failure_then_park_on_success() {
         "前提: 游标驻留 head"
     );
 
-    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选。
-    cursor_note("github.com", &head, false);
+    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选（统一记账 note_failure）。
+    crate::pool::note_failure("github.com", &head, None).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
         Some(""),
@@ -428,7 +428,7 @@ fn cursor_cleared_on_failure_then_park_on_success() {
     assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
 
     // 成功:记号驻留;表序全程未变
-    cursor_note("github.com", &next, true);
+    cursor_note("github.com", &next);
     assert_eq!(crate::robot::hands::cursor_of(&key).as_deref(), Some(next.as_str()));
     let now = target_ips("github.com");
     assert!(
@@ -450,7 +450,7 @@ fn content_host_success_never_parks_cursor() {
         .expect("内容域应有路由")
         .key
         .clone();
-    cursor_note(host, &ip, true);
+    cursor_note(host, &ip);
     assert_eq!(
         crate::robot::hands::cursor_of(&key),
         None,
