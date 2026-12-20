@@ -3,7 +3,7 @@
 //! 四个键：拦截 / 下载 / 缓存 / 通用分片；键的值是一批网址模式，写在 routes.json 的 intentTable。
 //! 请求网址先剥掉 `?` 及其后全部内容——token、签名、过期时间这些凭据都在这一段，剥掉后同一资源恒得同一网址。
 //! 命中哪键走哪类：拦截→本地 204，下载→下载器转交，缓存→缓存机构，通用分片→分片拉取器；
-//! 四键都不中→直连。表缺段/坏损由装载层回代码默认表。
+//! 四键都不中→直连。表缺段/坏损按空表处理（全部请求落直连），修好 routes.json 重启即恢复。
 //!
 //! 表项写法：
 //!   `域名`                 —— 全域：该域任意路径都算命中
@@ -157,10 +157,10 @@ pub(crate) fn fixture_rows() -> Vec<IntentRow> {
 }
 
 #[cfg(test)]
-/// 并行测试共用：装一次固定装置表。
+/// 并行测试共用：装固定装置表（每次都真装——Once 版在 serial_load 类测试换表后变空操作，
+/// 后续测试会查到别人的表；装表是纯内存小展开，无成本顾虑。调用方须持 pool::TEST_LOCK）。
 pub(crate) fn install_fixture() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| install_rows(fixture_rows()));
+    install_rows(fixture_rows());
 }
 
 /// 通配匹配：`*` 匹配任意串，其余字节按序相等。
@@ -235,5 +235,5 @@ pub(crate) fn is_asset_suffix(path: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "tests/intent.rs"]
+#[path = "../../tests/intent.rs"]
 mod intent_tests;

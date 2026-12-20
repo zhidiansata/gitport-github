@@ -61,7 +61,7 @@ fn path_of_url(url: &str) -> String {
 /// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，
 /// 按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
 fn is_media_asset(host: &str, path: &str) -> bool {
-    host == "github.githubassets.com" && crate::intent::is_media_suffix(path)
+    host == "github.githubassets.com" && crate::server::mitm::intent::is_media_suffix(path)
 }
 
 /// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
@@ -823,7 +823,7 @@ pub(in crate::server::mitm) async fn serve_whole(
         Ok(async move {
             let (up, _fresh) = crate::pool::get_or_build(&h, &lg).await?;
             let (st, hdrs, body) = super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await?;
-            if crate::intent::is_asset_suffix(&u) {
+            if crate::server::mitm::intent::is_asset_suffix(&u) {
                 if let Err(e) = put(&u, &h, st, &hdrs, &body) {
                     (lg)(&format!("[库存] {u} 入库失败({e})"));
                 }

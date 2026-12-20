@@ -96,7 +96,7 @@ pub(in crate::server::mitm) async fn get(
         });
     }
     // 内容资格表（表外媒体）：分片只拉不存，不登记、不落盘。
-    if crate::intent::is_media_suffix(path) {
+    if crate::server::mitm::intent::is_media_suffix(path) {
         return Some(fetch::deliver(log, req, host, path).await);
     }
     None

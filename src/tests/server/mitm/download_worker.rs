@@ -110,7 +110,6 @@ fn test_chan(id: u64, state: ChanState) -> ChanStat {
         spans: Vec::new(),
         done: 0,
         want: 0,
-        last_meter: None,
         cur_end: None,
         piece_at: None,
         piece_bytes: 0,
@@ -260,8 +259,8 @@ fn retire_source_marks_dying_and_clears_the_roster() {
     let mut r = test_robot(
         "源",
         vec![
-            ChanStat { id: 1, state: ChanState::Busy, in_flight: 5, spans: vec![(0, 10), (10, 20)], done: 0, want: 30, last_meter: None, cur_end: None, piece_at: None, piece_bytes: 0 },
-            ChanStat { id: 2, state: ChanState::Dial, in_flight: 50, spans: vec![(20, 30)], done: 0, want: 10, last_meter: None, cur_end: None, piece_at: None, piece_bytes: 0 },
+            ChanStat { id: 1, state: ChanState::Busy, in_flight: 5, spans: vec![(0, 10), (10, 20)], done: 0, want: 30, cur_end: None, piece_at: None, piece_bytes: 0 },
+            ChanStat { id: 2, state: ChanState::Dial, in_flight: 50, spans: vec![(20, 30)], done: 0, want: 10, cur_end: None, piece_at: None, piece_bytes: 0 },
         ],
         0,
         0,

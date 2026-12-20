@@ -17,13 +17,13 @@ fn is_simple(method: &Method) -> bool {
 /// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。仅测试钉子用；生产分诊直接查表。
 #[cfg(test)]
 pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
-    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Intercept)
+    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Intercept)
 }
 
 /// 缓存门的行限定：查表命中"缓存"键即归缓存机构。仅测试钉子用；生产分诊直接查表。
 #[cfg(test)]
 fn cache_row_open(host: &str, path: &str) -> bool {
-    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
+    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Cache)
 }
 
 /// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）。
@@ -44,7 +44,7 @@ enum Route {
 /// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
 /// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
-    use crate::intent::{intent_of, Intent};
+    use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
         Some(Intent::Intercept) => Route::Telemetry,
         Some(Intent::Download)

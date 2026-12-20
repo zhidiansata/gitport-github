@@ -36,8 +36,9 @@ fn raw_redirect_log_suppression_boundaries() {
 
 #[test]
 fn telemetry_paths_intercepted_only() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     use crate::server::mitm::switchboard::is_telemetry;
-crate::intent::install_fixture();
+    crate::server::mitm::intent::install_fixture();
     assert!(is_telemetry(
         "api.github.com",
         "/_private/browser/rum?ddforward=x"

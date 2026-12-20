@@ -191,28 +191,23 @@ impl RouteRow {
     }
 }
 
-/// content 规则：裸键 + 裸域 + 是否仅子域 + 排除项。
+/// content 规则：裸键 + 裸域 + 排除项。
 struct ContentRule {
     key: String,
     bare: String,
-    sub_only: bool,
     excludes: Vec<String>,
 }
 
-/// 一行裸键是否落在某条 content 规则内（含通配覆盖子域，排除项除外）。
+/// 一行裸键是否落在某条 content 规则内（裸键/裸域相等或通配覆盖子域，排除项除外）。
 fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
     rules.iter().any(|r| {
         if key == r.key || key == r.bare {
             return true;
         }
-        let hit = if key.len() > r.bare.len()
+        // 走到这里 key 必不等于裸域（上面已判），只剩子域边界一种命中。
+        let hit = key.len() > r.bare.len()
             && key.ends_with(&r.bare)
-            && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.'
-        {
-            true
-        } else {
-            !r.sub_only && key == r.bare
-        };
+            && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.';
         hit && !excluded_by(&r.excludes, key, &r.bare)
     })
 }
@@ -225,11 +220,8 @@ fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
         .map(|raw| {
             let (key, excludes) = split_rule(raw);
             let lower = key.to_ascii_lowercase();
-            let (sub_only, bare) = match lower.strip_prefix("*.") {
-                Some(rest) => (true, rest.to_string()),
-                None => (false, lower),
-            };
-            ContentRule { key, bare, sub_only, excludes }
+            let bare = lower.strip_prefix("*.").unwrap_or(&lower).to_string();
+            ContentRule { key, bare, excludes }
         })
         .collect();
 

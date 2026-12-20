@@ -58,16 +58,13 @@ pub(crate) struct ChanStat {
     /// 来源级速度会被同源的快通道带高，看不出一条在龟速爬的连接（实测收尾时一片攥在龟速连接手里 10 秒）。
     pub(crate) piece_at: Option<Instant>,
     pub(crate) piece_bytes: u64,
-    /// 最近一片的时间轴；起跑3s用它算一次来源级速度，之后空闲也留着。
-    /// 下一片开新轴替换，全局自增 id 区分。
-    pub(crate) last_meter: Option<Arc<Meter>>,
     /// 通道自持终点原子（账上只登记引用）：通道领片写原始终点，切尾命令由来源线程直发改小；
     /// 下载循环每帧读它，零锁、命令立即生效。
     pub(crate) cur_end: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl ChanStat {
-    /// 新通道登记：记账字段（done/last_meter/cur_end/piece_at/piece_bytes）全零起步。
+    /// 新通道登记：记账字段（done/cur_end/piece_at/piece_bytes）全零起步。
     pub(crate) fn new(id: u64, state: ChanState, in_flight: u64, spans: Vec<Span>, want: u64) -> Self {
         Self {
             id,
@@ -76,7 +73,6 @@ impl ChanStat {
             spans,
             done: 0,
             want,
-            last_meter: None,
             cur_end: None,
             piece_at: None,
             piece_bytes: 0,
@@ -365,8 +361,7 @@ async fn download_span(
             };
             {
                 let mut t = table.lock().unwrap();
-                if !t.first_win {
-                    t.first_win = true;
+                if t.probe_won.is_none() {
                     t.probe_won = Some(chan_id);
                 }
                 t.bell.notify_one();
@@ -409,14 +404,6 @@ async fn download_span(
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return Err(format!("{}期望 206 实得 {}", if probe { "探路: " } else { "" }, resp.status()));
     }
-    // 运行中就把轴存进机器人：起跑3s要用第一批通道的时间轴算来源速度，不能等片完封板。
-    // 速率读已有 samples，未封板也能算；片完再存一次封板值覆盖。
-    {
-        let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = chan_mut(&mut s, chan_id) {
-            c.last_meter = Some(meter.clone());
-        }
-    }
     let mut body = resp.into_body();
     loop {
         // 每帧读自己攥着的终点：切尾命令由来源线程直发此原子（零锁，立即生效）。
@@ -426,7 +413,7 @@ async fn download_span(
             if t.cancel {
                 return Err("取消".to_string());
             }
-            if probe && t.first_win && t.probe_won != Some(chan_id) {
+            if probe && t.probe_won.is_some_and(|w| w != chan_id) {
                 // 败者：胜者已产生，自毁收场（channel_task 判 Stopped）。探路期间没往盘上写过一个字节。
                 break;
             }
@@ -455,11 +442,10 @@ async fn download_span(
                 // 但循环顶部的败者检查管不到"正在等帧"的通道，所以仍要在这里拦一道。
                 if probe && written == have {
                     let mut t = table.lock().unwrap();
-                    if t.first_win && t.probe_won != Some(chan_id) {
+                    if t.probe_won.is_some_and(|w| w != chan_id) {
                         break;
                     }
-                    if !t.first_win {
-                        t.first_win = true;
+                    if t.probe_won.is_none() {
                         t.probe_won = Some(chan_id);
                         t.bell.notify_one();
                         drop(t);
@@ -525,7 +511,6 @@ async fn download_span(
     }
     // 区间读满即片完成：连接保持复用，错误路径已在上方直接返回。
     meter.seal();
-    // 把这条封板的时间轴留给机器人——空闲也留着，起跑3s算来源速度用。
     // T2 首帧爬坡写回本来源；在途清零。速度不进表。
     {
         let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
@@ -534,7 +519,6 @@ async fn download_span(
         }
         if let Some(c) = chan_mut(&mut s, chan_id) {
             c.in_flight = 0;
-            c.last_meter = Some(meter);
         }
     }
     Ok(())
@@ -648,7 +632,7 @@ pub(crate) async fn channel_task(
                 // 分段胜者收满 512K 后通道留下接着干。切片不等这一刻——胜者一产生主循环就切了。
                 if probe {
                     let t = table.lock().unwrap();
-                    if t.streaming || (t.first_win && t.probe_won != Some(chan_id)) {
+                    if t.streaming || t.probe_won.is_some_and(|w| w != chan_id) {
                         drop(t);
                         return (chan_id, ChanExit::Stopped);
                     }

@@ -208,9 +208,7 @@ impl RobotState {
 static CHAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct TaskTable {
-    /// 首字节胜出标志：胜者的探路通道收到第一个数据帧时置位 + 敲钟。
-    pub(crate) first_win: bool,
-    /// 胜出通道 id（置位者自己登记）：其余探路通道见 first_win 且非己即自毁。
+    /// 胜出通道 id（胜者的探路通道收到第一个数据帧时登记 + 敲钟）：其余探路通道见有人胜出且非己即自毁。
     /// 胜者一产生主循环就切片（不等探路片收满）：探路片只是一片普通区间，赢家中途死了由对账补。
     pub(crate) probe_won: Option<u64>,
     /// 探大小定案的总长（None = 没定案）。
@@ -251,7 +249,6 @@ pub(crate) struct TaskTable {
 impl TaskTable {
     fn new() -> Self {
         Self {
-            first_win: false,
             probe_won: None,
             total: None,
             name: None,
@@ -517,7 +514,7 @@ async fn source_worker(
     ));
 
     // 并行探路：探路片 [0, 512K) 直发第 0 通道（不进账），全源同时开跑。
-    // 谁先吐首字节谁赢（表 first_win 广播），败者通道自毁、来源线程原地等起步片；
+    // 谁先吐首字节谁赢（表 probe_won 广播），败者通道自毁、来源线程原地等起步片；
     // 胜者把 512KB 收满落 part(0)，探路收场后主循环按存活来源数切起步片。
     if tx0.send((0, super::probe::PROBE_LEN)).is_err() {
         (log)(&format!("[来源] {label} 探路片发送失败, 来源下架"));
@@ -1259,7 +1256,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             // 同时关掉探路识别：此后不会再有区间被当成探路片。
             {
                 let mut t = table.lock().unwrap();
-                if !t.streaming && !t.spans_ready && t.total.is_some() && t.first_win {
+                if !t.streaming && !t.spans_ready && t.total.is_some() && t.probe_won.is_some() {
                     let total = t.total.unwrap();
                     let alive = t.alive_workers;
                     let spans = plan_spans_with_head(total, alive, t.head_len);

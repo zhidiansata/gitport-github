@@ -1,9 +1,8 @@
-//! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造、表外域名候选记忆。
+//! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造。
 //! 归属机器人：路由表是拨号拓扑，实测延迟由这里读写。
 
 use crate::util::{lock, LogFn};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -55,15 +54,13 @@ pub(crate) struct IntentRow {
     pub(crate) patterns: Vec<String>,
 }
 
-/// 路由表文档：ips 实测数据 + content 名单 + intentTable 分诊表 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
+/// 路由表文档：ips 实测数据 + content 名单 + intentTable 分诊表（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
 pub(crate) struct TopoDoc {
     pub(crate) ips: Vec<route::IpSpec>,
     pub(crate) content: Vec<String>,
     /// 总机分诊表：四键去向各自的网址模式清单，随 routes.json 分发、人手可改。
     pub(crate) intent_table: Vec<IntentRow>,
-    /// 运行记忆：表外域名 → 候选 IP（DoH 解析结果落盘，拨号直用）。
-    pub(crate) memo: Vec<(String, Vec<String>)>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
@@ -120,7 +117,7 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
     }
 
     // intentTable：总机分诊表，人手可改。对象形式：键=去向四键之一，值=网址模式数组。
-    // 坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺由 serial_load 用代码默认表兜底。
+    // 坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺 = 空表（全部请求落直连）。
     if let Some(value) = obj.get("intentTable") {
         if let Some(map) = value.as_object() {
             // 先收合法行，再按固定四键顺序输出：serde_json::Map 无序，
@@ -153,43 +150,10 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
                 }
             }
         } else {
-            say("[串发] routes[intentTable] 段写坏(应为对象), 回默认表".into());
+            say("[串发] routes[intentTable] 段写坏(应为对象), 该段丢弃(空表直连)".into());
         }
     }
 
-    // memo：运行记忆，host 为键、ip 数组为值；坏行丢弃，单 host 封顶 8 个 IP。
-    if let Some(serde_json::Value::Object(map)) = obj.get("memo") {
-        for (host, ips) in map {
-            let host = host.trim();
-            if host.is_empty() {
-                salvaged = true;
-                continue;
-            }
-            let Some(list) = ips.as_array() else {
-                salvaged = true;
-                say(format!("[串发] memo[{host}] 格式不对, 该行丢弃"));
-                continue;
-            };
-            let ips: Vec<String> = list
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                .take(8)
-                .collect();
-            if ips.is_empty() {
-                salvaged = true;
-                continue;
-            }
-            doc.memo.push((host.to_ascii_lowercase(), ips));
-        }
-        doc.memo.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-
-    // mirrors* 段全停读：镜像唯一真源是 settings.workerMirrors 注册表。
-    for k in obj.keys() {
-        if k.starts_with("mirrors") {
-            say(format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
-        }
-    }
     Some((doc, salvaged))
 }
 
@@ -227,8 +191,8 @@ pub(crate) fn encode_routes() -> String {
     }
 
     // intentTable 总机分诊表：对象形式，键=去向、值=模式数组；从内存当前表写回。
-    // 空表不写键（缺键=回默认表）。
-    let intents = crate::intent::rows_snapshot();
+    // 空表不写键（缺键=空表直连）。
+    let intents = crate::server::mitm::intent::rows_snapshot();
     if !intents.is_empty() {
         let rows: Vec<String> = intents
             .iter()
@@ -240,19 +204,6 @@ pub(crate) fn encode_routes() -> String {
         parts.push(format!("  \"intentTable\": {{\n{}\n  }}", rows.join(",\n")));
     }
 
-    // memo 运行记忆：host 为键一行一 host（与 ips 段逐字段排版区分），人手可编辑。
-    let memo = memo_snapshot();
-    if !memo.is_empty() {
-        let lines: Vec<String> = memo
-            .iter()
-            .map(|(host, ips)| {
-                let list: Vec<String> = ips.iter().map(json_of).collect();
-                format!("    {}: [{}]", json_of(host), list.join(", "))
-            })
-            .collect();
-        parts.push(format!("  \"memo\": {{\n{}\n  }}", lines.join(",\n")));
-    }
-
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
 
@@ -262,50 +213,6 @@ fn json_of<T: Serialize>(v: &T) -> String {
 
 /// routes.json 写盘互斥。
 static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
-
-/* ---------- memo 运行记忆（表外域名 → 候选 IP）---------- */
-
-/// memo 内存态：加载时从 routes.json memo 段播种。
-static MEMO: std::sync::OnceLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
-
-fn memo_lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<String>>> {
-    lock(MEMO.get_or_init(|| Mutex::new(HashMap::new())))
-}
-
-/// 单 host 候选封顶（与解析段一致）。
-const MEMO_IPS_CAP: usize = 8;
-/// memo 总量上限（host 数）：下载来源 = 镜像注册表，自然有界，这里只防失控。
-const MEMO_HOSTS_CAP: usize = 64;
-
-fn memo_snapshot() -> Vec<(String, Vec<String>)> {
-    let mut v: Vec<(String, Vec<String>)> = memo_lock().iter().map(|(k, i)| (k.clone(), i.clone())).collect();
-    v.sort_by(|a, b| a.0.cmp(&b.0));
-    v
-}
-
-/// 记忆查询：无记录返回空。
-pub(crate) fn memo_ips(host: &str) -> Vec<String> {
-    memo_lock().get(host).cloned().unwrap_or_default()
-}
-
-/// memo 全部 host（测速排序用，快照）。
-pub(crate) fn memo_hosts() -> Vec<String> {
-    memo_lock().keys().cloned().collect()
-}
-
-/// 写入/更新一个 host 的候选（变化才写盘）。
-pub(crate) fn memo_put(host: &str, ips: Vec<String>) {
-    let mut g = memo_lock();
-    if g.get(host) == Some(&ips) {
-        return;
-    }
-    if g.len() >= MEMO_HOSTS_CAP && !g.contains_key(host) {
-        g.clear(); // 纯加速用途，满则整表重来
-    }
-    g.insert(host.to_string(), ips.into_iter().take(MEMO_IPS_CAP).collect());
-    drop(g);
-    save_routes_now();
-}
 
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -343,8 +250,6 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     // 健康 = ips 非空即可：content 名单缺失也能装表，不因此重建抹掉手调节点。
     let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| !*salvaged && !d.ips.is_empty());
 
-    // memo 与表健康无关：先取出（无论表坏不坏，解析出的记忆照单全收）。
-    let parsed_memo = parsed.as_ref().map(|(d, _)| d.memo.clone()).unwrap_or_default();
     let mut seeded = false;
     let mut doc = if healthy {
         parsed.expect("healthy 已确认有解析结果").0
@@ -367,7 +272,6 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
         seeded = ok;
         seeds
     };
-    doc.memo = parsed_memo;
 
     let mut nodes = Vec::with_capacity(doc.ips.len());
     let mut dropped = 0usize;
@@ -394,14 +298,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let need_write = seeded || dropped > 0;
     route::install(nodes, doc.content);
     // 分诊表：磁盘读到就用；缺段/全坏 = 空表（全部请求落直连），修好 routes.json 重启即恢复。
-    crate::intent::install_rows(doc.intent_table);
+    crate::server::mitm::intent::install_rows(doc.intent_table);
     crate::robot::hands::serial_install(&last_ip);
-    {
-        let mut g = memo_lock();
-        for (host, ips) in doc.memo {
-            g.insert(host, ips);
-        }
-    }
     // 只有读不到/内容坏才写盘；健康启动一个字节都不动。
     if need_write {
         write_routes_file(&path);
@@ -448,5 +346,5 @@ pub(crate) fn install_seed_routes() {
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
     route::install(nodes, seeds.content);
-    crate::intent::install_rows(seeds.intent_table);
+    crate::server::mitm::intent::install_rows(seeds.intent_table);
 }

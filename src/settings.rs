@@ -1529,8 +1529,8 @@ fn record_encoding(host: &str, enc: Encoding) -> bool {
         Encoding::Zstd => "zstd",
         Encoding::Gzip => "gzip",
         Encoding::Deflate => "deflate",
-        Encoding::None => "none",
-        Encoding::Any => return false, // 没有结论不记
+        // None 只从旧 settings.json 读侧兼容（infer_encoding 恒不产出），写侧不记。
+        Encoding::None | Encoding::Any => return false,
     };
     let h = host.to_ascii_lowercase();
     let mut g = state();
