@@ -3,6 +3,7 @@
 //! 200 单源流式写到底。meter 时间轴驱动自适应警报，异常来源下架、未完成区间回队重派。
 
 pub(crate) mod cache;
+pub(crate) mod channel;
 pub(crate) mod probe;
 pub(crate) mod worker;
 

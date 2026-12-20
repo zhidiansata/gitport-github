@@ -6,11 +6,9 @@
 use super::*;
 use crate::server::upstream::{self};
 use http_body_util::BodyExt;
-use std::io::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-mod channel;
 use channel::{channel_task, dial_h1, ChanExit, ChanState, ChanStat};
 
 /// 派发器/加速器问机器人的回执超时（与主循环一拍对齐）。
@@ -40,7 +38,7 @@ const OWN_CUT_MS: f64 = 3000.0;
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// 字节区间 (起点, 终点)；带着完整起止一路走，回队原样推回。
-type Span = (u64, u64);
+pub(crate) type Span = (u64, u64);
 
 /// 派发器 → 来源机器人的指令。
 struct DispatchMsg {
@@ -102,34 +100,34 @@ struct RobotReport {
 }
 
 /// 机器人自己攥着的状态——表里一份不留，被问才给快照。
-struct RobotState {
-    label: String,
+pub(crate) struct RobotState {
+    pub(crate) label: String,
     /// 面板稳定键（label0，直连不带 IP）。
-    panel_key: String,
-    base_url: String,
-    done: u64,
-    dying: bool,
-    t1_ms: u64,
-    t2_ms: u64,
+    pub(crate) panel_key: String,
+    pub(crate) base_url: String,
+    pub(crate) done: u64,
+    pub(crate) dying: bool,
+    pub(crate) t1_ms: u64,
+    pub(crate) t2_ms: u64,
     /// 来源级速度 B/ms：最近一个计时窗口内的到货字节 ÷ 跨度，每拍现算；
     /// 全空闲时保留上次数值（空闲不等于慢），派发器/加速器按它算 ECT。
-    speed: f64,
+    pub(crate) speed: f64,
     /// 起跑 3s 到点对外说 ok——加速器据此判定该源已就绪。
-    speed_ready: bool,
+    pub(crate) speed_ready: bool,
     /// 最近到货时间轴 (时刻, 字节)：本来源所有通道每写一帧记一笔，只留计时窗口内的。
-    recent: std::collections::VecDeque<(Instant, u64)>,
+    pub(crate) recent: std::collections::VecDeque<(Instant, u64)>,
     /// 本来源首个数据字节到达时刻：速度计时起点（不含建连/等首字节）。
-    first_data_at: Option<Instant>,
+    pub(crate) first_data_at: Option<Instant>,
     /// 起跑基准时刻（第一条通道开跑），用于计时 3s。
-    run_at: Option<Instant>,
+    pub(crate) run_at: Option<Instant>,
     /// 连续坏连接数（见 MAX_DUDS）：新拨失败/没出过货就断 +1，新连接首次出货清零。
-    duds: u32,
-    chans: Vec<ChanStat>,
+    pub(crate) duds: u32,
+    pub(crate) chans: Vec<ChanStat>,
 }
 
 impl RobotState {
     /// 到货记账：本来源任一通道写下一帧就记一笔（帧循环持 robot 锁调用）。
-    fn note_data(&mut self, n: u64) {
+    pub(crate) fn note_data(&mut self, n: u64) {
         let now = Instant::now();
         if self.first_data_at.is_none() {
             self.first_data_at = Some(now);
@@ -211,45 +209,45 @@ impl RobotState {
 
 static CHAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-struct TaskTable {
+pub(crate) struct TaskTable {
     /// 首字节胜出标志：胜者的探路通道收到第一个数据帧时置位 + 敲钟。
-    first_win: bool,
+    pub(crate) first_win: bool,
     /// 胜出通道 id（置位者自己登记）：其余探路通道见 first_win 且非己即自毁。
     /// 胜者一产生主循环就切片（不等探路片收满）：探路片只是一片普通区间，赢家中途死了由对账补。
-    probe_won: Option<u64>,
+    pub(crate) probe_won: Option<u64>,
     /// 探大小定案的总长（None = 没定案）。
-    total: Option<u64>,
+    pub(crate) total: Option<u64>,
     /// 服务器给的文件名。
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     /// 探路片落盘字节数（切初始区间时首片要盖住这段）。
-    head_len: u64,
+    pub(crate) head_len: u64,
     /// 待派区间队列：调出即从队列消失。
-    pending: std::collections::VecDeque<Span>,
+    pub(crate) pending: std::collections::VecDeque<Span>,
     /// 派发器已从队列取出、还没交到机器人手上的片（问机器人回执的那几毫秒）：
     /// 对账时算"有人负责"，免得被当成没人管的缺口重复派。
-    in_transit: Vec<Span>,
+    pub(crate) in_transit: Vec<Span>,
     /// 退场计数：有通道退场/被切就 +1。主流程见到它变了立刻对账（可能有区间没人管了）。
-    orphan_seq: u64,
+    pub(crate) orphan_seq: u64,
     /// 分片是否已就绪（建连全部结束 + total 定案后切一次）；未就绪期即探路阶段，通道据此认探路片。
-    spans_ready: bool,
+    pub(crate) spans_ready: bool,
     /// 还在跑的来源任务数。
-    alive_workers: usize,
+    pub(crate) alive_workers: usize,
     /// 取消/收尾信号。
-    cancel: bool,
+    pub(crate) cancel: bool,
     /// 加速器上一轮下刀的时刻（冷却用）。
-    last_cut_at: Option<Instant>,
+    pub(crate) last_cut_at: Option<Instant>,
     /// 警报钟：来源下架、片回队时敲响，主流程派发器醒来派片。
     /// Arc 化：锁内克隆出句柄再挂起等待，避免 std 锁守卫跨 await（!Send）。
     /// 只用 notify_one（存许可）：敲钟时主流程正忙也不丢这一声，不用干等下一拍 200ms。
-    bell: Arc<tokio::sync::Notify>,
+    pub(crate) bell: Arc<tokio::sync::Notify>,
     /// 流式模式：探路发现 200 不支持 Range，单源写到底；其他来源线程据此自毁。
-    streaming: bool,
+    pub(crate) streaming: bool,
     /// 流式线程是否已收工（成功或失败）。
-    stream_done: bool,
+    pub(crate) stream_done: bool,
     /// 流式失败原因。
-    stream_error: Option<String>,
+    pub(crate) stream_error: Option<String>,
     /// 流式成功落盘字节。
-    stream_written: u64,
+    pub(crate) stream_written: u64,
 }
 
 impl TaskTable {
@@ -277,39 +275,13 @@ impl TaskTable {
 }
 
 /// 按通道号定位机器人内通道档案。
-fn chan_mut<'a>(s: &'a mut RobotState, chan_id: u64) -> Option<&'a mut ChanStat> {
+pub(crate) fn chan_mut<'a>(s: &'a mut RobotState, chan_id: u64) -> Option<&'a mut ChanStat> {
     s.chans.iter_mut().find(|c| c.id == chan_id)
 }
 
 /// 该通道是否仍在机器人通道档案里（来源下架清空通道后即为 false）。
-fn chan_alive(s: &RobotState, chan_id: u64) -> bool {
+pub(crate) fn chan_alive(s: &RobotState, chan_id: u64) -> bool {
     s.chans.iter().any(|c| c.id == chan_id)
-}
-
-/// 206 响应的 Content-Range 起点必须等于请求起点：镜像把区间算错/无视 Range 时，
-/// 字节会静静地写进错误位置——文件大小对、内容错，事后无从发现。缺失/畸形一律不算数。
-fn check_range_start(resp: &hyper::Response<upstream::BoxBody>, want: u64) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("Content-Range 起点不符({why}): 要 {want}"));
-    let Some(cr) = resp
-        .headers()
-        .get(http::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return bad("缺失");
-    };
-    let mut parts = cr.splitn(2, ' ');
-    let unit_ok = parts
-        .next()
-        .is_some_and(|u| u.eq_ignore_ascii_case("bytes"));
-    let start = parts
-        .next()
-        .and_then(|rest| rest.split('-').next())
-        .and_then(|a| a.trim().parse::<u64>().ok());
-    if unit_ok && start == Some(want) {
-        Ok(())
-    } else {
-        bad(&format!("实得 {cr:?}"))
-    }
 }
 
 /// 来源下架：标死，并从"谁负责哪"的名单里划掉全部通道。
@@ -328,7 +300,7 @@ fn note_orphan(table: &Arc<Mutex<TaskTable>>) {
 }
 
 /// 取消/已切流式快照：各处自毁判定共用的单一问句。
-fn stopped(table: &Arc<Mutex<TaskTable>>) -> bool {
+pub(crate) fn stopped(table: &Arc<Mutex<TaskTable>>) -> bool {
     let t = table.lock().unwrap();
     t.cancel || t.streaming
 }

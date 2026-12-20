@@ -1,7 +1,7 @@
 ﻿//! 独立来源编排纯逻辑单测：区间均分、待派队列弹出/回队、抢探路、派发通知、来源收口、URL 装配。
 
 use super::*;
-use super::channel::stream_to_file;
+use crate::server::mitm::download::channel::{check_range_start, stream_to_file};
 
 #[test]
 fn spans_are_split_by_channel_count_not_fixed_size() {

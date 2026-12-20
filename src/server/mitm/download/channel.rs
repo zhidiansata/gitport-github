@@ -1,13 +1,15 @@
 //! 通道子任务：一条常驻 h1 连接 + 一个任务接收口，收区间逐帧写盘；跟跳、切尾识别、测速轴都在这一侧。
-//! 编排与共享状态（TaskTable/RobotState/Span 等）定义在上级 worker.rs，子模块可直读其私有项；
-//! 对编排侧只暴露 ChanState/ChanStat/ChanExit/Meter/channel_task，标 pub(super)。
+//! 共享状态（TaskTable/RobotState/Span 等）定义在 worker.rs，字段标 pub(crate) 供两侧读写；
+//! 本文件对编排侧暴露 ChanState/ChanStat/ChanExit/Meter/channel_task。
 
 use super::*;
+use crate::server::mitm::download::worker::{chan_alive, chan_mut, stopped, RobotState, Span, TaskTable};
 use crate::robot::hands::Dialed;
 use crate::server::mitm::download::{cache, probe};
 use crate::server::upstream::{self};
 use crate::util::LogFn;
 use http_body_util::BodyExt;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ const MAX_HOPS: u8 = 6;
 const TTFB_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChanState {
+pub(crate) enum ChanState {
     /// 来源协调线程待拨（派发器选中新建）。
     Dial,
     /// 待机：连接健在，等任务。
@@ -40,34 +42,34 @@ pub(super) enum ChanState {
 }
 
 /// 通道档案（机器人自攥；派发器/加速器只通过回执看快照）。
-pub(super) struct ChanStat {
+pub(crate) struct ChanStat {
     /// 全局通道号。
-    pub(super) id: u64,
-    pub(super) state: ChanState,
+    pub(crate) id: u64,
+    pub(crate) state: ChanState,
     /// 在途字节（当前片剩余，帧循环事件写）。
-    pub(super) in_flight: u64,
+    pub(crate) in_flight: u64,
     /// 本通道手上的完整区间（当前在下的 + 排队待下）：这就是"谁负责哪"的名单，
     /// 对账时据此区分"有人负责"和"没人管"。
-    pub(super) spans: Vec<Span>,
+    pub(crate) spans: Vec<Span>,
     /// 本通道累计下过的字节（面板显示用）。
-    pub(super) done: u64,
+    pub(crate) done: u64,
     /// 本通道这轮被分配到的总字节（面板显示用，派片时累加）。
-    pub(super) want: u64,
+    pub(crate) want: u64,
     /// 本片首个数据字节到达时刻 / 本片已写字节数：算这条通道自己在这一片上的实际速率。
     /// 来源级速度会被同源的快通道带高，看不出一条在龟速爬的连接（实测收尾时一片攥在龟速连接手里 10 秒）。
-    pub(super) piece_at: Option<Instant>,
-    pub(super) piece_bytes: u64,
+    pub(crate) piece_at: Option<Instant>,
+    pub(crate) piece_bytes: u64,
     /// 最近一片的时间轴；起跑3s用它算一次来源级速度，之后空闲也留着。
     /// 下一片开新轴替换，全局自增 id 区分。
-    pub(super) last_meter: Option<Arc<Meter>>,
+    pub(crate) last_meter: Option<Arc<Meter>>,
     /// 通道自持终点原子（账上只登记引用）：通道领片写原始终点，切尾命令由来源线程直发改小；
     /// 下载循环每帧读它，零锁、命令立即生效。
-    pub(super) cur_end: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) cur_end: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl ChanStat {
     /// 新通道登记：记账字段（done/last_meter/cur_end/piece_at/piece_bytes）全零起步。
-    pub(super) fn new(id: u64, state: ChanState, in_flight: u64, spans: Vec<Span>, want: u64) -> Self {
+    pub(crate) fn new(id: u64, state: ChanState, in_flight: u64, spans: Vec<Span>, want: u64) -> Self {
         Self {
             id,
             state,
@@ -84,7 +86,7 @@ impl ChanStat {
 }
 
 /// 通道子任务退出结果。
-pub(super) enum ChanExit {
+pub(crate) enum ChanExit {
     DialFailed(String),
     DownloadFailed(String),
     Stopped,
@@ -92,7 +94,7 @@ pub(super) enum ChanExit {
 
 /// 通道测速时间轴：每片一条轴，帧到达即记 (时刻, 字节数)；片完封板转只读。
 /// 全局自增号只供日志区分；来源级速度不走这里（见 worker 的 RobotState::live_speed）。
-pub(super) struct Meter {
+pub(crate) struct Meter {
     /// 全局测速轴号。
     pub(crate) id: u64,
     /// 开表时刻（连接开始跑数据）。
@@ -144,7 +146,7 @@ fn open() -> Arc<Meter> {
 /// 内容域全候选并发竞速（复用 robot 的竞速，每条腿做成无 SNI 的 h1 连接）；
 /// 会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。表外走 SNI=host 现成 h1 拨号。
 /// 返回 (裸 TLS 连接, 端点描述)；hyper http1 握手交给 h1_stream。
-pub(super) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
+pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
     if crate::robot::route::is_content(host) {
         // 内容域（如 release-assets）：候选并发拨，谁先通用谁。走串发的话每个死 IP 都要干等 1.5s 超时，
         // 而且会被 h2 连接池的认领跳过候选（实测 4 个候选只试 1 个就判死）。
@@ -187,9 +189,35 @@ impl Drop for TempCleanup {
     }
 }
 
+/// 206 响应的 Content-Range 起点必须等于请求起点：镜像把区间算错/无视 Range 时，
+/// 字节会静静地写进错误位置——文件大小对、内容错，事后无从发现。缺失/畸形一律不算数。
+pub(crate) fn check_range_start(resp: &hyper::Response<upstream::BoxBody>, want: u64) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("Content-Range 起点不符({why}): 要 {want}"));
+    let Some(cr) = resp
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return bad("缺失");
+    };
+    let mut parts = cr.splitn(2, ' ');
+    let unit_ok = parts
+        .next()
+        .is_some_and(|u| u.eq_ignore_ascii_case("bytes"));
+    let start = parts
+        .next()
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|a| a.trim().parse::<u64>().ok());
+    if unit_ok && start == Some(want) {
+        Ok(())
+    } else {
+        bad(&format!("实得 {cr:?}"))
+    }
+}
+
 /// 200 单流写盘：首帧已到手，余下响应体逐帧写临时文件，写完改名；总长已知时校验长度。
 /// 取消只看任务表状态（全局取消标志由主循环消费）；读帧按 FRAME_BUDGET 兜底不无限等。
-pub(super) async fn stream_to_file(
+pub(crate) async fn stream_to_file(
     mut body: upstream::BoxBody,
     head: bytes::Bytes,
     total: u64,
@@ -543,7 +571,7 @@ async fn download_span(
 
 /// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；从接收口收区间下载，
 /// 片完置待机等下一片，消息通道自然排队；失败把结果交回来源协调线程。
-pub(super) async fn channel_task(
+pub(crate) async fn channel_task(
     chan_id: u64,
     initial_conn: Option<upstream::H1Sender>,
     base_url: String,
