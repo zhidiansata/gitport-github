@@ -256,6 +256,18 @@ $('dlPick').onclick = async () => {
   } catch (e) { msg.textContent = '选择失败: ' + e; }
 };
 
+// 打开保存文件夹：用资源管理器打开当前填的路径。
+$('dlOpen').onclick = async () => {
+  const msg = $('dlMsg');
+  const path = $('dlPath').value.trim();
+  if (!path) { msg.textContent = '请先填写保存文件夹'; return; }
+  try {
+    const r = await postJSON('/api/download/open-folder', {path});
+    if (!r.ok) msg.textContent = r.error || '打开失败';
+    else msg.textContent = '';
+  } catch (e) { msg.textContent = '打开失败: ' + e; }
+};
+
 $('dlStart').onclick = async () => {
   // 运行中同一颗按钮 = 取消。
   if ($('dlStart').classList.contains('danger')) {

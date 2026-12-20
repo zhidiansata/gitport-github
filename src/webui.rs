@@ -114,6 +114,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             "/api/download/pick-folder",
             axum::routing::post(api_pick_folder),
         )
+        .route(
+            "/api/download/open-folder",
+            axum::routing::post(api_open_folder),
+        )
         .route("/api/download", axum::routing::post(api_download).get(api_download_status))
         .route(
             "/api/download/cancel",
@@ -484,6 +488,26 @@ async fn api_pick_folder() -> Response {
             Err(e) => err_json(e),
         },
         None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenFolderBody {
+    path: String,
+}
+
+/// 用资源管理器打开保存文件夹。路径不存在直接报错，不替用户建目录。
+async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
+    let path = body.path.trim().to_string();
+    if path.is_empty() {
+        return err_json("请先填写保存文件夹");
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return err_json(format!("文件夹不存在: {path}"));
+    }
+    match std::process::Command::new("explorer").arg(&path).spawn() {
+        Ok(_) => ok_json(),
+        Err(e) => err_json(format!("打开失败: {e}")),
     }
 }
 
