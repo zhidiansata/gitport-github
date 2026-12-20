@@ -5,26 +5,8 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use std::time::Instant;
 
-/// 探测 Range 请求大小（与服务端肯推多少有关，与首片大小无关——首片=第一帧，多大记多大）。
-pub const PROBE_LEN: u64 = 256 * 1024;
-
-/// 探路响应形态：206 走分段，200 走单流写盘。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ProbeKind {
-    Segmented,
-    Stream,
-}
-
-/// 按响应状态码判定下载形态；其他状态直接报错（由调用方放回探测权让下一个源试）。
-pub(crate) fn classify_status(status: http::StatusCode) -> Result<ProbeKind, String> {
-    if status == http::StatusCode::PARTIAL_CONTENT {
-        Ok(ProbeKind::Segmented)
-    } else if status == http::StatusCode::OK {
-        Ok(ProbeKind::Stream)
-    } else {
-        Err(format!("非预期状态 {status}"))
-    }
-}
+/// 探测 Range 请求大小：并行探路胜者把它整片跑完落 part(0)，就是文件开头，不浪费。
+pub const PROBE_LEN: u64 = 512 * 1024;
 
 /// 限时等首帧的结果：Got = 首个非空数据帧；其余三种收手原因由调用方各自处置。
 pub(crate) enum FirstFrame {
@@ -101,26 +83,3 @@ pub(crate) fn has_token(url: &str) -> bool {
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/first_win.rs"]
 mod tests_first_win;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classify_206_segmented_and_200_stream() {
-        assert_eq!(
-            classify_status(http::StatusCode::PARTIAL_CONTENT).unwrap(),
-            ProbeKind::Segmented
-        );
-        assert_eq!(
-            classify_status(http::StatusCode::OK).unwrap(),
-            ProbeKind::Stream
-        );
-    }
-
-    #[test]
-    fn classify_rejects_unexpected_status() {
-        assert!(classify_status(http::StatusCode::FORBIDDEN).is_err());
-        assert!(classify_status(http::StatusCode::NO_CONTENT).is_err());
-    }
-}

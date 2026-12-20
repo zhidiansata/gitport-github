@@ -220,23 +220,30 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。
-pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
-    use hands::dial_one;
+/// 内容域竞速内核：全部候选 IP 同时拨（每条腿由 leg 决定拨成什么），首个成功的胜出，
+/// 其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
+async fn race_dial<F, Fut>(host: &str, mut leg: F) -> Result<(Dialed, String), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Dialed>> + Send + 'static,
+{
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
     for node in cands {
         let tx2 = tx.clone();
+        let ip = node.ip;
+        let fut = leg(ip.clone());
         tokio::spawn(async move {
-            match dial_one(&node.ip, false).await {
+            match fut.await {
                 Ok(conn) => {
-                    let _ = tx2.send(Ok((conn, node.ip.clone()))).await;
+                    let _ = tx2.send(Ok((conn, ip))).await;
                 }
                 Err(e) => {
-                    let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
+                    let _ = tx2.send(Err(format!("{ip} 拨号失败({e})"))).await;
                 }
             }
         });
@@ -246,13 +253,25 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     let mut last: Option<String> = None;
     loop {
         match rx.recv().await {
-            Some(Ok((conn, ip))) => return Ok((conn, ip)),
+            Some(Ok(won)) => return Ok(won),
             Some(Err(e)) => last = Some(e),
             None => {
                 return Err(last.unwrap_or_else(|| format!("{host} TCP 竞速全败")));
             }
         }
     }
+}
+
+/// 内容域 TCP 竞速（仅 MITM 关隧道用）：每条腿拨到裸 TCP；会话域不进。
+pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
+    use hands::dial_one;
+    race_dial(host, |ip| async move { dial_one(&ip, false).await }).await
+}
+
+/// 内容域 h1 竞速（下载器直连腿用）：每条腿拨 TCP 后接着做无 SNI 的 h1 握手（表内直连配方 3b0bef8）。
+pub(crate) async fn race_h1(host: &str) -> Result<(Dialed, String), String> {
+    use hands::dial_ip_h1;
+    race_dial(host, |ip| async move { dial_ip_h1(&ip).await }).await
 }
 
 /* ---------- h2 通道诞生 ---------- */

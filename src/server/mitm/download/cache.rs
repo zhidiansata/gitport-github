@@ -1,61 +1,240 @@
-//! 分片缓冲：进程内按片起点索引的内存块，断点=该块已下字节数；完成时一次性拼接写盘。
-//! 不再落 .part 临时文件——分片全程内存，只有最终目标文件写一次盘。
+//! 分片落盘：探到总长后，在 exe 同目录的临时文件夹里预分配一个等长的临时文件，
+//! 每帧数据按它在文件里的绝对位置直接写进去；另记一份覆盖表（哪些字节已落盘）。
+//! 不按"片起点"往内存块追加——那样每个字节区间任何时刻都只能有一个主人、切尾必须分毫不差，
+//! 记账漏一处就是坏数据或缺字节。按绝对位置写是幂等的：同一段下重了、切多了，写进去的还是同样的字节。
+//! 完成与否只看覆盖表是否盖满；漏片由主流程的兜底清扫补齐。
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// 全局分片表：key=片起点，value=已下字节。进程级一份，reset 清空。
-static PARTS: OnceLock<Mutex<BTreeMap<u64, Vec<u8>>>> = OnceLock::new();
+/// 临时文件名（下载器同一时刻只跑一个任务）。
+const PART_NAME: &str = "download.part";
 
-fn parts() -> &'static Mutex<BTreeMap<u64, Vec<u8>>> {
-    PARTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+struct Store {
+    /// 本次任务的临时文件夹：任务开始那一刻定下来，之后不再问全局（全局在测试里会被别的用例改掉）。
+    dir: PathBuf,
+    /// 预分配到总长的临时文件。
+    file: Option<std::fs::File>,
+    total: u64,
+    /// 已落盘区间表：key=起点，value=终点（左闭右开），互不相接、互不重叠。
+    covered: BTreeMap<u64, u64>,
+    covered_bytes: u64,
+    /// 任务已收尾：此后不许再打开临时文件（迟到的探路通道不能把刚删掉的文件夹又建出来）。
+    sealed: bool,
 }
 
-/// 缓存目录：仅流式临时文件与日志用；分片已不落盘。
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+
+fn store() -> &'static Mutex<Store> {
+    STORE.get_or_init(|| {
+        Mutex::new(Store {
+            dir: cache_dir(),
+            file: None,
+            total: 0,
+            covered: BTreeMap::new(),
+            covered_bytes: 0,
+            sealed: false,
+        })
+    })
+}
+
+/// 临时文件夹：exe 同目录下的 .cache/tmp。下载时现建，任务结束由 run() 整个删掉。
 pub fn cache_dir() -> PathBuf {
     crate::settings::exe_dir().join(".cache").join("tmp")
 }
 
-/// 新任务开始前清空旧缓冲，保证断点只认本次。
-pub fn reset() -> Result<(), String> {
-    parts().lock().unwrap_or_else(|e| e.into_inner()).clear();
+/// 本次任务的临时文件夹（任务开始时定下的那个）。
+pub(crate) fn tmp_dir() -> PathBuf {
+    store().lock().unwrap_or_else(|e| e.into_inner()).dir.clone()
+}
+
+/// 临时文件路径（分段下载的预分配文件 / 流式下载的顺序写文件共用这个名字）。
+pub(crate) fn part_path() -> PathBuf {
+    tmp_dir().join(PART_NAME)
+}
+
+/// 新任务开始：临时文件夹用默认位置（exe 同目录 .cache/tmp），清掉上一任务的状态，允许打开临时文件。
+pub fn begin() {
+    begin_in(cache_dir());
+}
+
+/// 新任务开始（指定临时文件夹）。测试用私有目录：进程级的 exe 目录在测试里不归自己管。
+pub(crate) fn begin_in(dir: PathBuf) {
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    s.dir = dir;
+    s.file = None;
+    s.total = 0;
+    s.covered.clear();
+    s.covered_bytes = 0;
+    s.sealed = false;
+}
+
+/// 任务结束：关掉文件句柄（Windows 上不关句柄删不掉文件夹）、清空状态，并封存。
+pub fn seal() {
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    s.file = None;
+    s.total = 0;
+    s.covered.clear();
+    s.covered_bytes = 0;
+    s.sealed = true;
+}
+
+/// 探到总长后调用：建临时文件夹 + 预分配等长临时文件。重复调用（同一总长）无事发生。
+pub fn open(total: u64) -> Result<(), String> {
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    if s.sealed {
+        return Err("任务已结束，不再打开临时文件".to_string());
+    }
+    if s.file.is_some() {
+        return if s.total == total {
+            Ok(())
+        } else {
+            Err(format!(
+                "临时文件已按 {}B 打开，不能再按 {total}B 重开",
+                s.total
+            ))
+        };
+    }
+    let dir = s.dir.clone();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建临时文件夹失败: {e}"))?;
+    let file = std::fs::File::create(dir.join(PART_NAME))
+        .map_err(|e| format!("建临时文件失败: {e}"))?;
+    file.set_len(total)
+        .map_err(|e| format!("预分配临时文件失败: {e}"))?;
+    s.file = Some(file);
+    s.total = total;
     Ok(())
 }
 
-/// 某片的内存写句柄：只记起点，写时锁全局表往对应块追加。
-pub struct MemPart {
-    start: u64,
-}
-
-impl MemPart {
-    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
-        let mut m = parts().lock().unwrap_or_else(|e| e.into_inner());
-        m.entry(self.start).or_default().extend_from_slice(buf);
-        Ok(())
-    }
-
-    pub fn flush(&self) -> io::Result<()> {
-        Ok(())
+/// pos 起连续盖到的终点；pos 本身没盖住就返回 pos。
+fn run_end_of(covered: &BTreeMap<u64, u64>, pos: u64) -> u64 {
+    match covered.range(..=pos).next_back() {
+        Some((_, &e)) if e > pos => e,
+        _ => pos,
     }
 }
 
-/// 打开某片内存缓冲并报告已有长度；调用方从 start+已下续传。
-pub fn open_part_append(start: u64) -> Result<(MemPart, u64), String> {
-    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
-    let have = m.get(&start).map(|v| v.len() as u64).unwrap_or(0);
-    Ok((MemPart { start }, have))
+/// 续传点：从 start 往后连续盖到了哪（钳在 end 内），即"这片还该从哪开始下"的偏移。
+pub fn have_from(start: u64, end: u64) -> u64 {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    run_end_of(&s.covered, start).min(end).saturating_sub(start)
 }
 
-/// 已存在的片 (起点, 长度)，按起点升序。（仅测试用；合并直接读全局表）
-#[cfg(test)]
-pub fn existing_parts() -> Vec<(u64, u64)> {
-    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
-    m.iter().map(|(s, v)| (*s, v.len() as u64)).collect()
+/// 从 pos 起连续盖到的终点（切尾定边界用）。
+pub fn covered_run_end(pos: u64) -> u64 {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    run_end_of(&s.covered, pos)
 }
 
-/// 起点推进校验：start 必须恰等于期望游标（缺口/重叠即 Err）。cache 与 shard_fetch 拼装共用。
+/// 把一帧写进文件的绝对位置，返回新盖住的字节数（重复写的部分不计）。
+pub fn write_at(pos: u64, data: &[u8]) -> Result<u64, io::Error> {
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    let file = s
+        .file
+        .as_ref()
+        .ok_or_else(|| io::Error::other("临时文件未打开"))?;
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = file.seek_write(&data[off..], pos + off as u64)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "临时文件写盘短写",
+            ));
+        }
+        off += n;
+    }
+    Ok(insert(&mut s, pos, pos + data.len() as u64))
+}
+
+/// 插入一段并吸收左右相接/重叠的段，返回新盖住的字节数。
+fn insert(s: &mut Store, mut lo: u64, mut hi: u64) -> u64 {
+    let covered = &mut s.covered;
+    let mut old = 0u64;
+    // 左邻：起点不晚于 lo 的最后一段，相接或重叠才吸收。
+    if let Some((&ls, &le)) = covered.range(..=lo).next_back() {
+        if le >= lo {
+            lo = ls;
+            hi = hi.max(le);
+            old += le - ls;
+            covered.remove(&ls);
+        }
+    }
+    // 右侧：起点落在 (lo, hi] 的段都相接或重叠，逐个吸收。
+    // 必须从 lo 之后找——左边不相邻的段起点 <= lo，不是右邻，吞了它覆盖计数就错了。
+    while let Some((&rs, &re)) = covered.range(lo..=hi).next() {
+        hi = hi.max(re);
+        old += re - rs;
+        covered.remove(&rs);
+    }
+    covered.insert(lo, hi);
+    let newly = hi - lo - old;
+    s.covered_bytes += newly;
+    newly
+}
+
+/// 是否已盖满整个文件。
+pub fn is_complete() -> bool {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    s.total > 0 && s.covered_bytes >= s.total
+}
+
+/// 覆盖表里没盖住的区间（升序）。
+pub fn gaps() -> Vec<(u64, u64)> {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    let mut expect = 0u64;
+    for (&a, &b) in &s.covered {
+        if a > expect {
+            out.push((expect, a));
+        }
+        expect = expect.max(b);
+    }
+    if expect < s.total {
+        out.push((expect, s.total));
+    }
+    out
+}
+
+/// 把下好的临时文件放到目标位置：同卷直接改名（原子）；跨卷改名不行就拷贝过去再删临时文件。
+pub fn publish(src: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目标目录失败: {e}"))?;
+    }
+    match std::fs::rename(src, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, target).map_err(|e| format!("拷贝到目标位置失败: {e}"))?;
+            std::fs::remove_file(src).map_err(|e| format!("删临时文件失败: {e}"))?;
+            Ok(())
+        }
+    }
+}
+
+/// 收尾：必须已盖满。刷盘、关句柄，再把临时文件放到目标位置。返回总长。
+pub fn finish(target: &Path) -> Result<u64, String> {
+    let total = {
+        let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+        if s.total == 0 || s.covered_bytes < s.total {
+            return Err(format!(
+                "分片未收齐: {}/{}B",
+                s.covered_bytes, s.total
+            ));
+        }
+        if let Some(f) = s.file.as_ref() {
+            f.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
+        }
+        s.file = None;
+        s.total
+    };
+    publish(&part_path(), target)?;
+    Ok(total)
+}
+
+/// 起点推进校验：start 必须恰等于期望游标（缺口/重叠即 Err）。shard_fetch 拼装用。
 pub(crate) fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
     if start != expect {
         return Err(format!(
@@ -65,38 +244,6 @@ pub(crate) fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// 按起点排序拼进目标文件。动文件前先校验首尾相接+总长吻合，不符即报错，不写半个坏文件。
-/// 内存块按起点顺序一次性写盘——只有这一次磁盘写。
-pub fn merge(target: &Path, total: u64) -> Result<u64, String> {
-    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
-    if m.is_empty() {
-        return Err("没有可合并的分片".to_string());
-    }
-    let mut expect = 0u64;
-    for (start, v) in m.iter() {
-        check_sequential(*start, expect)?;
-        expect += v.len() as u64;
-    }
-    if expect != total {
-        return Err(format!(
-            "分片自检失败: 拼接总长 {expect}B != 文件总长 {total}B (差 {}B)",
-            total.abs_diff(expect)
-        ));
-    }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("建目标目录失败: {e}"))?;
-    }
-    let mut out = std::fs::File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
-    let mut written = 0u64;
-    for v in m.values() {
-        out.write_all(v)
-            .map_err(|e| format!("合并写盘失败: {e}"))?;
-        written += v.len() as u64;
-    }
-    out.flush().map_err(|e| format!("刷盘失败: {e}"))?;
-    Ok(written)
 }
 
 #[cfg(test)]

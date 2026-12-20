@@ -54,15 +54,15 @@ fn chunks_cover_remaining_by_source_count() {
 }
 
 #[test]
-fn probe_range_is_256kb() {
-    // 试探片固定 256KB：缩回旧值会让大文件首片过小、切段起步失真。
-    assert_eq!(probe::PROBE_LEN, 256 * 1024);
+fn probe_range_is_512kb() {
+    // 探路片固定 512KB：胜者整片跑完落 part(0)，就是文件开头，不浪费。
+    assert_eq!(probe::PROBE_LEN, 512 * 1024);
 }
 
 #[test]
 fn single_source_takes_all_remaining() {
     // 只有一个来源：一片吃下全部剩余。
-    let total = 500_000u64;
+    let total = 2_000_000u64;
     let remaining = total - probe::PROBE_LEN;
     let chunk = remaining.div_ceil(1).max(1);
     assert_eq!(chunk, remaining);

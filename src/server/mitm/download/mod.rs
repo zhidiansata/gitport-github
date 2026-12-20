@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 /// 显示采样周期：速度与进度按这个节奏刷新。
 const UI_TICK: Duration = Duration::from_millis(100);
-/// 单请求响应头预算。
-pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
+/// 单请求响应头预算。实测正常镜像 ≤2.5s、慢的 6~7.5s；等 20s 只会让最后一片攥在慢连接手里。
+pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(8);
 /// 全任务并发通道硬上限。
 pub(crate) const MAX_K: usize = 32;
 /// 单条通道的面板明细：累计下过 / 这轮分配到的字节。
@@ -48,7 +48,6 @@ pub struct DownloadStatus {
     pub running: bool,
     pub stage: String,
     pub url: String,
-    pub path: String,
     pub total: u64,
     pub done: u64,
     pub percent: f64,
@@ -64,7 +63,6 @@ impl Default for DownloadStatus {
             running: false,
             stage: "空闲".to_string(),
             url: String::new(),
-            path: String::new(),
             total: 0,
             done: 0,
             percent: 0.0,
@@ -306,7 +304,6 @@ pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Resul
             running: true,
             stage: "探测大小".to_string(),
             url: url.clone(),
-            path: path.clone(),
             ..DownloadStatus::default()
         };
     }
