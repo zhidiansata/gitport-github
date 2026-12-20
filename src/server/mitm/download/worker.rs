@@ -9,7 +9,8 @@ use http_body_util::BodyExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use channel::{channel_task, dial_h1, ChanExit, ChanState, ChanStat};
+use channel::{channel_task, ChanExit, ChanState, ChanStat};
+use crate::robot::dial_h1;
 
 /// 派发器/加速器问机器人的回执超时（与主循环一拍对齐）。
 const ASK_TIMEOUT_MS: u64 = 200;

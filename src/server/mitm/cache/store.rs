@@ -749,13 +749,12 @@ pub(in crate::server::mitm) fn sweep_keep() {
 
 // ---------- 资产行叫存：在途合并 + 独立任务拉取入库 ----------
 
-/// 资产行直答共用外壳（githubassets / viewscreen）：未命中登记在途（同 URL 并发等一份），
-/// 独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（log_put 控制首条入库日志）。
+/// 资产行直答共用外壳（githubassets）：未命中登记在途（同 URL 并发等一份），
+/// 独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（首条入库日志降噪）。
 async fn serve_pulled<F, Fut>(
     log: &LogFn,
     host: &str,
     path: &str,
-    log_put: bool,
     pull: F,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>>
 where
@@ -772,11 +771,9 @@ where
                         if let Err(e) = put(&u, &h, st, &hdrs, &body) {
                             (store_log)(&format!("[库存] {u} 入库失败({e})"));
                         }
-                        if log_put {
-                            let p = u.split("//").nth(1).unwrap_or(&u).to_string();
-                            if super::super::quiet::first_time("storeput", &p) {
-                                (store_log)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
-                            }
+                        let p = u.split("//").nth(1).unwrap_or(&u).to_string();
+                        if super::super::quiet::first_time("storeput", &p) {
+                            (store_log)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
                         }
                         Ok(Cached {
                             status: st,
@@ -805,22 +802,34 @@ pub(in crate::server::mitm) async fn serve_assets(
         .get("referer")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    serve_pulled(log, host, path, true, move |up, u, h, lg| async move {
+    serve_pulled(log, host, path, move |up, u, h, lg| async move {
         super::fetch::fetch_retried(&up, &h, &u, referer.as_deref(), &[], &lg).await
     })
     .await
 }
 
-// ---------- 整包直答（viewscreen）：停滞界自管，不蹭 get_direct 的预算与记账 ----------
+// ---------- 整包直答（viewscreen）：每请求独占一条 h1.1，单流互不挤 ----------
 
-/// viewscreen 直答：发不带 Range 的整包 GET，拉完入库。
+/// viewscreen 直答：向 robot 要一条 h1.1（竞速/串发/表外三态在 dial_h1），发不带 Range
+/// 的整包 GET，拉完入库，连接用完即弃——该域 h2 同连接并发流会被后端串行化+限速（实测）。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    serve_pulled(log, host, path, false, |up, u, h, lg| async move {
-        super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await
+    serve_via(log, host, path, |u, lg| {
+        let h = host.to_string();
+        Ok(async move {
+            let (st, hdrs, body) = super::fetch::pull_whole_h1(&h, &u, &lg, &[]).await?;
+            if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                (lg)(&format!("[库存] {u} 入库失败({e})"));
+            }
+            Ok(Cached {
+                status: st,
+                hdrs,
+                body,
+            })
+        })
     })
     .await
 }

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::server::mitm::download::worker::{chan_alive, chan_mut, stopped, RobotState, Span, TaskTable};
-use crate::robot::hands::Dialed;
+use crate::robot::dial_h1;
 use crate::server::mitm::download::{cache, probe};
 use crate::server::upstream::{self};
 use crate::util::LogFn;
@@ -142,37 +142,9 @@ fn open() -> Arc<Meter> {
     })
 }
 
-/// 分段下载 h1 腿：表内按路由表分类，和代理主路径同一条规则——
-/// 内容域全候选并发竞速（复用 robot 的竞速，每条腿做成无 SNI 的 h1 连接）；
-/// 会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。表外走 SNI=host 现成 h1 拨号。
-/// 返回 (裸 TLS 连接, 端点描述)；hyper http1 握手交给 h1_stream。
-pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
-    if crate::robot::route::is_content(host) {
-        // 内容域（如 release-assets）：候选并发拨，谁先通用谁。走串发的话每个死 IP 都要干等 1.5s 超时，
-        // 而且会被 h2 连接池的认领跳过候选（实测 4 个候选只试 1 个就判死）。
-        return crate::robot::race_h1(host).await;
-    }
-    if crate::robot::route::dial_targets(host).is_some() {
-        let (d, ip) = crate::robot::serial_dial_skip(
-            crate::robot::DialSkip {
-                host,
-                tls_handshake: true,
-                h1: true,
-            },
-            Some(log),
-        )
-        .await?;
-        Ok((d, ip))
-    } else {
-        let tls = crate::robot::hands::dial_host_h1(host)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((Dialed::Tls(tls), host.to_string()))
-    }
-}
-
 /// h1 单发已退役：常驻通道复用走 upstream::h1_send_on，新拨走 h1_connect + h1_send_on。
 /// 探大小已并入探路通道子任务（见 download_span 的 probe 分支）：并行探路、首字节胜出。
+/// h1 拨号入口已上收 robot（crate::robot::dial_h1，本文件经它要连接）。
 
 /// 流式临时文件守卫：异常/取消/任务被 abort 时删除半成品，成功后解除武装。
 /// 注意声明顺序要早于 File，确保 Windows 上先关文件再删。
@@ -319,7 +291,7 @@ async fn download_span(
             let cur = open(); // 每条腿开表；跳转腿零采样即弃
             if conn.is_none() {
                 let host = host_of(&cur_url);
-                let (dialed, _) = dial_h1(&host, log)
+                let (dialed, _) = crate::robot::dial_h1(&host, log)
                     .await
                     .map_err(|e| format!("建连失败: {e}"))?;
                 *conn = Some(
@@ -586,7 +558,7 @@ pub(crate) async fn channel_task(
         Some(s) => Some(s),
         None => {
             let t1 = Instant::now();
-            let (dialed, endpoint) = match dial_h1(&host_of(&base_url), &log).await {
+            let (dialed, endpoint) = match crate::robot::dial_h1(&host_of(&base_url), &log).await {
                 Ok(x) => x,
                 Err(e) => return (chan_id, ChanExit::DialFailed(format!("建连失败: {e}"))),
             };

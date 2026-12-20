@@ -485,6 +485,34 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     dial_h2_race(host, log).await
 }
 
+/// h1.1 拨号统一入口（viewscreen 类单流域用）：内容域全候选并发竞速（每条腿无 SNI 的
+/// h1 连接）；会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。表外走 SNI=host 现成 h1 拨号。
+/// 返回 (裸 TLS 连接, 端点描述)；hyper http1 握手交调用方（upstream::h1_connect）。
+pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
+    if route::is_content(host) {
+        // 内容域（如 release-assets）：候选并发拨，谁先通用谁。走串发的话每个死 IP 都要干等 1.5s 超时，
+        // 而且会被 h2 连接池的认领跳过候选（实测 4 个候选只试 1 个就判死）。
+        return race_h1(host).await;
+    }
+    if route::dial_targets(host).is_some() {
+        let (d, ip) = serial_dial_skip(
+            DialSkip {
+                host,
+                tls_handshake: true,
+                h1: true,
+            },
+            Some(log),
+        )
+        .await?;
+        Ok((d, ip))
+    } else {
+        let tls = hands::dial_host_h1(host)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Dialed::Tls(tls), host.to_string()))
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/robot/mod.rs"]
 mod tests;
