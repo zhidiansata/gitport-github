@@ -51,19 +51,9 @@ fn cache_hits() {
         intent_of("camo.githubusercontent.com", "/anything"),
         Some(Intent::Cache)
     );
-    // 资产后缀字典（viewscreen）。
-    assert_eq!(
-        intent_of("viewscreen.githubusercontent.com", "/static/a.mermaid.js"),
-        Some(Intent::Cache)
-    );
-    assert_eq!(
-        intent_of("viewscreen.githubusercontent.com", "/static/a.CSS"),
-        Some(Intent::Cache)
-    );
-    assert_eq!(
-        intent_of("viewscreen.githubusercontent.com", "/markdown/mermaid"),
-        None
-    );
+    // viewscreen 不进代码默认表：运行行为由 routes.json 承载（资产走库存、页面/埋点直答）。
+    assert_eq!(intent_of("viewscreen.githubusercontent.com", "/static/a.mermaid.js"), None);
+    assert_eq!(intent_of("viewscreen.githubusercontent.com", "/markdown/mermaid"), None);
 }
 
 #[test]

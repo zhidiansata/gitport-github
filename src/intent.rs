@@ -127,7 +127,6 @@ pub(crate) fn default_rows() -> Vec<IntentRow> {
             &[
                 "github.com/",
                 "github.com/assets-cdn/worker/*",
-                "viewscreen.githubusercontent.com/*.{asset}",
                 "github.githubassets.com",
                 "camo.githubusercontent.com",
                 "avatars.githubusercontent.com",
