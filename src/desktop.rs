@@ -67,7 +67,6 @@ const WM_TRAY_NOTIFY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 1
 const ID_TRAY_SHOW: usize = 1;
 const ID_TRAY_QUIT: usize = 2;
 
-static TRAY_PROXY: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>> = Mutex::new(None);
 static TRAY_MENU: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static TRAY_ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// WebView2 建失败不自愈重建（避免无限重建循环）。
@@ -79,9 +78,8 @@ static TRAY_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn tray_send(ev: AppEvent) {
-    if let Some(p) = TRAY_PROXY.lock().unwrap().as_ref() {
-        let _ = p.send_event(ev);
-    }
+    // 同一个事件代理（EVENT_PROXY 在主线程建循环后即就位，托盘菜单点击随到随投）。
+    let _ = proxy_send(ev);
 }
 
 /// 挂图标，返回 (成功, GetLastError)。
@@ -255,10 +253,7 @@ unsafe extern "system" fn tray_proc(
 }
 
 /// 托盘独立线程：建窗、挂图标、泵消息；注册结果经回执通道立即发回。
-fn spawn_tray(
-    proxy: tao::event_loop::EventLoopProxy<AppEvent>,
-    log: LogFn,
-) -> std::sync::mpsc::Receiver<(bool, u32)> {
+fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_log = log.clone();
     let spawned = std::thread::Builder::new()
@@ -279,7 +274,6 @@ fn spawn_tray(
                     tray_log(&s);
                 }
             };
-            *TRAY_PROXY.lock().unwrap() = Some(proxy);
             unsafe {
                 let Ok(hmod) = GetModuleHandleW(None) else {
                     note("[启动] 托盘: 取模块句柄失败".to_string());
@@ -713,7 +707,7 @@ pub fn run(args: DesktopArgs) -> ! {
 
     let event_loop: EventLoop<AppEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let _ = EVENT_PROXY.set(proxy.clone());
+    let _ = EVENT_PROXY.set(proxy);
     let slot = Rc::new(Mutex::new(WinSlot {
         win: None,
         wv: None,
@@ -738,7 +732,7 @@ pub fn run(args: DesktopArgs) -> ! {
     let mut created_once = false;
     // 不删 WebView2 数据目录（残缺 profile 会 0x80070005）；托盘先挂再建窗（WebView2 起来后注册被拒 err=5）。
     let t_desktop = std::time::Instant::now();
-    let tray_rx = spawn_tray(proxy.clone(), log.clone());
+    let tray_rx = spawn_tray(log.clone());
     // 只兜"线程根本没回话"。
     match tray_rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok((ok, _)) => (log)(&format!(

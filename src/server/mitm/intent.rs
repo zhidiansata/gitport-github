@@ -218,20 +218,22 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
     None
 }
 
-/// 内容资格用：路径（剥掉查询串）是否以媒体后缀字典里的后缀结尾。
-pub(crate) fn is_media_suffix(path: &str) -> bool {
+/// 路径（剥掉查询串）是否以指定字典的后缀结尾（is_media/is_asset 双胞胎共用段）。
+fn ends_with_dict_suffix(path: &str, dict: usize) -> bool {
     let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
-    let (_, suffixes): &(&str, &[&str]) = &DICTS[1]; // DICTS[1] = media 字典
-    suffixes.iter().any(|e| p.ends_with(*e))
+    DICTS[dict].1.iter().any(|e| p.ends_with(*e))
 }
 
-/// 库存落盘判定用：路径（剥掉查询串）是否以资产后缀字典（js/mjs/css/woff/woff2/ttf/otf）
-/// 结尾。与路由表 `.{asset}` 通配同字典，语义同源——viewscreen 页面/埋点不是资产，
-/// 只拉直答不落盘；CSS/JS 才入库。
+/// 内容资格用：媒体后缀（DICTS[1]，gif/svg/png/webp 等）。
+pub(crate) fn is_media_suffix(path: &str) -> bool {
+    ends_with_dict_suffix(path, 1)
+}
+
+/// 库存落盘判定用：资产后缀（DICTS[0]，js/mjs/css/woff/woff2/ttf/otf）。与路由表
+/// `.{asset}` 通配同字典，语义同源——viewscreen 页面/埋点不是资产，只拉直答不落盘；
+/// CSS/JS 才入库。
 pub(crate) fn is_asset_suffix(path: &str) -> bool {
-    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
-    let (_, suffixes): &(&str, &[&str]) = &DICTS[0]; // DICTS[0] = asset 字典
-    suffixes.iter().any(|e| p.ends_with(*e))
+    ends_with_dict_suffix(path, 0)
 }
 
 #[cfg(test)]

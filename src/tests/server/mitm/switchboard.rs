@@ -17,6 +17,8 @@ fn shard_gate_only_plain_get() {
 /// github.com 首页行：剥掉查询串后恰好 `/` 才进缓存；带查询串的变体剥后命中首页，其余路径不进。
 #[test]
 fn home_row_limit_is_literal() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
     assert!(cache_row_open("github.com", "/"));
     // 查询串是凭据/状态，剥掉后仍是首页，命中缓存。
     assert!(cache_row_open("github.com", "/?tab=repos"));
@@ -27,6 +29,8 @@ fn home_row_limit_is_literal() {
 /// github.com 主站 worker 资产行：/assets-cdn/worker/ 前缀进缓存（带 query/大小写路径照进），其余 assets-cdn 子路径不进。
 #[test]
 fn worker_row_limit_is_prefix() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
     assert!(cache_row_open(
         "github.com",
         "/assets-cdn/worker/chunk-11852-7a9b1ab3dfff51fa.js"
@@ -41,8 +45,11 @@ fn worker_row_limit_is_prefix() {
 }
 
 /// viewscreen 行：资产后缀进缓存（大小写不敏感、query 不碍事），端点路径不进。
+/// 该行只存在于 routes.json/种子表（fixture 不含 viewscreen）——自装种子，不吃别的测试装表顺序的彩票。
 #[test]
 fn viewscreen_row_limit_is_asset_suffix() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
     assert!(cache_row_open(
         "viewscreen.githubusercontent.com",
         "/static/assets/mermaidMarkdown-20b4b27c.js"
@@ -70,6 +77,8 @@ fn viewscreen_row_limit_is_asset_suffix() {
 /// 其余行全域（表里没有限定要求的 host 恒放行）。
 #[test]
 fn other_rows_are_domain_wide() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
     assert!(cache_row_open("camo.githubusercontent.com", "/anything/noext"));
     assert!(cache_row_open("raw.githubusercontent.com", "/o/r/main.c"));
     assert!(cache_row_open("github.githubassets.com", "/assets/x.js"));

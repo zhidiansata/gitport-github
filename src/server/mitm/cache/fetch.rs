@@ -275,7 +275,13 @@ async fn fetch_bytes(
     }
     // 206：响应头免费探明总大小，按大小分流。
     if parts.status == StatusCode::PARTIAL_CONTENT {
-        let (seg_end, total) = parse_content_range(parts.headers.get("content-range"))
+        let (seg_end, total) = parts
+            .headers
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(upstream::parse_content_range)
+            .filter(|(s, _, _)| *s == 0)
+            .and_then(|(_, e, t)| t.map(|t| (e, t)))
             .ok_or_else(|| "content-range 不可读".to_string())?;
         if total <= SEGMENT_BYTES {
             // 小文件：初片收完即全文件，修头后回。
@@ -369,18 +375,6 @@ pub(in crate::server::mitm) async fn collect_stall_bounded(
     }
 }
 
-/// content-range 解析：`bytes 0-262143/1234567` → (末偏移, 总长)；起点非 0 或不可读返回 None。
-fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u64)> {
-    let s = v?.to_str().ok()?;
-    let rest = s.strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let total = total.trim().parse::<u64>().ok()?;
-    let (a, b) = range.trim().split_once('-')?;
-    let start = a.trim().parse::<u64>().ok()?;
-    let end = b.trim().parse::<u64>().ok()?;
-    (start == 0).then_some((end, total))
-}
-
 /// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     let mut out = super::super::snapshot_headers(map, &["content-range", "content-length"]);
@@ -434,17 +428,19 @@ fn check_segment(
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let want_prefix = format!("bytes {a}-{b}/");
-    if !cr.starts_with(&want_prefix) {
-        return Err(format!("段定位漂移: 期望 {want_prefix}…, 实得 {cr:?}"));
+    let Some((got_a, got_b, got_total)) = upstream::parse_content_range(cr) else {
+        return Err(format!("content-range 总长不可读: {cr:?}"));
+    };
+    if got_a != a || got_b != b {
+        return Err(format!("段定位漂移: 期望 bytes {a}-{b}/, 实得 {cr:?}"));
     }
-    let got_total = cr
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| format!("content-range 总长不可读: {cr:?}"))?;
-    if got_total != total {
-        return Err(format!("总长漂移: 初片 {total}, 本段 {got_total}"));
+    if got_total != Some(total) {
+        return Err(format!(
+            "总长漂移: 初片 {total}, 本段 {}",
+            got_total
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "*".into())
+        ));
     }
     let enc = parts
         .headers

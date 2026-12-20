@@ -64,14 +64,16 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                 }
                 route::set_latency(&t.ip, ms);
                 ok += 1;
-                rows.push(format!("{} 通，{}ms", t.ip, ms));
-                (log)(&format!("[IP 测速] {} 通，{}ms", t.ip, ms));
+                let line = format!("{} 通，{}ms", t.ip, ms);
+                rows.push(line.clone());
+                (log)(&format!("[IP 测速] {line}"));
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
                 fail += 1;
-                rows.push(format!("{} 不通（{e}）", t.ip));
-                (log)(&format!("[IP 测速] {} 不通（{e}）", t.ip));
+                let line = format!("{} 不通（{e}）", t.ip);
+                rows.push(line.clone());
+                (log)(&format!("[IP 测速] {line}"));
             }
         }
     }

@@ -46,6 +46,11 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// 建造等待超时统一文案：同一句换尾巴（在途等待/总窗两处超时共用开头）。
+fn build_timeout_err(host: &str, tail: &str) -> String {
+    format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")
+}
+
 /// 排队等建造锁：窗口已尽/等锁超时统一报错；成功返回守卫，持锁期间才准拨号。
 async fn wait_turn<'a>(
     host: &str,
@@ -54,12 +59,13 @@ async fn wait_turn<'a>(
     tail: &str,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
     let wait = deadline.saturating_duration_since(Instant::now());
+    // 窗口已尽（含恰好归零）不再等锁——宁可不拨也不越过硬窗。
     if wait.is_zero() {
-        return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}"));
+        return Err(build_timeout_err(host, tail));
     }
     match tokio::time::timeout(wait, gate.lock()).await {
         Ok(g) => Ok(g),
-        Err(_) => Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")),
+        Err(_) => Err(build_timeout_err(host, tail)),
     }
 }
 
@@ -89,7 +95,7 @@ pub async fn get_or_build(
         // 建造（内容域竞速/其余串发）也受同一硬窗；串发超窗只影响本请求。
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
-            return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底"));
+            return Err(build_timeout_err(host, ", 走兜底"));
         }
         match tokio::time::timeout(remain, crate::robot::dial_upstream(host, log)).await {
             Ok(Err(e)) if e == crate::robot::ERR_ALL_CLAIMED => {

@@ -86,6 +86,37 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
+/// 串发腿共用段：认领（仅 TLS/池腿；被别的 host 占着返回 None）→ 计时拨号 → 放认领。
+/// 拨法：h1 走无SNI 配方（不选 ECH）；TLS 腿带 ech 走双信封，否则普通握手。
+/// 日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
+async fn try_leg(
+    ip: &str,
+    host: &str,
+    tls_handshake: bool,
+    h1: bool,
+    ech: Option<&str>,
+) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
+    use hands::{claim_dial, dial_one, dial_one_ech, release_dial};
+    // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
+    let claim = tls_handshake;
+    if claim && !claim_dial(ip) {
+        return None;
+    }
+    let t0 = Instant::now();
+    let result = if h1 {
+        hands::dial_ip_h1(ip).await
+    } else {
+        match (tls_handshake, ech) {
+            (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
+            _ => dial_one(ip, tls_handshake).await,
+        }
+    };
+    if claim {
+        release_dial(ip);
+    }
+    Some((result, t0.elapsed()))
+}
+
 /// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后，
 /// 才加载候选按延迟从低到高串发。成功驻留游标，候选全试完仍败才报错。
 pub async fn serial_dial_skip(
@@ -93,8 +124,7 @@ pub async fn serial_dial_skip(
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
     use crate::pool::note_failure;
-    use hands::{claim_dial, cursor_commit, cursor_for, dial_one,
-        dial_one_ech, release_dial};
+    use hands::{cursor_commit, cursor_for};
     let DialSkip {
         host,
         tls_handshake,
@@ -111,17 +141,7 @@ pub async fn serial_dial_skip(
     // 游标只存 IP，不带该 IP 的 ech 配置：游标腿走普通拨号，失败作废后第二段会带完整信息重试。
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
-            let claim = tls_handshake;
-            if !claim || claim_dial(&cursor_ip) {
-                let t0 = Instant::now();
-                let result = if h1 {
-                    hands::dial_ip_h1(&cursor_ip).await
-                } else {
-                    dial_one(&cursor_ip, tls_handshake).await
-                };
-                if claim {
-                    release_dial(&cursor_ip);
-                }
+            if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, h1, None).await {
                 match result {
                     Ok(conn) => {
                         return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
@@ -132,7 +152,7 @@ pub async fn serial_dial_skip(
                                 log(&format!(
                                     "[串发] {host} 游标 {cursor_ip} 失败({}) {}ms, 作废转候选串发",
                                     brief_err(&e.to_string()),
-                                    t0.elapsed().as_millis()
+                                    dt.as_millis()
                                 ));
                             }
                         }
@@ -155,26 +175,12 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for &ci in order.iter() {
         let p = &circle[ci];
-        // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
-        let claim = tls_handshake;
-        if claim && !claim_dial(&p.ip) {
-            continue;
-        }
-        tried += 1;
-        let t0 = Instant::now();
         // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。h1 腿走无SNI 配方，不选 ECH。
-        let result = if h1 {
-            hands::dial_ip_h1(&p.ip).await
-        } else {
-            match (tls_handshake, &p.ech) {
-                (true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
-                _ => dial_one(&p.ip, tls_handshake).await,
-            }
+        let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, h1, p.ech.as_deref()).await
+        else {
+            continue;
         };
-        if claim {
-            release_dial(&p.ip);
-        }
-        let dt = t0.elapsed();
+        tried += 1;
         // 失败才留行（限速）；成功腿必有 [上游] 行。
         if let (Some(log), Err(e)) = (log, &result) {
             if serial_try_allowed(host) {

@@ -1,6 +1,6 @@
 //! 探路辅助：探测 Range 请求大小常量 + 探路响应判定工具。
 
-use crate::server::upstream::BoxBody;
+use crate::server::upstream::{parse_content_range, BoxBody};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use std::time::Instant;
@@ -46,7 +46,7 @@ pub(crate) fn total_of<B>(resp: &hyper::Response<B>) -> u64 {
         .get(http::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
     {
-        if let Some(total) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()) {
+        if let Some((_, _, Some(total))) = parse_content_range(cr) {
             return total;
         }
     }

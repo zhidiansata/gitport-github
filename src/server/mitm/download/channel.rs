@@ -167,18 +167,9 @@ pub(crate) fn check_range_start(resp: &hyper::Response<upstream::BoxBody>, want:
     else {
         return bad("缺失");
     };
-    let mut parts = cr.splitn(2, ' ');
-    let unit_ok = parts
-        .next()
-        .is_some_and(|u| u.eq_ignore_ascii_case("bytes"));
-    let start = parts
-        .next()
-        .and_then(|rest| rest.split('-').next())
-        .and_then(|a| a.trim().parse::<u64>().ok());
-    if unit_ok && start == Some(want) {
-        Ok(())
-    } else {
-        bad(&format!("实得 {cr:?}"))
+    match upstream::parse_content_range(cr) {
+        Some((start, _, _)) if start == want => Ok(()),
+        _ => bad(&format!("实得 {cr:?}")),
     }
 }
 

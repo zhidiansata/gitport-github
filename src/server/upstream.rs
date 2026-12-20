@@ -339,6 +339,26 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     false
 }
 
+/// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)。
+/// 单元不分大小写；总长 `*`（服务器不知长度）记 None；起点/区间不可读整体返回 None。
+pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = s.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    let (a, b) = range.trim().split_once('-')?;
+    Some((
+        a.trim().parse::<u64>().ok()?,
+        b.trim().parse::<u64>().ok()?,
+        total,
+    ))
+}
+
 /// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商。
 /// 标记来自总机查表：查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集）；
 /// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。

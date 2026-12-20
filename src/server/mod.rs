@@ -159,9 +159,7 @@ impl ProxyServer {
             (self.log)(&format!(
                 "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
             ));
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            deny(&mut client, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
             return;
         }
         // MITM 只拦 443；非 443 交普通 TCP 隧道。
@@ -227,9 +225,7 @@ impl ProxyServer {
         cancel: CancellationToken,
     ) {
         let Some(rest_target) = target.strip_prefix("http://") else {
-            let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            deny(&mut client, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
             return;
         };
         let (authority, path) = match rest_target.find('/') {
@@ -238,9 +234,7 @@ impl ProxyServer {
         };
         let (host, port) = split_target(authority, 80);
         if host.is_empty() {
-            let _ = client
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            deny(&mut client, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
             return;
         }
         // 开放代理闸：非受管目标一律 502。
@@ -248,17 +242,13 @@ impl ProxyServer {
             (self.log)(&format!(
                 "[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"
             ));
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            deny(&mut client, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
             return;
         }
         // 分块体不支持，回 501（不静默改坏数据）。
         if headers_have_chunked(headers) {
             (self.log)(&format!("[拒绝] {host} 明文 HTTP 分块请求体不支持, 回 501"));
-            let _ = client
-                .write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n")
-                .await;
+            deny(&mut client, b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n").await;
             return;
         }
         let (mut upstream, ip) = match connect_upstream(&host, port).await {
@@ -310,11 +300,14 @@ impl ProxyServer {
     }
 }
 
+/// 裸状态行回写（502/400/501 共一份字节串；加原因体/Connection 头只改这里）。
+async fn deny<S: AsyncWrite + Unpin>(client: &mut S, status_line: &[u8]) {
+    let _ = client.write_all(status_line).await;
+}
+
 /// 无可用上游：502 + 原因日志；原因区分保险拦截与拨不通。
 async fn reject<S: AsyncWrite + Unpin>(client: &mut S, log: &LogFn, host: &str, why: &str) {
-    let _ = client
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        .await;
+    deny(client, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
     log(&format!("[拒绝] {host} 无可用上游({why})"));
 }
 

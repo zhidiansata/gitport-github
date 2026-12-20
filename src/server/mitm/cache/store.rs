@@ -64,20 +64,33 @@ fn is_media_asset(host: &str, path: &str) -> bool {
     host == "github.githubassets.com" && crate::server::mitm::intent::is_media_suffix(path)
 }
 
-/// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
-/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；
-/// githubassets 的媒体后缀落 images（图库待遇）；图片/其余独立 images。
-fn shelf_of(host: &str, path: &str) -> &'static str {
+/// 域分类单点：host+path → (Kind, 夹层名)。原 kind/shelf_of/asset_cap 三张平行表合成一张，
+/// 加域名只改这里；量纲（上限/目录）从夹层名派生，杜绝多表漂移。
+fn classify(host: &str, path: &str) -> Option<(Kind, &'static str)> {
     if is_media_asset(host, path) {
-        return "images";
+        return Some((Kind::Media, "images"));
     }
     match host {
-        "github.com" if is_worker_path(path) => "assets/github",
-        "github.com" => "keep",
-        "github.githubassets.com" => "assets/githubassets",
-        "viewscreen.githubusercontent.com" => "assets/viewscreen",
-        _ => "images",
+        "github.githubassets.com" => Some((Kind::Assets, "assets/githubassets")),
+        "viewscreen.githubusercontent.com" => Some((Kind::Whole, "assets/viewscreen")),
+        "github.com" => Some(if is_worker_path(path) {
+            (Kind::Assets, "assets/github")
+        } else {
+            (Kind::Home, "keep")
+        }),
+        "camo.githubusercontent.com"
+        | "avatars.githubusercontent.com"
+        | "user-images.githubusercontent.com"
+        | "private-user-images.githubusercontent.com"
+        | "raw.githubusercontent.com" => Some((Kind::Content, "images")),
+        _ => None,
     }
+}
+
+/// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
+/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；图片/其余落 images。
+fn shelf_of(host: &str, path: &str) -> &'static str {
+    classify(host, path).map(|(_, s)| s).unwrap_or("images")
 }
 
 /// 分文件夹：夹层名拼到缓存根目录下；测试用单目录覆盖忽略分流。
@@ -118,27 +131,9 @@ pub(crate) enum Kind {
     Media,
 }
 
-/// 按 host + path 分域：githubassets 的媒体后缀走 Media（图库待遇、永不失效）；
-/// 主站 github.com 拆两行——worker 前缀走 Assets（分片），其余走 Home（首页随请求）。
+/// 按 host + path 分域（查 classify 单表；None = 非库存域）。
 pub(crate) fn kind(host: &str, path: &str) -> Option<Kind> {
-    if is_media_asset(host, path) {
-        return Some(Kind::Media);
-    }
-    match host {
-        "github.githubassets.com" => Some(Kind::Assets),
-        "viewscreen.githubusercontent.com" => Some(Kind::Whole),
-        "camo.githubusercontent.com"
-        | "avatars.githubusercontent.com"
-        | "user-images.githubusercontent.com"
-        | "private-user-images.githubusercontent.com"
-        | "raw.githubusercontent.com" => Some(Kind::Content),
-        "github.com" => Some(if is_worker_path(path) {
-            Kind::Assets
-        } else {
-            Kind::Home
-        }),
-        _ => None,
-    }
+    classify(host, path).map(|(k, _)| k)
 }
 
 /// 保鲜期（毫秒）：图库统一 24h（多久问一次 GitHub），首页 7 天；资产不过期不判定，唯一管理动作是超量淘汰。
@@ -264,14 +259,12 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
 
 // ---------- 写：入库 + 越界淘汰 ----------
 
-/// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
+/// 资产行各自的总量上限（按夹层名派生，与分类同源）：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
 fn asset_cap(host: &str, path: &str) -> u64 {
-    if host == "github.com" && is_worker_path(path) {
-        GITHUB_WORKER_CAP_BYTES
-    } else if host == "viewscreen.githubusercontent.com" {
-        VIEWSCREEN_CAP_BYTES
-    } else {
-        GITHUB_ASSETS_CAP_BYTES
+    match shelf_of(host, path) {
+        "assets/github" => GITHUB_WORKER_CAP_BYTES,
+        "assets/viewscreen" => VIEWSCREEN_CAP_BYTES,
+        _ => GITHUB_ASSETS_CAP_BYTES,
     }
 }
 
