@@ -66,8 +66,32 @@ pub(in crate::server::mitm) async fn deliver(
 
 /// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET；
 /// conds = 条件请求头（空表 = 无条件重拉）。该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管。
+/// 连接装死（30s 不发响应头）时：三清旧连接，换池内新连接重试一次——不让浏览器吃 502。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
+    url: &str,
+    host: &str,
+    log: &LogFn,
+    conds: &[(String, String)],
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    match pull_whole_on(&up, url, host, log, conds).await {
+        Err(e) if e.contains("不发响应头") => {
+            // 连接装死：三清（摘通道 + 清游标 + 延迟沉底），换新连接再来一次。
+            (log)(&format!("[库存] {host} 连接装死, 摘除换新连接重试"));
+            crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
+            let (up2, fresh) = crate::pool::get_or_build(host, log).await?;
+            if fresh {
+                (log)(&format!("[库存] {host} 重拨完成, 重试整包拉取"));
+            }
+            pull_whole_on(&up2, url, host, log, conds).await
+        }
+        r => r,
+    }
+}
+
+/// 单连接上的整包拉取（pull_whole_plain 的主体）。
+async fn pull_whole_on(
+    up: &crate::pool::ledger::H2Upstream,
     url: &str,
     host: &str,
     log: &LogFn,
@@ -80,7 +104,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
             let req = whole_request(url, host, conds)?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
-                upstream::h2_send(&up, &req, &None::<Bytes>),
+                upstream::h2_send(up, &req, &None::<Bytes>),
             )
             .await
             .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))?

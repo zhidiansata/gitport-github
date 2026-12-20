@@ -376,10 +376,11 @@ pub fn upstream_request<B>(
     out.body(empty_body()).map_err(|e| e.to_string())
 }
 
-/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）申请时才有结论
-/// （只发部分档时，上游回的编码不能证明它不吃其他档）。发过 br 却没回压缩头 / 回
-/// identity = 上游不提供压缩（裸奔）；回的编码必须在我们发出去的清单里，清单外
-/// （上游违反协商）不下结论、不记表。
+/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）申请、且上游回的
+/// 是清单内明确编码时才下正结论。"没回压缩头 / 回 identity"**不下结论**——跨屏链路在
+/// 劣化窗口会剥编码，identity 不能证明上游不支持压缩（实证：viewscreen 被一条 identity
+/// 观察误记 None 后永远裸传 182KB，撞上饿死窗口 30s 装死；同一服务器带 br 头实测
+/// 32KB/742ms 秒回）。错误的 None 代价（裸传被饿死）远大于不记录的代价（多发全量头）。
 pub fn infer_encoding(
     sent_accept: Option<&str>,
     got_encoding: Option<&str>,
@@ -391,12 +392,10 @@ pub fn infer_encoding(
     {
         return None;
     }
-    let Some(got) = got_encoding else {
-        return Some(crate::settings::Encoding::None);
-    };
-    let got = got.trim();
-    if got.eq_ignore_ascii_case("identity") {
-        return Some(crate::settings::Encoding::None);
+    // 无 content-encoding 头 / identity：不下结论（见上），维持"未知=全发"状态。
+    let got = got_encoding?.trim();
+    if got.eq_ignore_ascii_case("identity") || got.is_empty() {
+        return None;
     }
     // 回的编码必须在我们发过的清单里（上游违反协商不下结论）。
     if !sent

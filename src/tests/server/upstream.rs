@@ -186,7 +186,9 @@ fn credentials_stripped_only_on_pure_cdn_hosts() {
 }
 
 
-/// 观察判定：只有发过 br 才有结论；回的编码必须在发出去的清单里。
+/// 观察判定：只有发过 br 且回的是清单内明确编码才有结论。
+/// identity/无压缩头不下结论——劣化窗口会剥编码，误记 None 会把域名锁死在裸传模式
+/// （实证：viewscreen 被误记 None 后裸传 182KB 撞饿死窗口 30s 装死）。
 #[test]
 fn infer_encoding_only_when_br_offered() {
     use crate::settings::Encoding;
@@ -207,15 +209,16 @@ fn infer_encoding_only_when_br_offered() {
         infer_encoding(Some("br, zstd, gzip, deflate"), Some("deflate")),
         Some(Encoding::Deflate)
     );
+    // 无压缩头 / identity：不下结论（坏窗口剥编码 ≠ 上游不压缩），维持"未知=全发"。
     assert_eq!(
         infer_encoding(Some("br, zstd, gzip, deflate"), None),
-        Some(Encoding::None),
-        "发过 br 却回明文 = 上游不压缩"
+        None,
+        "没回压缩头不能证明上游不压缩"
     );
     assert_eq!(
         infer_encoding(Some("br, zstd, gzip, deflate"), Some("identity")),
-        Some(Encoding::None),
-        "显式 identity = 上游不压缩"
+        None,
+        "identity 可能是链路剥编码，不下结论"
     );
     // 回了清单外的编码（上游违反协商）→ 不下结论、不记表。
     assert_eq!(infer_encoding(Some("br, gzip"), Some("zstd")), None);
