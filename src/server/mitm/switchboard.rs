@@ -1,5 +1,5 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
-use super::super::upstream::{empty_body, full_body, h1_connect, h1_send_on, BoxBody, REQUEST_BUDGET};
+use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::stream_on;
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
@@ -210,12 +210,6 @@ pub(super) async fn get_direct(
     info: &UpstreamInfo,
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    // 非会话域（viewscreen 等）：每请求独占一条 h1.1（robot::dial_h1，用完即弃）——
-    // 该类域的后端对共享 h2 连接的并发流串行化+限速（实测 viewscreen 三路同发头 2.6~4.8s、
-    // 体 6KB/s），且半开死连接的首次复用也要白吃预算；h1.1 天然单流，每次新拨无陈旧可言。
-    if crate::robot::host_class(host) != crate::robot::HostClass::Session {
-        return get_direct_h1(log, out, host, body).await;
-    }
     let path = path_of(out.uri());
     let budget = request_budget(host);
     let (mut up, mut fresh) = pool::get_or_build(host, log).await?;
@@ -289,50 +283,6 @@ pub(super) async fn get_direct(
             }
         }
     }
-}
-
-/// 非会话域直连腿：每请求独占一条 h1.1（robot::dial_h1，用完即弃）；失败重拨重试一次。
-/// viewscreen 后端对共享 h2 连接的并发流串行化+限速（实测），半开死连接的复用也要白吃预算；
-/// h1.1 天然单流，每次新拨无陈旧可言。
-async fn get_direct_h1(
-    log: &LogFn,
-    out: &hyper::Request<BoxBody>,
-    host: &str,
-    body: &Option<Bytes>,
-) -> Result<hyper::Response<BoxBody>, String> {
-    let path = path_of(out.uri());
-    let mut last_err = String::new();
-    for _ in 0..2 {
-        let t0 = std::time::Instant::now();
-        let (dialed, endpoint) = crate::robot::dial_h1(host, log).await?;
-        let mut sender = h1_connect(dialed).await?;
-        let mut builder = hyper::Request::builder()
-            .method(out.method().clone())
-            .uri(out.uri().clone());
-        for (k, v) in out.headers() {
-            builder = builder.header(k, v);
-        }
-        let req = match body {
-            Some(b) if !b.is_empty() => builder
-                .body(full_body(b.clone()))
-                .map_err(|e| e.to_string())?,
-            _ => builder
-                .body(empty_body())
-                .map_err(|e| e.to_string())?,
-        };
-        match h1_send_on(&mut sender, req, REQUEST_BUDGET).await {
-            Ok(resp) => {
-                let ms = t0.elapsed().as_millis();
-                (log)(&format!("[上游] {host}{path} h1 新连接 {endpoint}, {ms}ms"));
-                return Ok(meter_body(log, host, &endpoint, resp));
-            }
-            Err(e) => {
-                (log)(&format!("[MITM] {host} h1 直连失败({e}), 重拨重试"));
-                last_err = e;
-            }
-        }
-    }
-    Err(last_err)
 }
 
 /// 纯头响应判定：204/304/Content-Length: 0 没有数据阶段，不参与首字节等待与黑洞判定。
