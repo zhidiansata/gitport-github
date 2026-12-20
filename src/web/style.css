@@ -42,7 +42,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 *::-webkit-scrollbar-thumb:hover{background:#2c3644}
 *::-webkit-scrollbar-track{background:transparent}
 
-/* ---------- 侧栏 ---------- */
+/* 侧栏 */
 .side{display:flex;flex-direction:column;background:var(--bg-side);border-right:1px solid var(--line);min-height:0}
 .brand{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 8px 12px;text-align:center}
 .mark{width:24px;height:24px;color:var(--green);flex-shrink:0}
@@ -65,7 +65,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
   70%{box-shadow:0 0 0 7px rgba(63,185,80,0)}
   100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}
 }
-/* ---------- 主区 ---------- */
+/* 主区 */
 .main{display:flex;flex-direction:column;min-width:0;min-height:0;
       background:radial-gradient(1100px 280px at 72% -100px,rgba(63,185,80,.05),transparent 60%),var(--bg)}
 .topbar{min-height:44px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;
@@ -82,7 +82,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 }
 #view-logs.active{display:flex;flex-direction:column;height:100%}
 
-/* ---------- 通用件 ---------- */
+/* 通用件 */
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
        padding:20px;margin-bottom:16px}
 .panel h2{font-size:13.5px;font-weight:600;color:var(--txt)}
@@ -105,8 +105,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .btn.danger:hover{background:var(--red-soft);border-color:var(--red)}
 .btn.sm{padding:4px 12px;font-size:12px}
 
-/* ---------- 概览 ---------- */
-/* 概览只剩一个子卡片，改全宽单列 */
+/* 概览：只剩一个子卡片，改全宽单列 */
 .hero-addr{display:flex;flex-direction:column}
 .addr-row{display:flex;align-items:center;gap:14px;margin-top:10px;flex-wrap:wrap;cursor:pointer}
 .addr{font-family:var(--mono);font-size:27px;font-weight:600;letter-spacing:-.01em;color:var(--txt);transition:color .15s}
@@ -127,7 +126,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
        background:var(--panel-2);border:1px solid var(--line-strong);color:var(--faint)}
 .badge.on{background:var(--green-soft);border-color:var(--green-line);color:var(--green)}
 
-/* ---------- 设置 ---------- */
+/* 设置 */
 .feature-card{display:flex;align-items:center;gap:20px;background:var(--panel);
               border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:14px;
               transition:border-color .15s,transform .15s}
@@ -174,7 +173,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .switch input:checked + .track::after{left:19px;background:var(--green)}
 .switch input:focus-visible + .track{outline:2px solid var(--green-line);outline-offset:2px}
 
-/* ---------- 日志 ---------- */
+/* 日志 */
 #logsBox{background:#0a0d13;border:1px solid #171d27;color:#8fa3b8;border-radius:9px;
          padding:10px 12px;font:12px var(--mono);overflow-y:auto;overflow-x:hidden;
          min-height:140px;line-height:1.85;white-space:normal}
@@ -192,23 +191,23 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .check{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);cursor:pointer}
 .check input{accent-color:var(--green)}
 
-/* ---------- Toast ---------- */
+/* Toast */
 .toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(8px);
        background:#1a212e;border:1px solid #2a3444;color:var(--txt);padding:9px 19px;
        border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s,transform .2s;
        pointer-events:none;z-index:60;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
-/* ---------- 多段下载表单 ---------- */
+/* 多段下载表单 */
 .dl-dir{flex:1;min-width:220px;margin-top:0;max-width:none}
 /* 保存路径 + 选择同一行 */
 .dl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
 .dl-label{font-size:13px;color:var(--sub);flex-shrink:0}
 #dlPick,#dlOpen{flex-shrink:0}
 
-/* ---------- 下载进度区：一比一复刻 IDM 进度对话框 ---------- */
+/* 下载进度区：一比一复刻 IDM 进度对话框 */
 
-/* ---------- 下载页：URL 清除 ×、开始/取消按钮行 ---------- */
+/* 下载页：URL 清除 ×、开始/取消按钮行 */
 .url-wrap{position:relative;margin-top:4px}
 .url-wrap .text-input{width:100%;margin-top:0;padding-right:34px}
 .url-clear{position:absolute;right:9px;top:50%;transform:translateY(-50%);border:none;

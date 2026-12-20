@@ -64,9 +64,8 @@ pub(in crate::server::mitm) async fn deliver(
     }
 }
 
-/// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET；
-/// conds = 条件请求头（空表 = 无条件重拉）。该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管。
-/// 连接装死（30s 不发响应头）时：三清旧连接，换池内新连接重试一次——不让浏览器吃 502。
+/// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET；conds = 条件头（空表 = 无条件重拉）。
+/// 该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管；连接装死（30s 不发响应头）三清旧连接、换新连接重试一次——不让浏览器吃 502。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
@@ -124,8 +123,7 @@ async fn pull_whole_on(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；
-/// 后台无客户端头可交集，按浏览器全能力申请，拿到响应后由 observe 记表。
+/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；后台无客户端头可交集，按浏览器全能力申请，响应由 observe 记表。
 fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
@@ -382,8 +380,7 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// Range GET 统一构造（初片/续段共用）：按压缩标记申请（全程同编码防漂移）+ Range、
-/// 防盗链域带 Referer；conds = 浏览器条件头，续段与库存传空表。
+/// Range GET 统一构造（初片/续段共用）：按压缩标记申请（全程同编码防漂移）+ Range，防盗链域带 Referer；conds = 浏览器条件头，续段与库存传空表。
 fn range_request(
     url: &str,
     a: u64,

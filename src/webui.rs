@@ -474,8 +474,7 @@ async fn api_settings() -> Response {
     })
 }
 
-/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）。
-/// 选完立即落盘记住，不必等点“开始下载”。
+/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）；选完立即落盘记住，不必等点“开始下载”。
 async fn api_pick_folder() -> Response {
     let picked = tokio::task::spawn_blocking(pick_folder_blocking)
         .await

@@ -1,10 +1,11 @@
-//! 多来源分段编排：每个来源一个协调线程，拨号探路后把连接交给第 0 条常驻通道子任务；
-//! 协调线程只经营本来源通道：收派发器指令（新建通道 / 转发给已有通道）、收通道子任务退出、
-//! 失败时统一收回区间回队。派发器只算 ECT、从待派区间队列弹一个区间、往来源指令通道发通知。
+//! 多来源分段编排：每个来源一个协调线程，拨号探路后把连接交给第 0 条常驻通道子任务；协调线程只经营本来源通道——
+//! 收派发器指令（新建通道 / 转发给已有通道）、收通道子任务退出，失败时统一收回区间回队。派发器只算 ECT、从待派区间队列弹一个区间、往来源指令通道发通知；
 //! 通道子任务只有「一条常驻 h1 连接 + 一个任务接收口」，片完待机复用；共享任务表传递 total 与速度档案。
 
 use super::*;
 use crate::server::upstream::{self};
+// BodyExt 仅测试经 use super::* 复用（map_err 于 Empty 体）；release 生产路径不碰，避免警告。
+#[cfg(test)]
 use http_body_util::BodyExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,7 @@ use crate::robot::dial_h1;
 const ASK_TIMEOUT_MS: u64 = 200;
 /// 主循环无进展判失败的轮数（200ms × 300 = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 300;
-/// 连续坏连接上限：到数就不再给这个来源新开通道（镜像随机给坏连接，免得对拨不通的源无限重拨），
-/// 已有的通道照用；哪条新连接一出货立刻清零。
+/// 连续坏连接上限：到数就不再给这个来源新开通道（镜像随机给坏连接，免得对拨不通的源无限重拨），已有的通道照用；哪条新连接一出货立刻清零。
 const MAX_DUDS: u32 = 3;
 /// 来源速度的计时窗口：最近这么多秒内的到货字节 ÷ 计时跨度。
 const SPEED_WINDOW: Duration = Duration::from_secs(2);
@@ -25,8 +25,7 @@ const SPEED_WINDOW: Duration = Duration::from_secs(2);
 const SPEED_MIN_SPAN: Duration = Duration::from_millis(250);
 /// 对账补缺口时的切片上限：没人管的大段切成不超过这么大的片再派，收尾时才有多条通道并行接手。
 const SWEEP_PIECE: u64 = 2 * 1024 * 1024;
-/// 加速器下刀的门槛：得有 ≥3 倍速、且不低于 200 B/ms 的空闲通道接尾片。
-/// 没有明显更快的接手人就不切——切了又派回慢通道，只会原地打转。
+/// 加速器下刀的门槛：得有 ≥3 倍速、且不低于 200 B/ms 的空闲通道接尾片；没有明显更快的接手人就不切——切了又派回慢通道，只会原地打转。
 const CUT_FASTER: f64 = 3.0;
 const CUT_FLOOR: f64 = 200.0;
 /// 两轮切尾之间的最小间隔：主循环转得很快，不设间隔会对同一批通道追着切。
@@ -57,8 +56,7 @@ enum RobotMsg {
     Dispatch(DispatchMsg),
     /// 回执口：机器人现查自己的状态塞回去。
     Probe(tokio::sync::oneshot::Sender<RobotReport>),
-    /// 加速器切尾：把本机器人某通道当前片的终点缩到 new_end。只管这一件事——
-    /// 通道写到新终点就收工退场，尾段从此没人负责，由主流程对账后重新派。不回执、不算尾巴。
+    /// 加速器切尾：把本机器人某通道当前片的终点缩到 new_end。只管这一件事——通道写到新终点就收工退场，尾段从此没人负责，由主流程对账后重新派；不回执、不算尾巴。
     CutTail {
         chan_id: u64,
         start: u64,
@@ -74,8 +72,7 @@ struct ChanReport {
     in_flight: u64,
     spans: Vec<Span>,
     want: u64,
-    /// 这条通道在当前片上的实际速率 B/ms（本片字节 ÷ 自本片首字节以来的时间）；
-    /// 不足 OWN_RATE_MIN_SPAN 的历史不予采信，记 None。
+    /// 这条通道在当前片上的实际速率 B/ms（本片字节 ÷ 自本片首字节以来的时间）；不足 OWN_RATE_MIN_SPAN 的历史不予采信，记 None。
     own_rate: Option<f64>,
 }
 
@@ -108,8 +105,7 @@ pub(crate) struct RobotState {
     pub(crate) dying: bool,
     pub(crate) t1_ms: u64,
     pub(crate) t2_ms: u64,
-    /// 来源级速度 B/ms：最近一个计时窗口内的到货字节 ÷ 跨度，每拍现算；
-    /// 全空闲时保留上次数值（空闲不等于慢），派发器/加速器按它算 ECT。
+    /// 来源级速度 B/ms：最近一个计时窗口内的到货字节 ÷ 跨度，每拍现算；全空闲时保留上次数值（空闲不等于慢），派发器/加速器按它算 ECT。
     pub(crate) speed: f64,
     /// 起跑 3s 到点对外说 ok——加速器据此判定该源已就绪。
     pub(crate) speed_ready: bool,
@@ -144,9 +140,8 @@ impl RobotState {
         }
     }
 
-    /// 来源级现速 (B/ms)：最近一个计时窗口内的到货字节 ÷ 计时跨度（总字节÷时间跨度口径）。
-    /// 跨度 = min(窗口, 自首字节起的时间)：刚起步的来源按实际时长算，不因窗口没填满被低估；
-    /// 跨度不足 SPEED_MIN_SPAN 记 0（开头几帧连发，算出来不是吞吐）。
+    /// 来源级现速 (B/ms)：最近一个计时窗口内的到货字节 ÷ 计时跨度（总字节÷时间跨度口径）；
+    /// 跨度 = min(窗口, 自首字节起的时间)：刚起步的来源按实际时长算，不因窗口没填满被低估；跨度不足 SPEED_MIN_SPAN 记 0（开头几帧连发，算出来不是吞吐）。
     fn live_speed(&self, now: Instant) -> f64 {
         let Some(first) = self.first_data_at else {
             return 0.0;
@@ -208,7 +203,7 @@ impl RobotState {
 static CHAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct TaskTable {
-    /// 胜出通道 id（胜者的探路通道收到第一个数据帧时登记 + 敲钟）：其余探路通道见有人胜出且非己即自毁。
+    /// 胜出通道 id（胜者的探路通道收到第一个数据帧时登记 + 敲钟）：其余探路通道见有人胜出且非己即自毁；
     /// 胜者一产生主循环就切片（不等探路片收满）：探路片只是一片普通区间，赢家中途死了由对账补。
     pub(crate) probe_won: Option<u64>,
     /// 探大小定案的总长（None = 没定案）。
@@ -219,8 +214,7 @@ pub(crate) struct TaskTable {
     pub(crate) head_len: u64,
     /// 待派区间队列：调出即从队列消失。
     pub(crate) pending: std::collections::VecDeque<Span>,
-    /// 派发器已从队列取出、还没交到机器人手上的片（问机器人回执的那几毫秒）：
-    /// 对账时算"有人负责"，免得被当成没人管的缺口重复派。
+    /// 派发器已从队列取出、还没交到机器人手上的片（问机器人回执的那几毫秒）：对账时算"有人负责"，免得被当成没人管的缺口重复派。
     pub(crate) in_transit: Vec<Span>,
     /// 退场计数：有通道退场/被切就 +1。主流程见到它变了立刻对账（可能有区间没人管了）。
     pub(crate) orphan_seq: u64,
@@ -232,8 +226,7 @@ pub(crate) struct TaskTable {
     pub(crate) cancel: bool,
     /// 加速器上一轮下刀的时刻（冷却用）。
     pub(crate) last_cut_at: Option<Instant>,
-    /// 警报钟：来源下架、片回队时敲响，主流程派发器醒来派片。
-    /// Arc 化：锁内克隆出句柄再挂起等待，避免 std 锁守卫跨 await（!Send）。
+    /// 警报钟：来源下架、片回队时敲响，主流程派发器醒来派片；Arc 化：锁内克隆出句柄再挂起等待，避免 std 锁守卫跨 await（!Send）。
     /// 只用 notify_one（存许可）：敲钟时主流程正忙也不丢这一声，不用干等下一拍 200ms。
     pub(crate) bell: Arc<tokio::sync::Notify>,
     /// 流式模式：探路发现 200 不支持 Range，单源写到底；其他来源线程据此自毁。
@@ -279,8 +272,7 @@ pub(crate) fn chan_alive(s: &RobotState, chan_id: u64) -> bool {
     s.chans.iter().any(|c| c.id == chan_id)
 }
 
-/// 来源下架：标死，并从"谁负责哪"的名单里划掉全部通道。
-/// 通道手上的片不用交——落盘是按绝对位置写的，谁下过多少磁盘上都有数；
+/// 来源下架：标死，并从"谁负责哪"的名单里划掉全部通道；通道手上的片不用交——落盘是按绝对位置写的，谁下过多少磁盘上都有数；
 /// 没人负责的区间由主流程对账（覆盖表 vs 名单）自然看见并重新派。
 fn retire_source(s: &mut RobotState) {
     s.dying = true;
@@ -300,8 +292,7 @@ pub(crate) fn stopped(table: &Arc<Mutex<TaskTable>>) -> bool {
     t.cancel || t.streaming
 }
 
-/// 摘除通道三连：两条名单（来源协调线程的 channels + 机器人档案）划掉 + 敲对账钟。
-/// duds 计数与日志归调用方。
+/// 摘除通道三连：两条名单（来源协调线程的 channels + 机器人档案）划掉 + 敲对账钟；duds 计数与日志归调用方。
 fn drop_chan(
     channels: &mut Vec<(u64, tokio::sync::mpsc::UnboundedSender<Span>)>,
     robot: &Arc<Mutex<RobotState>>,
@@ -399,8 +390,7 @@ fn collect_sources(url: &str) -> Vec<(String, SourceKind)> {
     out
 }
 
-/// 来源协调线程：拨号建连后把连接交给第 0 条通道子任务并发探路片，自己只管本来源通道：
-/// 收派发器通知（新建通道 / 转发给已有通道）、收通道子任务退出结果、失败时统一收口回队。
+/// 来源协调线程：拨号建连后把连接交给第 0 条通道子任务并发探路片，自己只管本来源通道：收派发器通知（新建通道 / 转发给已有通道）、收通道子任务退出结果、失败时统一收口回队。
 async fn source_worker(
     label0: String,
     kind: SourceKind,
@@ -513,8 +503,7 @@ async fn source_worker(
         save_dir.clone(),
     ));
 
-    // 并行探路：探路片 [0, 512K) 直发第 0 通道（不进账），全源同时开跑。
-    // 谁先吐首字节谁赢（表 probe_won 广播），败者通道自毁、来源线程原地等起步片；
+    // 并行探路：探路片 [0, 512K) 直发第 0 通道（不进账），全源同时开跑；谁先吐首字节谁赢（表 probe_won 广播），败者通道自毁、来源线程原地等起步片；
     // 胜者把 512KB 收满落 part(0)，探路收场后主循环按存活来源数切起步片。
     if tx0.send((0, super::probe::PROBE_LEN)).is_err() {
         (log)(&format!("[来源] {label} 探路片发送失败, 来源下架"));
@@ -542,8 +531,7 @@ async fn source_worker(
                 let _ = reply.send(report);
             }
             SrcEv::Msg(RobotMsg::CutTail { chan_id, start, new_end }) => {
-                // 切尾只做一件事：把这条通道当前片的终点改小。通道写到新终点就收工退场，
-                // 尾段从此不在名单上，主流程对账看见就重新派。不回执、不算尾巴。
+                // 切尾只做一件事：把这条通道当前片的终点改小。通道写到新终点就收工退场，尾段从此不在名单上，主流程对账看见就重新派；不回执、不算尾巴。
                 // 片已不在这条通道手上（下完了/换片了）就什么都不动——这时改终点改的是它手上另一片。
                 let landed = {
                     let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
@@ -678,8 +666,7 @@ async fn source_worker(
             }
             SrcEv::Exit(Ok((chan_id, exit))) => match exit {
                 ChanExit::DialFailed(reason) => {
-                    // 新拨没成：从名单划掉这条通道、记一笔坏连接。
-                    // 它领的片从此没人负责，主流程对账会补上，这里不用交。
+                    // 新拨没成：从名单划掉这条通道、记一笔坏连接；它领的片从此没人负责，主流程对账会补上，这里不用交。
                     let n = {
                         let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
                         let n = chan_mut(&mut s, chan_id).map_or(0, |c| c.spans.len());
@@ -692,8 +679,7 @@ async fn source_worker(
                     ));
                 }
                 ChanExit::DownloadFailed(reason) => {
-                    // 同来源还有别的通道出过货 = 只是这一条连接坏了：只摘它，来源留着
-                    // （镜像随机给坏连接，整来源下架会把正在飞的好通道一起掐死）。
+                    // 同来源还有别的通道出过货 = 只是这一条连接坏了：只摘它，来源留着（镜像随机给坏连接，整来源下架会把正在飞的好通道一起掐死）；
                     // 一个出货的都没有才整来源下架。两种都不交片：主流程对账自会补上没人负责的区间。
                     let solo = robot
                         .lock()
@@ -747,8 +733,7 @@ async fn source_worker(
                     }
                     let mine_won = ready.2 == Some(probe_chan_id);
                     if ready.0 {
-                        // 胜者直接用探路通道接着下（起步片排在探路片后面）。
-                        // 败者的探路通道还在等首帧、稍后自毁——不等它，现拨一条下载通道领片；
+                        // 胜者直接用探路通道接着下（起步片排在探路片后面）；败者的探路通道还在等首帧、稍后自毁——不等它，现拨一条下载通道领片；
                         // 起步片不能发进正在探路的通道（它退场时会连带丢掉）。
                         let have_download_chan = channels.iter().any(|(id, _)| *id != probe_chan_id);
                         if !mine_won && !have_download_chan {
@@ -758,8 +743,7 @@ async fn source_worker(
                                 .base_url
                                 .clone();
                             let new_id = CHAN_SEQ.fetch_add(1, Ordering::Relaxed);
-                            // 通道档案必须登记：通道子任务拨完号要查自己在册才肯干活，领到的片也记在这份
-                            // 名单上（对账据此知道这段有人负责）。漏登记 = 通道自判已死退出，片凭空丢失。
+                            // 通道档案必须登记：通道子任务拨完号要查自己在册才肯干活，领到的片也记在这份名单上（对账据此知道这段有人负责）；漏登记 = 通道自判已死退出，片凭空丢失。
                             robot
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -817,8 +801,7 @@ async fn source_worker(
                 if busy && live > 0.0 {
                     s.speed = live;
                 }
-                // 起跑 3s 到点：量到可信速度才对外说 ok；量不到（0）不发 ok，下一拍再量——
-                // 首帧3s/传输帧2s 的超时路径会把真不出货的来源下架。
+                // 起跑 3s 到点：量到可信速度才对外说 ok；量不到（0）不发 ok，下一拍再量——首帧3s/传输帧2s 的超时路径会把真不出货的来源下架。
                 if !s.speed_ready {
                     let due = s
                         .run_at
@@ -846,8 +829,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// 临时文件夹守卫：run() 任何一条路径退出（完成/失败/取消）都封存缓存、删掉整个临时文件夹。
-/// 声明在 WorkerGuard 之前，保证来源线程先被掐掉再删。
+/// 临时文件夹守卫：run() 任何一条路径退出（完成/失败/取消）都封存缓存、删掉整个临时文件夹；声明在 WorkerGuard 之前，保证来源线程先被掐掉再删。
 struct TmpGuard;
 impl Drop for TmpGuard {
     fn drop(&mut self) {
@@ -857,8 +839,7 @@ impl Drop for TmpGuard {
     }
 }
 
-/// 对账：覆盖表里没盖住的区间，扣掉待派队列、派发途中、和所有通道手上登记的片，
-/// 剩下的就是"没人管"的——切成片塞回待派队列。返回塞回去的片数。
+/// 对账：覆盖表里没盖住的区间，扣掉待派队列、派发途中、和所有通道手上登记的片，剩下的就是"没人管"的——切成片塞回待派队列，返回塞回去的片数。
 /// 这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，只要名单里没了、盘上又没盖住，这里就补。
 fn sweep_gaps(table: &Arc<Mutex<TaskTable>>, reports: &[Option<RobotReport>]) -> usize {
     let gaps = cache::gaps();
@@ -943,7 +924,7 @@ async fn ask_robots(handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>]) ->
     out
 }
 
-/// 派发器：问一圈机器人拿第一手速度/在途，按三式 ECT 取最小派片。返回是否真派出了一片。
+/// 派发器：问一圈机器人拿第一手速度/在途，按三式 ECT 取最小派片，返回是否真派出了一片。
 /// ect(空闲)=片÷速度+T2；ect(忙碌)=(片+在途)÷速度+T2；ect(新建)=片÷速度+T1+T2。
 async fn dispatch_free(
     table: &Arc<Mutex<TaskTable>>,
@@ -956,9 +937,8 @@ async fn dispatch_free(
         t.in_transit.retain(|s| *s != span);
         t.pending.push_front(span);
     }
-    // 先弹后发：片在这一刻就从队首摘走——和来源线程领起步片是同一把锁、同一个队首，弹出即独占。
-    // 队列里有片就派，不分起步片/切尾片/回队片：等"起步片领完"再开工的话，
-    // 任何一个来源在领片前死掉，它的起步片就永远留在队首，整个派发器跟着瘫痪。
+    // 先弹后发：片在这一刻就从队首摘走——和来源线程领起步片是同一把锁、同一个队首，弹出即独占；队列里有片就派，不分起步片/切尾片/回队片：
+    // 等"起步片领完"再开工的话，任何一个来源在领片前死掉，它的起步片就永远留在队首，整个派发器跟着瘫痪。
     let span = {
         let mut t = table.lock().unwrap();
         if t.cancel || t.streaming {
@@ -1057,10 +1037,8 @@ async fn dispatch_free(
     }
 }
 
-/// 加速器：待派队列空了（没活可派）而快通道闲着，就把慢通道的尾巴切下来派给快通道。
-/// 不淘汰来源——派发器按 ECT 自然选快的；慢来源留着，靠切尾把它的在途压到 ECT=0.9s。
-/// 切尾只是把通道当前片的终点改小：通道写到新终点就退场，尾段从此没人负责，
-/// 主流程对账看见就切成片重新派。这里不回收、不算尾巴、不切片。每轮队列清空后都可再触发。
+/// 加速器：待派队列空了（没活可派）而快通道闲着，就把慢通道的尾巴切下来派给快通道；不淘汰来源——派发器按 ECT 自然选快的，慢来源留着，靠切尾把它的在途压到 ECT=0.9s。
+/// 切尾只是把通道当前片的终点改小：通道写到新终点就退场，尾段从此没人负责，主流程对账看见就切成片重新派；这里不回收、不算尾巴、不切片，每轮队列清空后都可再触发。
 async fn accelerate(
     table: &Arc<Mutex<TaskTable>>,
     handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>],
@@ -1068,8 +1046,7 @@ async fn accelerate(
 ) {
     let reports = ask_robots(handles).await;
 
-    // 空闲通道所属来源的现速：切下来的尾段得有明显更快的通道接，这一刀才值得下。
-    // 收尾时常常只剩慢源的通道空着：切了派回慢源、0.9s 后再切，几 KB 几 KB 地原地打转（实测卡死在 99.9%）。
+    // 空闲通道所属来源的现速：切下来的尾段得有明显更快的通道接，这一刀才值得下；收尾时常常只剩慢源的通道空着：切了派回慢源、0.9s 后再切，几 KB 几 KB 地原地打转（实测卡死在 99.9%）。
     let idle_speeds: Vec<f64> = reports
         .iter()
         .flatten()
@@ -1113,8 +1090,7 @@ async fn accelerate(
             }
             // 这条通道自己的速率（有 ≥OWN_RATE_MIN_SPAN 历史才采信，没有就退回来源级速度）。
             let own = c.own_rate.unwrap_or(speed);
-            // 判据一：按来源速度算 ECT>1.5s；判据二：按自身速率算剩余要 >OWN_CUT_MS。
-            // 判据二是给"同源里有快通道、自己却在龟速爬"的连接准备的——来源级速度看不出它。
+            // 判据一：按来源速度算 ECT>1.5s；判据二：按自身速率算剩余要 >OWN_CUT_MS——给"同源里有快通道、自己却在龟速爬"的连接准备的，来源级速度看不出它。
             let slow = c.in_flight as f64 / speed > cut_over_ms
                 || (c.own_rate.is_some() && c.in_flight as f64 / own > OWN_CUT_MS);
             if !slow {
@@ -1181,8 +1157,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
         }
     }));
 
-    // 清旧残留：断点只认本次（探测数据不写盘，分片从 0 起）。
-    // 新任务开始：清掉上一任务的落盘状态（断点只认本次）。
+    // 清旧残留：新任务开始清掉上一任务的落盘状态，断点只认本次（探测数据不写盘，分片从 0 起）。
     cache::begin();
 
     let table = Arc::new(Mutex::new(TaskTable::new()));
@@ -1207,8 +1182,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
         s.stage = "探测大小".to_string();
         s.channels = Vec::new();
     });
-    // 全量上板：一开始所有来源都出现，标"建连中"——表示全量建线程。
-    // 之后建连成功的由主循环逐拍更新明细；失败的由 AliveGuard 从面板移除。
+    // 全量上板：一开始所有来源都出现，标"建连中"——表示全量建线程；建连成功的由主循环逐拍更新明细，失败的由 AliveGuard 从面板移除。
     for (label, _) in sources.iter() {
         ui_upsert(label, label, 0, 0, 0, 0, "建连中");
     }
@@ -1250,9 +1224,8 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
         }
         let streaming = table.lock().unwrap().streaming;
         if !streaming {
-            // 切片：总长定案 + 胜者已产生（收到首字节）就切，不等探路片收满。
-            // 探路片只是一片普通区间：赢家慢（收 512KB 要好几秒）别人干等，赢家中途死了更是全场卡死（实测）。
-            // 现在探路片在名单上，切完片各来源立刻开工；它没收满的部分由对账补。
+            // 切片：总长定案 + 胜者已产生（收到首字节）就切，不等探路片收满——探路片只是一片普通区间：
+            // 赢家慢（收 512KB 要好几秒）别人干等，赢家中途死了更是全场卡死（实测）。探路片已在名单上，切完片各来源立刻开工，没收满的部分由对账补；
             // 同时关掉探路识别：此后不会再有区间被当成探路片。
             {
                 let mut t = table.lock().unwrap();
@@ -1269,8 +1242,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                     ));
                 }
             }
-            // 派发器（主流程）：待派队列里有片就问一圈机器人按 ECT 派给最快的通道。
-            // 连续派到没得派为止：一片一片等下一拍（200ms）的话，几十片光派发就要好几秒。
+            // 派发器（主流程）：待派队列里有片就问一圈机器人按 ECT 派给最快的通道，连续派到没得派为止——一片一片等下一拍（200ms）的话，几十片光派发就要好几秒。
             while dispatch_free(&table, &robot_txs, &log).await {}
         }
         let reports = ask_robots(&robot_txs).await;
@@ -1291,8 +1263,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             // done/percent 由 100ms 采样任务持续刷新（数据源同为 TOTAL_DONE），这里只管总量与阶段。
             s.stage = if streaming || total > 0 { "下载中" } else { "探测大小" }.to_string();
         });
-        // 面板明细：拿到 report 的来源按稳定键更新（显示名用 report.label，通道逐条列已下/要下）。
-        // 没 report 的（还在建连）保留初始"建连中"行；线程退出的由 AliveGuard 移除。
+        // 面板明细：拿到 report 的来源按稳定键更新（显示名用 report.label，通道逐条列已下/要下）；没 report 的（还在建连）保留初始"建连中"行，线程退出的由 AliveGuard 移除。
         // 已下架的来源会留在善后循环里继续回执，这里必须跳过，否则会把刚删掉的行又加回来。
         for rep in reports.iter().flatten() {
             if rep.dying {
@@ -1303,9 +1274,8 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             let speed = (rep.speed * 1000.0) as u64;
             ui_upsert(&rep.panel_key, &rep.label, rep.done, want, rep.chans.len(), speed, "");
         }
-        // 加速器：待派队列空了（没活可派）且在场来源都报了起跑3s ok 才启动——
-        // 快通道闲着、慢通道攥着大片，正是该切尾的时候。
-        // 在场 = 还活着、有回执、且手上有活（忙碌/拨号中的通道）或已就绪的来源；已下架/没回执的不算。
+        // 加速器：待派队列空了（没活可派）且在场来源都报了起跑3s ok 才启动——快通道闲着、慢通道攥着大片，正是该切尾的时候。
+        // 在场 = 还活着、有回执、且手上有活（忙碌/拨号中的通道）或已就绪的来源，已下架/没回执的不算；
         // 手上没活又没速度的来源永远报不了 ok（没片就没测速轴），不算在场，不能让它们卡住触发器。
         if !streaming {
             let fire = {
@@ -1360,9 +1330,8 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             if cache::is_complete() {
                 break;
             }
-            // 对账：有通道退场/被切（退场计数变了）立刻对一次，另外每 SWEEP_EVERY 兜底对一次；
-            // 只在待派队列空时做（队列里有片就先派）。把"盘上没盖住、又没人负责"的区间切成片塞回队列。
-            // 这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，只要名单里没了、盘上又没盖住，这里就补。
+            // 对账：有通道退场/被切（退场计数变了）立刻对一次，另外每 SWEEP_EVERY 兜底对一次；只在待派队列空时做（队列里有片就先派），
+            // 把"盘上没盖住、又没人负责"的区间切成片塞回队列。这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，只要名单里没了、盘上又没盖住，这里就补。
             let (seq, idle) = {
                 let t = table.lock().unwrap();
                 (t.orphan_seq, t.pending.is_empty())

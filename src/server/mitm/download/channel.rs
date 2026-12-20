@@ -1,6 +1,5 @@
 //! 通道子任务：一条常驻 h1 连接 + 一个任务接收口，收区间逐帧写盘；跟跳、切尾识别、测速轴都在这一侧。
-//! 共享状态（TaskTable/RobotState/Span 等）定义在 worker.rs，字段标 pub(crate) 供两侧读写；
-//! 本文件对编排侧暴露 ChanState/ChanStat/ChanExit/Meter/channel_task。
+//! 共享状态（TaskTable/RobotState/Span 等）定义在 worker.rs（字段 pub(crate) 供两侧读写）；本文件对编排侧暴露 ChanState/ChanStat/ChanExit/Meter/channel_task。
 
 use super::*;
 use crate::server::mitm::download::worker::{chan_alive, chan_mut, stopped, RobotState, Span, TaskTable};
@@ -26,8 +25,7 @@ const FRAME_STALL: Duration = Duration::from_secs(2);
 /// 跟跳上限，防环。
 const MAX_HOPS: u8 = 6;
 
-/// 爬坡预算：首帧未到的等待上限。3s 没首帧就判失败下架——和加速器 3s 启动对齐，
-/// 让卡首帧的坏来源在加速器筛选前退干净。
+/// 爬坡预算：首帧未到的等待上限。3s 没首帧就判失败下架——和加速器 3s 启动对齐，让卡首帧的坏来源在加速器筛选前退干净。
 const TTFB_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,19 +45,16 @@ pub(crate) struct ChanStat {
     pub(crate) state: ChanState,
     /// 在途字节（当前片剩余，帧循环事件写）。
     pub(crate) in_flight: u64,
-    /// 本通道手上的完整区间（当前在下的 + 排队待下）：这就是"谁负责哪"的名单，
-    /// 对账时据此区分"有人负责"和"没人管"。
+    /// 本通道手上的完整区间（当前在下的 + 排队待下）："谁负责哪"的名单，对账时据此区分"有人负责"和"没人管"。
     pub(crate) spans: Vec<Span>,
     /// 本通道累计下过的字节（面板显示用）。
     pub(crate) done: u64,
     /// 本通道这轮被分配到的总字节（面板显示用，派片时累加）。
     pub(crate) want: u64,
-    /// 本片首个数据字节到达时刻 / 本片已写字节数：算这条通道自己在这一片上的实际速率。
-    /// 来源级速度会被同源的快通道带高，看不出一条在龟速爬的连接（实测收尾时一片攥在龟速连接手里 10 秒）。
+    /// 本片首个数据字节到达时刻 / 本片已写字节数：算这条通道自己在这一片上的实际速率；来源级速度会被同源的快通道带高，看不出一条在龟速爬的连接（实测收尾时一片攥在龟速连接手里 10 秒）。
     pub(crate) piece_at: Option<Instant>,
     pub(crate) piece_bytes: u64,
-    /// 通道自持终点原子（账上只登记引用）：通道领片写原始终点，切尾命令由来源线程直发改小；
-    /// 下载循环每帧读它，零锁、命令立即生效。
+    /// 通道自持终点原子（账上只登记引用）：通道领片写原始终点，切尾命令由来源线程直发改小；下载循环每帧读它，零锁、命令立即生效。
     pub(crate) cur_end: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
@@ -87,8 +82,7 @@ pub(crate) enum ChanExit {
     Stopped,
 }
 
-/// 通道测速时间轴：每片一条轴，帧到达即记 (时刻, 字节数)；片完封板转只读。
-/// 全局自增号只供日志区分；来源级速度不走这里（见 worker 的 RobotState::live_speed）。
+/// 通道测速时间轴：每片一条轴，帧到达即记 (时刻, 字节数)，片完封板转只读；全局自增号只供日志区分，来源级速度不走这里（见 worker 的 RobotState::live_speed）。
 pub(crate) struct Meter {
     /// 全局测速轴号。
     pub(crate) id: u64,
@@ -137,12 +131,10 @@ fn open() -> Arc<Meter> {
     })
 }
 
-/// h1 单发已退役：常驻通道复用走 upstream::h1_send_on，新拨走 h1_connect + h1_send_on。
+/// h1 单发已退役：常驻通道复用走 upstream::h1_send_on，新拨走 h1_connect + h1_send_on；拨号入口已上收 robot（crate::robot::dial_h1，本文件经它要连接）。
 /// 探大小已并入探路通道子任务（见 download_span 的 probe 分支）：并行探路、首字节胜出。
-/// h1 拨号入口已上收 robot（crate::robot::dial_h1，本文件经它要连接）。
 
-/// 流式临时文件守卫：异常/取消/任务被 abort 时删除半成品，成功后解除武装。
-/// 注意声明顺序要早于 File，确保 Windows 上先关文件再删。
+/// 流式临时文件守卫：异常/取消/任务被 abort 时删除半成品，成功后解除武装；声明顺序要早于 File，确保 Windows 上先关文件再删。
 struct TempCleanup {
     path: std::path::PathBuf,
     armed: bool,
@@ -156,8 +148,7 @@ impl Drop for TempCleanup {
     }
 }
 
-/// 206 响应的 Content-Range 起点必须等于请求起点：镜像把区间算错/无视 Range 时，
-/// 字节会静静地写进错误位置——文件大小对、内容错，事后无从发现。缺失/畸形一律不算数。
+/// 206 响应的 Content-Range 起点必须等于请求起点：镜像把区间算错/无视 Range 时，字节会静静地写进错误位置——文件大小对、内容错，事后无从发现；缺失/畸形一律不算数。
 pub(crate) fn check_range_start(resp: &hyper::Response<upstream::BoxBody>, want: u64) -> Result<(), String> {
     let bad = |why: &str| Err(format!("Content-Range 起点不符({why}): 要 {want}"));
     let Some(cr) = resp
@@ -173,8 +164,7 @@ pub(crate) fn check_range_start(resp: &hyper::Response<upstream::BoxBody>, want:
     }
 }
 
-/// 200 单流写盘：首帧已到手，余下响应体逐帧写临时文件，写完改名；总长已知时校验长度。
-/// 取消只看任务表状态（全局取消标志由主循环消费）；读帧按 FRAME_BUDGET 兜底不无限等。
+/// 200 单流写盘：首帧已到手，余下响应体逐帧写临时文件，写完改名；总长已知时校验长度；取消只看任务表状态（全局取消标志由主循环消费），读帧按 FRAME_BUDGET 兜底不无限等。
 pub(crate) async fn stream_to_file(
     mut body: upstream::BoxBody,
     head: bytes::Bytes,
@@ -235,8 +225,7 @@ pub(crate) async fn stream_to_file(
     Ok(written)
 }
 
-/// 在来源的常驻通道上跑一片：已有连接直接复用；发送失败按片失败上报（来源下架），不隐式重拨；
-/// 只有通道无连接或跟跳换 host 时才拨号，拨好的连接与跟跳新址写回通道供下一片复用。
+/// 在来源的常驻通道上跑一片：已有连接直接复用；发送失败按片失败上报（来源下架），不隐式重拨；只有通道无连接或跟跳换 host 时才拨号，拨好的连接与跟跳新址写回通道供下一片复用。
 /// 逐帧顺序写盘，meter 时间轴全程记录，片完回写 T2/速度档案。
 
 async fn download_span(
@@ -429,8 +418,7 @@ async fn download_span(
                     continue;
                 }
                 // 探路首帧：先抢胜出、再落盘。所有探路通道下的是同一段 [0, 512K)，谁抢到谁写；
-                // 其余的丢弃这一帧退场，省下重复下载。按绝对位置写盘后这已不是正确性的依赖，
-                // 但循环顶部的败者检查管不到"正在等帧"的通道，所以仍要在这里拦一道。
+                // 其余的丢弃这一帧退场，省下重复下载。按绝对位置写盘后这已不是正确性的依赖，但循环顶部的败者检查管不到"正在等帧"的通道，所以仍要在这里拦一道。
                 if probe && written == have {
                     let mut t = table.lock().unwrap();
                     if t.probe_won.is_some_and(|w| w != chan_id) {
@@ -445,8 +433,7 @@ async fn download_span(
                         ));
                     }
                 }
-                // 持 robot 锁重读当前终点再写盘：切尾消息可能在 await frame() 期间生效，
-                // 用循环开头读的 end_now 会越过被切后的界、把字节写进已回队的区间。
+                // 持 robot 锁重读当前终点再写盘：切尾消息可能在 await frame() 期间生效，用循环开头读的 end_now 会越过被切后的界、把字节写进已回队的区间。
                 let n = {
                     let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
                     if !chan_alive(&s, chan_id) {
@@ -515,8 +502,7 @@ async fn download_span(
     Ok(())
 }
 
-/// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；从接收口收区间下载，
-/// 片完置待机等下一片，消息通道自然排队；失败把结果交回来源协调线程。
+/// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；从接收口收区间下载，片完置待机等下一片（消息通道自然排队），失败把结果交回来源协调线程。
 pub(crate) async fn channel_task(
     chan_id: u64,
     initial_conn: Option<upstream::H1Sender>,
@@ -565,8 +551,7 @@ pub(crate) async fn channel_task(
         }
     };
     let mut url = base_url;
-    // 通道自持终点：领片时写原始终点；切尾命令由来源线程直发此原子（见 CutTail 处理），
-    // 下载循环每帧读它，零锁、立即生效。收满被改小的终点 = 被切，自裁断开。
+    // 通道自持终点：领片时写原始终点；切尾命令由来源线程直发此原子（见 CutTail 处理），下载循环每帧读它，零锁、立即生效；收满被改小的终点 = 被切，自裁断开。
     let cur_end = Arc::new(std::sync::atomic::AtomicU64::new(0));
     {
         let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
@@ -619,8 +604,7 @@ pub(crate) async fn channel_task(
         .await
         {
             Ok(()) => {
-                // 探路片收场：流式胜者（body 已写到底）与败者（胜者已产生）退场；
-                // 分段胜者收满 512K 后通道留下接着干。切片不等这一刻——胜者一产生主循环就切了。
+                // 探路片收场：流式胜者（body 已写到底）与败者（胜者已产生）退场；分段胜者收满 512K 后通道留下接着干。切片不等这一刻——胜者一产生主循环就切了。
                 if probe {
                     let t = table.lock().unwrap();
                     if t.streaming || t.probe_won.is_some_and(|w| w != chan_id) {
@@ -632,8 +616,7 @@ pub(crate) async fn channel_task(
                         "[探路] {label} 通道#{chan_id} 探路片收满 {end}B 落盘"
                     ));
                 }
-                // 自裁判定：终点被切尾命令改小过（< 派发原终点）= 加速器已判此通道出局，
-                // 断开收工（连接随任务销毁）。它手上剩下的片随退场一起变成没人负责，主流程对账补上。
+                // 自裁判定：终点被切尾命令改小过（< 派发原终点）= 加速器已判此通道出局，断开收工（连接随任务销毁）；它手上剩下的片随退场一起变成没人负责，主流程对账补上。
                 let filled_to = cur_end.load(Ordering::Relaxed);
                 if !probe && filled_to < end {
                     (log)(&format!(
@@ -646,7 +629,7 @@ pub(crate) async fn channel_task(
                     match chan_mut(&mut r, chan_id) {
                         None => false,
                         Some(c) => {
-                            // 只划掉这一条：按起点找第一条（切尾只缩终点、起点不变，整段比对会对不上切过尾的片）。
+                            // 只划掉这一条：按起点找第一条（切尾只缩终点、起点不变，整段比对会对不上切过尾的片）；
                             // 不能按起点全划——探路片 [0,512K) 和首片 [0,…) 起点相同，全划会把首片也划成没人负责。
                             if let Some(pos) = c.spans.iter().position(|s| s.0 == span.0) {
                                 c.spans.remove(pos);

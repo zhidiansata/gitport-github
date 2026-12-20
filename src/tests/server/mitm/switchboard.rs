@@ -44,8 +44,7 @@ fn worker_row_limit_is_prefix() {
     assert!(!cache_row_open("github.com", "/assets-cdn/workerx/x.js"));
 }
 
-/// viewscreen 行：资产后缀进缓存（大小写不敏感、query 不碍事），端点路径不进。
-/// 该行只存在于 routes.json/种子表（fixture 不含 viewscreen）——自装种子，不吃别的测试装表顺序的彩票。
+/// viewscreen 行：资产后缀进缓存（大小写不敏感、query 不碍事），端点路径不进；该行只存在于 routes.json/种子表（fixture 不含 viewscreen）——自装种子，不吃别的测试装表顺序的彩票。
 #[test]
 fn viewscreen_row_limit_is_asset_suffix() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

@@ -58,9 +58,8 @@ pub struct NodeIp {
     pub ech: Option<String>,
 }
 
-/// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空。
-/// 裸键保留 `*.` 前缀（做行键/索引键用）；排除项是相对裸键的子域标签，如 viewscreen。
-/// 排除项支持前导 `*`（后缀匹配），如 `*-asset` 命中 `foo-asset`。
+/// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空；裸键保留 `*.` 前缀（做行键/索引键用）。
+/// 排除项是相对裸键的子域标签（如 viewscreen），支持前导 `*`（后缀匹配，如 `*-asset` 命中 `foo-asset`）。
 pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     let raw = raw.trim().trim_end_matches('.');
     let (base, inside) = match raw.find('(') {
@@ -107,8 +106,7 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     })
 }
 
-/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配。
-/// 表内带括号说明的排除项在此真正生效；表外纯 host 走精确相等，照常命中。
+/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配；括号排除项在此真正生效，表外纯 host 走精确相等照常命中。
 pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     let (key, excludes) = split_rule(raw);
     let Ok(row) = RouteRow::build(key, false, excludes) else {
@@ -212,8 +210,7 @@ fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
     })
 }
 
-/// 路由行派生：节点 hosts ∪ content 名单裸键，裸键相同处合并排除项；
-/// content 标志按规则命中判定（通配覆盖子域、排除项除外），坏键跳过。
+/// 路由行派生：节点 hosts ∪ content 名单裸键，裸键相同处合并排除项；content 标志按规则命中判定（通配覆盖子域、排除项除外），坏键跳过。
 fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
     let rules: Vec<ContentRule> = content_keys
         .iter()
@@ -331,8 +328,7 @@ pub fn route_for(host: &str) -> Option<Hit> {
     let idx = match memo.get(host) {
         Some(v) => *v,
         None => {
-            // 转小写；每个 host 只算一次，结果进 memo。
-            // 括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。
+            // 转小写；每个 host 只算一次，结果进 memo；括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。
             let lower = host.to_ascii_lowercase();
             let best = topo.rows.iter().position(|r| r.hits(&lower));
             if memo.len() < 4096 {

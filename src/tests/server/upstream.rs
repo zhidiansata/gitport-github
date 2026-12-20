@@ -186,8 +186,7 @@ fn credentials_stripped_only_on_pure_cdn_hosts() {
 }
 
 
-/// 观察判定：只有发过 br 且回的是清单内明确编码才有结论。
-/// identity/无压缩头不下结论——劣化窗口会剥编码，误记 None 会把域名锁死在裸传模式
+/// 观察判定：只有发过 br 且回的是清单内明确编码才有结论；identity/无压缩头不下结论——劣化窗口会剥编码，误记 None 会把域名锁死在裸传模式
 /// （实证：viewscreen 被误记 None 后裸传 182KB 撞饿死窗口 30s 装死）。
 #[test]
 fn infer_encoding_only_when_br_offered() {

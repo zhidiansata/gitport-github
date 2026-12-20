@@ -1,7 +1,6 @@
 ﻿use super::*;
 
-/// 库存承接标记能穿透响应组装到出口：缓存门盖了章的响应读得到标记，直连腿响应读不到。
-/// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
+/// 库存承接标记能穿透响应组装到出口（缓存门盖章的响应读得到，直连腿读不到）；出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
 #[test]
 fn inventory_mark_survives_into_no_store_decision() {
     let mut resp = crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new());

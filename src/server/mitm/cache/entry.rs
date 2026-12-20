@@ -23,8 +23,7 @@ pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: 
     buf
 }
 
-/// 文件头段解析（共用）：`[4B 头长][json]` 校验长度/截断/溢出，返回头 json 字节位置语义。
-/// 错误文案与 decode 契约一致（文件过短/头部长度溢出/条目截断）。
+/// 文件头段解析（共用）：`[4B 头长][json]` 校验长度/截断/溢出；错误文案与 decode 契约一致（文件过短/头部长度溢出/条目截断）。
 fn header_bounds(raw: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");

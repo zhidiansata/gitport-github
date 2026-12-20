@@ -191,8 +191,7 @@ fn chan_mut_locates_by_id_not_first() {
 async fn dispatch_new_channel_sends_message_only() {
     let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
-    // 一条忙碌通道(速度1,in_flight大) → 新建候选 ECT 最小？这里只有一条来源，
-    // 忙碌通道 spans.len()==1 会参选，ECT=(1000+100000)/1；新建=1000/1+150。新建赢。
+    // 一条忙碌通道(速度1,in_flight大) → 新建候选 ECT 最小？这里只有一条来源，忙碌通道 spans.len()==1 会参选，ECT=(1000+100000)/1；新建=1000/1+150。新建赢。
     let report = test_report(
         "源",
         vec![test_chan_report(1, ChanState::Busy, 100_000, vec![(0, 1000)])],
@@ -254,8 +253,7 @@ async fn dispatch_keeps_pending_when_no_candidate() {
 
 #[test]
 fn retire_source_marks_dying_and_clears_the_roster() {
-    // 来源下架只做两件事：标死、从"谁负责哪"的名单里划掉全部通道。不交片——
-    // 没人负责的区间由主流程对账（覆盖表 vs 名单）补上。
+    // 来源下架只做两件事：标死、从"谁负责哪"的名单里划掉全部通道；不交片——没人负责的区间由主流程对账（覆盖表 vs 名单）补上。
     let mut r = test_robot(
         "源",
         vec![

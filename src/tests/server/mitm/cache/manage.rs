@@ -1,5 +1,4 @@
-//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层超龄清扫、
-//! keep mtime 清扫、首页过期条目删除。目录覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层超龄清扫、keep mtime 清扫、首页过期条目删除；目录覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::super::store;
 use super::super::tmpdir;
@@ -25,7 +24,7 @@ fn put_avatar(dir: &std::path::Path, url: &str, stale_hours_ago: u64) {
     super::super::index::put(url, "images", name, past);
 }
 
-// ---------- 清扫节流 ----------
+// 清扫节流
 
 /// 节流判定钉子：从未清扫（0）视为到期；周期内不重复触发；满一个周期触发。
 #[test]

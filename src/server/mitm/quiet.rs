@@ -1,5 +1,4 @@
-//! 样板日志降噪：隧道/首包 Range 等每请求重复的行同 host 只留首条；
-//! 复用连接的成功/失败记账按每 host 60s 窗口聚合成一行（同一张表，键带 tag 区分）。
+//! 样板日志降噪：隧道/首包 Range 等每请求重复的行同 host 只留首条；复用连接的成功/失败记账按每 host 60s 窗口聚合成一行（同一张表，键带 tag 区分）。
 
 use crate::server::upstream::ERR_BUDGET_TIMEOUT;
 use crate::util::LogFn;

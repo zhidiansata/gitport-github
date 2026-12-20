@@ -1,6 +1,5 @@
-//! 独立下载器：多来源 h1.1 编排——每来源一个协调线程，探路按响应头分流：
-//! 206 分段（待派区间队列 + ECT 派发器发指令、来源协调线程管通道子任务，通道常驻连接复用），
-//! 200 单源流式写到底。meter 时间轴驱动自适应警报，异常来源下架、未完成区间回队重派。
+//! 独立下载器：多来源 h1.1 编排——每来源一个协调线程，探路按响应头分流：206 分段、200 单源流式写到底。
+//! 206 = 待派区间队列 + ECT 派发器发指令 + 来源协调线程管通道子任务（通道常驻连接复用）；meter 时间轴驱动自适应警报，异常来源下架、未完成区间回队重派。
 
 pub(crate) mod cache;
 pub(crate) mod channel;
@@ -95,8 +94,7 @@ fn set_status(f: impl FnOnce(&mut DownloadStatus)) {
     f(&mut g);
 }
 
-/// 面板来源登记/更新：按 key 找到则更新（累计+负责字节+通道数+速度+状态），否则追加。
-/// 一个来源一行；重复 label 覆盖，不产生重复项。
+/// 面板来源登记/更新：按 key 找到则更新（累计+负责字节+通道数+速度+状态），否则追加；一个来源一行，重复 label 覆盖、不产生重复项。
 pub(crate) fn ui_upsert(
     key: &str,
     label: &str,
@@ -219,8 +217,7 @@ fn file_name_of(url: &str) -> String {
         .to_string()
 }
 
-/// 落盘文件名：服务器给了名字（Content-Disposition）就优先用，没有才退回 URL 末段。
-/// release-assets 这类签名 URL 末段是 UUID，必须靠服务器名才能落出带后缀的正确文件名。
+/// 落盘文件名：服务器给了名字（Content-Disposition）就优先用，没有才退回 URL 末段；release-assets 这类签名 URL 末段是 UUID，必须靠服务器名才能落出带后缀的正确文件名。
 fn target_path_named_or_url(
     dir: &str,
     url: &str,

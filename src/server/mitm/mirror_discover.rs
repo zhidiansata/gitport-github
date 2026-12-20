@@ -26,8 +26,7 @@ pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String
     } else {
         String::new()
     };
-    // {url_noscheme}：去掉 scheme 的裸路径（gh.meali.top 这类只认 mirror/github.com/...，
-    // 带 https:// 会被 307 到编码路径、Range 被 CF 缓存吞掉）。其余镜像不受影响。
+    // {url_noscheme}：去掉 scheme 的裸路径（gh.meali.top 这类只认 mirror/github.com/...，带 https:// 会被 307 到编码路径、Range 被 CF 缓存吞掉）。
     let url_noscheme = after_scheme;
     let mut out = tpl
         .replace("{mirror}", mirror)

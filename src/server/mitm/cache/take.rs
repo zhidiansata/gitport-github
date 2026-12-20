@@ -65,7 +65,6 @@ pub(in crate::server::mitm) async fn get(
             let resp = store::response_from_strings(cached.status, &cached.hdrs, cached.body);
             return Some(Ok((resp, "store")));
         }
-        // 未命中按拉法叫存。
         return Some(match kind {
             store::Kind::Home => {
                 // 随请求行：存不能自己拉（后台无登录态），用这次请求自己的直连响应交存门检落盘，原响应照常交回。

@@ -293,8 +293,7 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     Ok(tls)
 }
 
-/// 表内 IP 拨一条纯 h1（表内直连防干扰配方 3b0bef8：无SNI，干扰入口不存在；ALPN 只报
-/// http/1.1，服务器无视 ALPN 时按 HTTP 默认即 h1.1，故不硬校验）。证书不校验。
+/// 表内 IP 拨一条纯 h1（表内直连防干扰配方 3b0bef8：无SNI，干扰入口不存在；ALPN 只报 http/1.1，服务器无视 ALPN 时按 HTTP 默认即 h1.1，故不硬校验）。证书不校验。
 pub async fn dial_ip_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
@@ -342,8 +341,7 @@ pub fn cursor_note(host: &str, ip: &str) {
     }
 }
 
-/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记；不碰延迟。
-/// 先放 SERIAL 锁再取 TABLE 锁：别处是 TABLE→SERIAL（serial_install），这里避免锁序反转。
+/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记不碰延迟；先放 SERIAL 锁再取 TABLE 锁（别处是 TABLE→SERIAL），避免锁序反转。
 pub fn cursor_clear(host: &str) {
     let Some(row) = route::route_for(host) else {
         return;

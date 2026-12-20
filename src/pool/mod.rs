@@ -74,8 +74,7 @@ pub async fn get_or_build(
     host: &str,
     log: &LogFn,
 ) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
-    // 池里按 host 使用说明找到通道就复用（含满载，h2 会在服务端配额上排队）；
-    // 表内有无候选由 dial_upstream 自查自报（"域名不在路由表"/"表内没有可用候选 IP"）。
+    // 池里按 host 使用说明找到通道就复用（含满载，h2 会在服务端配额上排队）；表内有无候选由 dial_upstream 自查自报（"域名不在路由表"/"表内没有可用候选 IP"）。
     if let Some(up) = ledger::cached_for_host(host) {
         return Ok((up, false));
     }

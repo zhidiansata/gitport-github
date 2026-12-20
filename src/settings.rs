@@ -32,8 +32,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// 按标记与客户端解压能力取交集得 accept-encoding；无交集则不写头（上游回明文）。
-    /// 未知（Any）按 br, zstd, gzip, deflate 顺序拼出客户端支持的档位。
+    /// 按标记与客户端解压能力取交集得 accept-encoding；无交集则不写头（上游回明文）；未知（Any）按 br, zstd, gzip, deflate 顺序拼出客户端支持的档位。
     pub fn accept_value(
         self,
         client_br: bool,

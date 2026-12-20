@@ -8,7 +8,7 @@ pub(in crate::server::mitm) mod take;
 pub(crate) mod store;
 pub(in crate::server::mitm) mod fetch;
 
-// ---------- 内容资格表：哪些请求算"内容类"，该进缓存这扇门 ----------
+// 内容资格表：哪些请求算"内容类"，该进缓存这扇门
 
 /// 缓存门准入：GET、不带 Range、不带 no-cache（强刷必须绕过缓存）。
 pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::HeaderMap) -> bool {
@@ -21,7 +21,7 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
             .unwrap_or(false)
 }
 
-// ---------- 缓存实例 ----------
+// 缓存实例
 
 /// 缓存根目录（.cache/），启动时给定。
 static CACHE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();

@@ -56,9 +56,7 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：给一个 host，遍历池内通道，使用说明命中即返回；不看 IP。
-/// 使用说明是节点声明原文（带括号排除），逐条按完整规则判 host 命中——
-/// 括号里的排除项在此真正生效；表外纯 host 走精确相等，照常复用。
+/// 门房：给一个 host，遍历池内通道，使用说明命中即返回，不看 IP；使用说明是节点声明原文（带括号排除）逐条按完整规则判命中，括号排除项在此真正生效，表外纯 host 走精确相等照常复用。
 pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
     for c in g.values() {

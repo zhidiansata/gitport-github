@@ -1,6 +1,5 @@
-//! 全缓存索引表：常驻内存，5 秒 debounce 落盘；取函数统一查这里拿缓存名与时间戳。
-//! 三大板块（images / assets / keep），assets 下再分 github / githubassets / viewscreen；
-//! 每条记 url → (板块, 哈希缓存名, 时间戳毫秒)。时间戳唯一权威在这里，不再读文件 mtime。
+//! 全缓存索引表：常驻内存，5 秒 debounce 落盘；三大板块（images / assets / keep），assets 下分 github / githubassets / viewscreen，
+//! 每条记 url → (板块, 哈希缓存名, 时间戳毫秒)；时间戳唯一权威在此（不读文件 mtime），取函数统一查这里拿缓存名与时间戳；
 //! 索引文件损坏/缺失：扫各夹层目录、读文件头 key 重建，时间戳用文件 mtime 兜底。
 
 use crate::fsx;
@@ -80,8 +79,7 @@ pub(crate) fn init(root: &Path, log: crate::util::LogFn) {
         g.dirty_since = 0;
         g.epoch = 0;
     }
-    // 重建出来的索引也要落一次盘（走 5 秒 debounce，不阻塞启动/退出），
-    // 否则每次启动都得重新扫盘。载入的索引本来就来自盘，无需再写。
+    // 重建出的索引也要落一次盘（走 5 秒 debounce，不阻塞启动/退出），否则每次启动都得重新扫盘；载入的索引来自盘，无需再写。
     if rebuilt {
         schedule_flush();
     }

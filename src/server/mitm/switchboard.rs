@@ -26,8 +26,7 @@ fn cache_row_open(host: &str, path: &str) -> bool {
     crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Cache)
 }
 
-/// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）。
-/// route_of 与测试共用这一判据，杜绝门控漂移。
+/// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
 fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
     method == Method::GET && !headers.contains_key("range")
 }
@@ -41,8 +40,7 @@ enum Route {
     Direct,
 }
 
-/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
-/// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
+/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；下载转交还要求 GET、无 Range、已配置下载目录，缓存还要求过缓存门，任一不满足落直连。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
     use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
@@ -123,8 +121,7 @@ pub(super) async fn dispatch(
                     Ok((resp, route))
                 }
                 Some(Err(bail)) => Err(bail),
-                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走。
-                // 查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
+                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走；查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
                 None => {
                     let resp = direct_full(log, req, out_body, host, path, info, replay).await;
                     resp.map(|mut r| {
@@ -134,8 +131,7 @@ pub(super) async fn dispatch(
                 }
             }
         }
-        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘。
-        // 分片无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
+        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
         Route::Shard => cache::fetch::deliver(log, req, host, path).await,
         // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
         Route::Direct => {
@@ -231,8 +227,7 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
-                // 顺便观察压缩能力：读本次实际发出的 accept-encoding 与上游回的 content-encoding，
-                // 只在全发(未知)首次拿到结论时记表；已有结论不覆盖。失败响应(421/风控)不观察。
+                // 顺便观察压缩能力：读本次实际发出的 accept-encoding 与上游回的 content-encoding，只在全发(未知)首次拿到结论时记表；已有结论不覆盖。失败响应(421/风控)不观察。
                 if resp.status().is_success() {
                     let sent = out
                         .headers()

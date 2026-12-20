@@ -44,8 +44,7 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）：
-/// 这些是带内容哈希的静态 js，与首页快照性质完全不同，单独成行不混进首页 keep。
+/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）；带内容哈希的静态 js，与首页快照性质完全不同，不混进首页 keep。
 pub(in crate::server::mitm) fn is_worker_path(path: &str) -> bool {
     path.split('?').next().unwrap_or("").starts_with("/assets-cdn/worker/")
 }
@@ -58,14 +57,12 @@ fn path_of_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，
-/// 按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
+/// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
 fn is_media_asset(host: &str, path: &str) -> bool {
     host == "github.githubassets.com" && crate::server::mitm::intent::is_media_suffix(path)
 }
 
-/// 域分类单点：host+path → (Kind, 夹层名)。原 kind/shelf_of/asset_cap 三张平行表合成一张，
-/// 加域名只改这里；量纲（上限/目录）从夹层名派生，杜绝多表漂移。
+/// 域分类单点：host+path → (Kind, 夹层名)。原 kind/shelf_of/asset_cap 三张平行表合成一张，加域名只改这里；量纲（上限/目录）从夹层名派生，杜绝多表漂移。
 fn classify(host: &str, path: &str) -> Option<(Kind, &'static str)> {
     if is_media_asset(host, path) {
         return Some((Kind::Media, "images"));
@@ -120,9 +117,8 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、
-/// Whole 存函数自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、Home 首页随请求行、
-/// Media 是 githubassets 的媒体后缀（immutable）——复用图库整包拉法，落 images/，命中即刷新、永不核对。
+/// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、Whole 自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、
+/// Home 首页随请求行、Media 是 githubassets 的媒体后缀（immutable）——复用图库整包拉法，落 images/，命中即刷新、永不核对。
 pub(crate) enum Kind {
     Assets,
     Content,
@@ -160,7 +156,7 @@ fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
         })
 }
 
-// ---------- 总量台账：按目录惰性清点，写后增量、越界重清 ----------
+// 总量台账：按目录惰性清点，写后增量、越界重清
 
 static TOTALS: LazyLock<Mutex<Option<(std::path::PathBuf, u64)>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -217,10 +213,9 @@ pub(in crate::server::mitm) fn evict_if_over(host: &str, path: &str, cap: u64) {
     set_total(&dir, total);
 }
 
-// ---------- 读：秒回 ----------
+// 读：秒回
 
-/// 命中 = ((状态, 头快照, 体), 索引时间戳毫秒)；取统一查索引拿缓存名，不再算 hash。
-/// 键不符（碰撞）/损坏/索引缺失当 miss，坏条目删文件+删索引自愈。取不判过期不摸新——判定与唤起在 take.rs。
+/// 命中 = ((状态, 头快照, 体), 索引时间戳毫秒)，取统一查索引拿缓存名；键不符（碰撞）/损坏/索引缺失当 miss，坏条目删文件+删索引自愈；取不判过期不摸新——判定与唤起在 take.rs。
 pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     let host = url
         .parse::<http::Uri>()
@@ -257,7 +252,7 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     ))
 }
 
-// ---------- 写：入库 + 越界淘汰 ----------
+// 写：入库 + 越界淘汰
 
 /// 资产行各自的总量上限（按夹层名派生，与分类同源）：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
 fn asset_cap(host: &str, path: &str) -> u64 {
@@ -268,8 +263,7 @@ fn asset_cap(host: &str, path: &str) -> u64 {
     }
 }
 
-/// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）。单条无大小上限。
-/// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
+/// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）；单条无大小上限；台账写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
 pub(crate) fn put(
     url: &str,
     host: &str,
@@ -309,8 +303,7 @@ pub(crate) fn put(
     Ok(())
 }
 
-/// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管。
-/// 图库板块在索引里是 images 一张表，取全板块条目按索引时间戳判。
+/// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管；图库板块在索引里是 images 一张表，按索引时间戳判。
 pub(in crate::server::mitm) fn sweep_images() {
     sweep_bucket_by_age("camo.githubusercontent.com", "", 31 * 24 * 60 * 60 * 1000);
 }
@@ -327,7 +320,7 @@ fn sweep_bucket_by_age(host: &str, path: &str, max_age_ms: u64) {
     }
 }
 
-// ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
+// 内容直答：同 URL 合并等一份，独立任务拉取入库
 
 /// 直答三兄弟（内容/资产/整包）共用外壳：begin 在途合并 → 未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库）→ 等结果组装。
 /// Ok = (响应, "store")；Err = 最终 502。fetch 只写怎么拉：返回拉取 future 或预检错误（预检失败当场摘牌回 502，不派任务）。
@@ -436,7 +429,7 @@ pub(in crate::server::mitm) async fn serve_content(
     .await
 }
 
-// ---------- 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉 ----------
+// 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉
 
 /// 从头快照挑一个头的值（续期凭证提取用）。
 pub(crate) fn header_of(hdrs: &[Vec<String>], name: &str) -> Option<String> {
@@ -538,7 +531,7 @@ pub(crate) fn revalidate(
         finish(&u, res);
     });
 }
-// ---------- 响应构造与首页随请求入库 ----------
+// 响应构造与首页随请求入库
 
 /// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器。
 pub(crate) fn response_from_strings(
@@ -740,10 +733,9 @@ pub(in crate::server::mitm) fn sweep_keep() {
     sweep_bucket_by_age("github.com", "", 7 * 24 * 60 * 60 * 1000);
 }
 
-// ---------- 资产行叫存：在途合并 + 独立任务拉取入库 ----------
+// 资产行叫存：在途合并 + 独立任务拉取入库
 
-/// 资产行直答共用外壳（githubassets）：未命中登记在途（同 URL 并发等一份），
-/// 独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（首条入库日志降噪）。
+/// 资产行直答共用外壳（githubassets）：未命中登记在途（同 URL 并发等一份），独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（首条入库日志降噪）。
 async fn serve_pulled<F, Fut>(
     log: &LogFn,
     host: &str,
@@ -801,11 +793,10 @@ pub(in crate::server::mitm) async fn serve_assets(
     .await
 }
 
-// ---------- 整包直答（viewscreen 资产）：池通道整包拉取入库 ----------
+// 整包直答（viewscreen 资产）：池通道整包拉取入库
 
-/// viewscreen 资产整包：池通道发不带 Range 的整包 GET（h2 复用池；h1.1 独占拨号已撤——
-/// 渲染失败的根因是编码标记错腿（br 标记用于不吃 br 的拉取腿 → identity 大体）× 超量淘汰死局，非连接方式）。
-/// 落盘判定：只有资产后缀（css/js/...）入库；总机行已限定 /*.{asset}，页面/埋点不进缓存腿。
+/// viewscreen 资产整包：池通道发不带 Range 的整包 GET（h2 复用池）；落盘判定：只有资产后缀（css/js/...）入库，总机行已限定 /*.{asset}，页面/埋点不进缓存腿。
+/// h1.1 独占拨号已撤——渲染失败的根因是编码标记错腿（br 标记用于不吃 br 的拉取腿 → identity 大体）× 超量淘汰死局，非连接方式。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
     host: &str,
@@ -831,7 +822,7 @@ pub(in crate::server::mitm) async fn serve_whole(
     .await
 }
 
-// ---------- 在途合并：同 URL 并发等一份 ----------
+// 在途合并：同 URL 并发等一份
 
 type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;
 
@@ -854,8 +845,7 @@ pub(crate) fn begin(url: &str) -> Begin {
     Begin::Started(rx)
 }
 
-/// 任务收尾：发结果给全部订阅者并摘牌。
-/// 任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
+/// 任务收尾：发结果给全部订阅者并摘牌；任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
 pub(crate) fn finish(url: &str, res: Result<Cached, String>) {
     if let Some(tx) = lock(&PENDING).remove(url) {
         let _ = tx.send(Some(res));

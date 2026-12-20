@@ -1,5 +1,4 @@
-//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 摸新 / TTL。
-//! 目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 摸新 / TTL；目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::*;
 use super::super::entry;
@@ -235,7 +234,7 @@ fn take_returns_file_timestamp_and_serves_stale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------- 续期钉子 ----------
+// 续期钉子
 
 /// 分类钉子：304 走续期、200 走覆盖、其余（404/403/500）回退整包重拉。
 #[test]

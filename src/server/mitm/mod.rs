@@ -104,8 +104,7 @@ fn client_gone_text(msg: &str) -> bool {
         || msg.contains("connection reset")
         || msg.contains("connection closed")
 }
-/// 实际命中的上游（IP 回填 X-GitPort-Upstream，编号供风控重试精确摘通道）；单写者，收尾读一次。
-/// (ip, id)：ip 空 = 无效；id 为该通道在池中的唯一编号。
+/// 实际命中的上游 (ip, id)：IP 回填 X-GitPort-Upstream，编号供风控重试精确摘通道；ip 空 = 无效，id 为该通道在池中的唯一编号；单写者，收尾读一次。
 pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
@@ -354,9 +353,8 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），
-/// 代理原样交回、浏览器自己跟跳，真图片那一跳走图库缓存。这条引路 302 零信息量却每次刷屏，静音其日志。
-/// 只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
+/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），代理原样交回、浏览器自己跟跳，真图片那一跳走图库缓存；
+/// 这条引路 302 零信息量却每次刷屏，静音其日志。只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
 fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
     host == "github.com"
         && status.is_redirection()
@@ -381,8 +379,7 @@ fn write_upstream(
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
-    // no-store 只给打了库存承接标记的响应（浏览器缓存让位库存）；标记由总机缓存门在控制流上盖，
-    // 而非此处按 host/path 重算——判据与缓存门是同一个事实，杜绝规则漂移（新加缓存行不必改这里）。
+    // no-store 只给打了库存承接标记的响应（浏览器缓存让位库存）；标记由总机缓存门在控制流上盖，而非此处按 host/path 重算——判据与缓存门是同一个事实，杜绝规则漂移（新加缓存行不必改这里）。
     if parts.extensions.remove::<InventoryBacked>().is_some() {
         parts
             .headers

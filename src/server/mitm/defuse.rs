@@ -90,8 +90,7 @@ fn defuse_retry(ip_empty: bool, empty_retries: u8, tried: usize) -> bool {
     tried < DEFUSE_MAX_TRIES
 }
 
-/// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，zstd→ruzstd 流式解码，
-/// deflate→先按 zlib 包裹解、解不动退裸 deflate；其余原样截取。
+/// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，zstd→ruzstd 流式解码，deflate→先按 zlib 包裹解、解不动退裸 deflate；其余原样截取。
 pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
     use std::io::Read;
     let mut out = Vec::new();

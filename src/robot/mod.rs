@@ -25,8 +25,7 @@ pub(crate) enum HostClass {
     Session,
 }
 
-/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发。
-/// 总机的拦截/下载/缓存分诊与此处无关，不查那张表。
+/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发；总机的拦截/下载/缓存分诊与此无关，不查那张表。
 pub(crate) fn host_class(host: &str) -> HostClass {
     if route::is_content(host) {
         HostClass::Race
@@ -37,8 +36,7 @@ pub(crate) fn host_class(host: &str) -> HostClass {
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
-/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序。
-/// 游标不在这里插队——有游标走 serial_dial_skip 的第一段单独拨，候选表只在无游标时才加载。
+/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序；游标不在此插队——有游标走 serial_dial_skip 第一段单独拨，候选表只在无游标时才加载。
 fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..circle.len()).collect();
     order.sort_by_key(|&i| {
@@ -87,8 +85,7 @@ fn brief_err(msg: &str) -> String {
 }
 
 /// 串发腿共用段：认领（仅 TLS/池腿；被别的 host 占着返回 None）→ 计时拨号 → 放认领。
-/// 拨法：h1 走无SNI 配方（不选 ECH）；TLS 腿带 ech 走双信封，否则普通握手。
-/// 日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
+/// 拨法：h1 走无SNI 配方（不选 ECH），TLS 腿带 ech 走双信封否则普通握手；日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
 async fn try_leg(
     ip: &str,
     host: &str,
@@ -117,8 +114,7 @@ async fn try_leg(
     Some((result, t0.elapsed()))
 }
 
-/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后，
-/// 才加载候选按延迟从低到高串发。成功驻留游标，候选全试完仍败才报错。
+/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后才加载候选按延迟从低到高串发，成功驻留游标，候选全试完仍败才报错。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
@@ -137,8 +133,7 @@ pub async fn serial_dial_skip(
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
 
-    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表 ——
-    // 游标只存 IP，不带该 IP 的 ech 配置：游标腿走普通拨号，失败作废后第二段会带完整信息重试。
+    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表；游标只存 IP 不带 ech 配置走普通拨号，失败作废后第二段带完整信息重试 ——
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
             if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, h1, None).await {
@@ -226,8 +221,7 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域竞速内核：全部候选 IP 同时拨（每条腿由 leg 决定拨成什么），首个成功的胜出，
-/// 其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
+/// 内容域竞速内核：全部候选 IP 同时拨（每条腿由 leg 决定拨成什么），首个成功的胜出，其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
 async fn race_dial<F, Fut>(host: &str, mut leg: F) -> Result<(Dialed, String), String>
 where
     F: FnMut(String) -> Fut,
@@ -491,13 +485,11 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     dial_h2_race(host, log).await
 }
 
-/// h1.1 拨号统一入口（viewscreen 类单流域用）：内容域全候选并发竞速（每条腿无 SNI 的
-/// h1 连接）；会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。表外走 SNI=host 现成 h1 拨号。
-/// 返回 (裸 TLS 连接, 端点描述)；hyper http1 握手交调用方（upstream::h1_connect）。
+/// h1.1 拨号统一入口（viewscreen 类单流域用）：内容域全候选并发竞速（每条腿无 SNI 的 h1 连接）；会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。
+/// 表外走 SNI=host 现成 h1 拨号；返回 (裸 TLS 连接, 端点描述)，hyper http1 握手交调用方（upstream::h1_connect）。
 pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
     if route::is_content(host) {
-        // 内容域（如 release-assets）：候选并发拨，谁先通用谁。走串发的话每个死 IP 都要干等 1.5s 超时，
-        // 而且会被 h2 连接池的认领跳过候选（实测 4 个候选只试 1 个就判死）。
+        // 内容域（如 release-assets）：候选并发拨，谁先通用谁；走串发每个死 IP 干等 1.5s 超时，且被 h2 池认领跳过候选（实测 4 个候选只试 1 个就判死）。
         return race_h1(host).await;
     }
     if route::dial_targets(host).is_some() {

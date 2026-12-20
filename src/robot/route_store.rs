@@ -1,5 +1,4 @@
-//! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造。
-//! 归属机器人：路由表是拨号拓扑，实测延迟由这里读写。
+//! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造；归属机器人，路由表是拨号拓扑，实测延迟由这里读写。
 
 use crate::util::{lock, LogFn};
 use serde::{Deserialize, Serialize};
@@ -45,8 +44,7 @@ fn recover_broken(log: Option<&LogFn>) -> (TopoDoc, bool) {
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单。
-/// 表的真源在 routes.json，人手可改；settings.json 不再持有此表。
+/// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单；真源在 routes.json 人手可改，settings.json 不再持有此表。
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(default)]
 pub(crate) struct IntentRow {
@@ -116,12 +114,10 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
         }
     }
 
-    // intentTable：总机分诊表，人手可改。对象形式：键=去向四键之一，值=网址模式数组。
-    // 坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺 = 空表（全部请求落直连）。
+    // intentTable 总机分诊表（人手可改）：对象形式，键=去向四键、值=模式数组；坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺 = 空表（全部请求落直连）。
     if let Some(value) = obj.get("intentTable") {
         if let Some(map) = value.as_object() {
-            // 先收合法行，再按固定四键顺序输出：serde_json::Map 无序，
-            // 直接遍历会让表顺序（及写回顺序）随字母序漂移，影响分诊优先级。
+            // 先收合法行，再按固定四键顺序输出：serde_json::Map 无序，直接遍历会让表顺序（及写回顺序）随字母序漂移，影响分诊优先级。
             let mut found: Vec<(String, Vec<String>)> = Vec::new();
             for (intent, pats) in map {
                 let intent = intent.trim();
@@ -190,8 +186,7 @@ pub(crate) fn encode_routes() -> String {
         parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
     }
 
-    // intentTable 总机分诊表：对象形式，键=去向、值=模式数组；从内存当前表写回。
-    // 空表不写键（缺键=空表直连）。
+    // intentTable 总机分诊表：对象形式，键=去向、值=模式数组；从内存当前表写回，空表不写键（缺键=空表直连）。
     let intents = crate::server::mitm::intent::rows_snapshot();
     if !intents.is_empty() {
         let rows: Vec<String> = intents

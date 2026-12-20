@@ -55,7 +55,7 @@ function route() {
 }
 window.onhashchange = route;
 
-/* ---------- 状态轮询 ---------- */
+/* 状态轮询 */
 function badge(id, on, onText, offText) {
   const b = $(id);
   b.textContent = on ? onText : offText;
@@ -85,7 +85,7 @@ async function refreshStatus() {
   $('sPoolCount').style.color = total ? 'var(--green)' : '';
 }
 
-/* ---------- 日志增量 ---------- */
+/* 日志增量 */
 /* 日志行着色：按关键字分级（纯前端，零额外请求） */
 function logTone(l) {
   // 顺序即优先级：降级类（冷却/垫底/拦截）先判黄——红先判则黄永远走不到。
@@ -175,12 +175,12 @@ async function clearLogs() {
   document.getElementById('logsBox').textContent = '';
 }
 
-/* ---------- 开关 ---------- */
+/* 开关 */
 async function postJSON(url, body) {
   return (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-GitPort-Request':'1'}, body: JSON.stringify(body || {})})).json();
 }
 
-/* ---------- 孤岛下载器 ---------- */
+/* 孤岛下载器 */
 let dlTimer = null;
 function fmtBytes(n) {
   if (n < 1024) return n + 'B';
@@ -298,7 +298,7 @@ async function toggleMitm(on) {
 }
 $('mitmBtn').onclick = () => toggleMitm(!S.mitm);
 
-/* ---------- 设置页 ---------- */
+/* 设置页 */
 function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
@@ -330,7 +330,7 @@ $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked
 if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
 if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 
-/* ---------- 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 ---------- */
+/* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */
 let MIRRORS = [];
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
 
@@ -409,7 +409,7 @@ $('mirrorRows').addEventListener('input', e => {
   }
 });
 
-/* ---------- IP 串发测速 ---------- */
+/* IP 串发测速 */
 // 点击 → 全部 IP 串发建通道（TCP+TLS）实测延迟，写排序基线（routes.json）并清空游标；此后顺序由 latency 升序+同 IP 互避接管。
 async function runProbe(btn) {
   const box = $('probeResult');
@@ -439,7 +439,7 @@ async function runProbe(btn) {
 }
 $('probeBtn').onclick = () => runProbe($('probeBtn'));
 
-/* ---------- 启动 ---------- */
+/* 启动 */
 route(); refreshStatus(); refreshLogs(); refreshSettings(); refreshDownload();
 // 页面在后台(挂托盘/切走)时完全停轮询 —— 后台零请求
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 2000);

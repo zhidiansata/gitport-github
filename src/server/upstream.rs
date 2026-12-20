@@ -1,5 +1,4 @@
-﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算。
-//! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
+﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算；通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
 use crate::robot::hands::Dialed;
 use crate::util::{lock, LogFn};
@@ -339,8 +338,7 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     false
 }
 
-/// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)。
-/// 单元不分大小写；总长 `*`（服务器不知长度）记 None；起点/区间不可读整体返回 None。
+/// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)；单元不分大小写，总长 `*`（服务器不知长度）记 None，起点/区间不可读整体返回 None。
 pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
     let (unit, rest) = s.split_once(' ')?;
     if !unit.eq_ignore_ascii_case("bytes") {
@@ -359,8 +357,7 @@ pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
     ))
 }
 
-/// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商。
-/// 标记来自总机查表：查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集）；
+/// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商——标记来自总机查表，查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集），
 /// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
@@ -396,11 +393,9 @@ pub fn upstream_request<B>(
     out.body(empty_body()).map_err(|e| e.to_string())
 }
 
-/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）申请、且上游回的
-/// 是清单内明确编码时才下正结论。"没回压缩头 / 回 identity"**不下结论**——跨屏链路在
-/// 劣化窗口会剥编码，identity 不能证明上游不支持压缩（实证：viewscreen 被一条 identity
-/// 观察误记 None 后永远裸传 182KB，撞上饿死窗口 30s 装死；同一服务器带 br 头实测
-/// 32KB/742ms 秒回）。错误的 None 代价（裸传被饿死）远大于不记录的代价（多发全量头）。
+/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）且上游回清单内明确编码才下正结论；"没回压缩头/identity"不下结论
+/// ——劣化窗口会剥编码，identity 不能证明上游不压缩（实证：viewscreen 被一条 identity 误记 None 后永远裸传 182KB，撞上饿死窗口 30s 装死；
+/// 同一服务器带 br 头实测 32KB/742ms 秒回）。错误 None 代价（裸传被饿死）远大于不记录的代价（多发全量头）。
 pub fn infer_encoding(
     sent_accept: Option<&str>,
     got_encoding: Option<&str>,
