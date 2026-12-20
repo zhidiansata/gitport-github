@@ -1,4 +1,4 @@
-//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 资产后缀，其余全域。查询串先剥掉再匹配。
+﻿//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 资产后缀，其余全域。查询串先剥掉再匹配。
 
 use crate::server::mitm::switchboard::{cache_row_open, shard_gate_open};
 use http::{HeaderMap, Method};

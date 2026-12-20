@@ -80,10 +80,12 @@ struct Table {
 }
 
 /// 分诊表真源（原始行 + 展开结果同一把锁）：由 routes.json 装载时 install，人手改磁盘重启生效。
+/// 初始为空表（全部请求落直连），启动装载 routes.json 后才有内容。
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
-    let rows = default_rows();
-    let expanded = expand(&rows);
-    Mutex::new(Table { rows, expanded })
+    Mutex::new(Table {
+        rows: Vec::new(),
+        expanded: Vec::new(),
+    })
 });
 
 /// 装载分诊表（routes.json 解析后调用）。
@@ -97,8 +99,12 @@ pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
     TABLE.lock().unwrap_or_else(|p| p.into_inner()).rows.clone()
 }
 
-/// 代码默认分诊表：routes.json 缺 intentTable 段或全坏时兜底。
-pub(crate) fn default_rows() -> Vec<IntentRow> {
+/// 代码默认分诊表已删：分诊表唯一真源 = routes.json 的 intentTable。
+/// 表缺失/损坏时为空表——全部请求落直连（功能不断，失去加速特性），修好 routes.json 重启即恢复。
+
+#[cfg(test)]
+/// 测试固定装置行：等价于原默认表（不含 viewscreen，其运行行为由 routes.json 承载）。
+pub(crate) fn fixture_rows() -> Vec<IntentRow> {
     let row = |intent: &str, pats: &[&str]| IntentRow {
         intent: intent.to_string(),
         patterns: pats.iter().map(|s| s.to_string()).collect(),
@@ -148,6 +154,13 @@ pub(crate) fn default_rows() -> Vec<IntentRow> {
             ],
         ),
     ]
+}
+
+#[cfg(test)]
+/// 并行测试共用：装一次固定装置表。
+pub(crate) fn install_fixture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| install_rows(fixture_rows()));
 }
 
 /// 通配匹配：`*` 匹配任意串，其余字节按序相等。

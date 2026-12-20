@@ -393,13 +393,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     }
     let need_write = seeded || dropped > 0;
     route::install(nodes, doc.content);
-    // 分诊表：磁盘读到就用，缺段/全坏回代码默认表；表在 intent 模块持有。
-    let intent_rows = if doc.intent_table.is_empty() {
-        crate::intent::default_rows()
-    } else {
-        doc.intent_table
-    };
-    crate::intent::install_rows(intent_rows);
+    // 分诊表：磁盘读到就用；缺段/全坏 = 空表（全部请求落直连），修好 routes.json 重启即恢复。
+    crate::intent::install_rows(doc.intent_table);
     crate::robot::hands::serial_install(&last_ip);
     {
         let mut g = memo_lock();
@@ -453,10 +448,5 @@ pub(crate) fn install_seed_routes() {
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
     route::install(nodes, seeds.content);
-    let intent_rows = if seeds.intent_table.is_empty() {
-        crate::intent::default_rows()
-    } else {
-        seeds.intent_table
-    };
-    crate::intent::install_rows(intent_rows);
+    crate::intent::install_rows(seeds.intent_table);
 }

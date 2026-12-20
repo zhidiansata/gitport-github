@@ -1,9 +1,10 @@
-//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
+﻿//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
 
-use super::{intent_of, is_media_suffix, Intent};
+use super::{fixture_rows, install_fixture, install_rows, intent_of, is_media_suffix, Intent};
 
 #[test]
 fn intercept_hits() {
+    install_fixture();
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
     assert_eq!(intent_of("alive.github.com", "/"), Some(Intent::Intercept));
     assert_eq!(intent_of("ads.pixiv.net", "/any"), Some(Intent::Intercept));
@@ -17,6 +18,7 @@ fn intercept_hits() {
 
 #[test]
 fn download_hits() {
+    install_fixture();
     assert_eq!(
         intent_of("codeload.github.com", "/o/r/zip/main"),
         Some(Intent::Download)
@@ -38,6 +40,7 @@ fn download_hits() {
 
 #[test]
 fn cache_hits() {
+    install_fixture();
     // 首页精确网址。
     assert_eq!(intent_of("github.com", "/"), Some(Intent::Cache));
     assert_eq!(intent_of("github.com", ""), Some(Intent::Cache));
@@ -58,6 +61,7 @@ fn cache_hits() {
 
 #[test]
 fn query_stripped_before_match() {
+    install_fixture();
     // 带 token/签名的查询串剥掉后仍命中同一键。
     assert_eq!(
         intent_of("github.githubassets.com", "/assets/x.js?token=abc&X-Amz-Signature=deadbeef"),
@@ -77,6 +81,7 @@ fn media_suffix_dict() {
 
 #[test]
 fn shard_hits_pixiv_image_and_asset() {
+    install_fixture();
     // 图片 CDN 全域：任意子域、任意路径。
     assert_eq!(intent_of("i.pximg.net", "/img-master/img/2024/01/01/x_p0.jpg"), Some(Intent::Shard));
     assert_eq!(intent_of("s.pximg.net", "/img/illust/123.png"), Some(Intent::Shard));
@@ -89,6 +94,7 @@ fn shard_hits_pixiv_image_and_asset() {
 
 #[test]
 fn shard_spares_pixiv_pages_and_github() {
+    install_fixture();
     // pixiv 首页/接口不命中（无图片/资产后缀）→ 直连。
     assert_eq!(intent_of("www.pixiv.net", "/"), None);
     assert_eq!(intent_of("www.pixiv.net", "/ajax/user/illusts"), None);
@@ -102,6 +108,7 @@ fn shard_spares_pixiv_pages_and_github() {
 
 #[test]
 fn miss_goes_direct() {
+    install_fixture();
     assert_eq!(intent_of("github.com", "/features"), None);
     assert_eq!(intent_of("example.com", "/"), None);
     assert_eq!(intent_of("api.github.com", "/graphql"), None);
@@ -115,7 +122,7 @@ fn intent_follows_loaded_table() {
         .unwrap_or_else(|p| p.into_inner());
     use crate::robot::route_store::IntentRow;
     // 默认表：collector 归拦截；release 下载第一跳就转交，先于 github.com/ 缓存键命中。
-    crate::intent::install_rows(crate::intent::default_rows());
+    install_fixture();
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
     assert_eq!(
         intent_of("github.com", "/owner/repo/releases/download/v1/file.zip"),
@@ -130,6 +137,6 @@ fn intent_follows_loaded_table() {
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Cache));
     assert_eq!(intent_of("codeload.github.com", "/x"), None, "非表内域名落直连");
     // 恢复默认表。
-    crate::intent::install_rows(crate::intent::default_rows());
+    crate::intent::install_rows(crate::intent::fixture_rows());
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
 }

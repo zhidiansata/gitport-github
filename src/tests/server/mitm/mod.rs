@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 
 /// 库存承接标记能穿透响应组装到出口：缓存门盖了章的响应读得到标记，直连腿响应读不到。
 /// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
@@ -37,6 +37,7 @@ fn raw_redirect_log_suppression_boundaries() {
 #[test]
 fn telemetry_paths_intercepted_only() {
     use crate::server::mitm::switchboard::is_telemetry;
+crate::intent::install_fixture();
     assert!(is_telemetry(
         "api.github.com",
         "/_private/browser/rum?ddforward=x"

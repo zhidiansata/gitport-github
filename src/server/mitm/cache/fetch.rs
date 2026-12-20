@@ -175,6 +175,10 @@ pub(in crate::server::mitm) async fn pull_whole_h1(
             .await
             .map_err(|e| format!("收体失败({e})"))?;
         let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
+        (log)(&format!(
+            "[库存] {host} h1 拉取完成 ({}B, 连接用毕即弃)",
+            collected.len()
+        ));
         return Ok((parts.status.as_u16(), hdrs, collected));
     }
     Err(last_err)
