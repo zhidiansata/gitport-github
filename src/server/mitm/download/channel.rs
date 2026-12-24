@@ -1,4 +1,4 @@
-//! 通道子任务：一条常驻 h1 连接 + 一个任务接收口，收区间逐帧写盘；跟跳、切尾识别、测速轴都在这一侧。
+//! 通道子任务：一条常驻 h1 连接 + 一个任务接收口；建立即自拨号、报就绪（DialOk）后领片（先建后给），收区间逐帧写盘；跟跳、切尾识别、测速轴都在这一侧。
 //! 状态分工：通道只做传感器/搬运工/协议执行者——记账（拨号/领片/帧到货/片完）经消息发机器人（RobotMsg），
 //! 探路结论（总长/文件名/流式收场）直写 ProbeState（探路通道是它的唯一写者），取消/流式看 CancelState 原子，
 //! 存活看自己的 alive 旗。编排侧件（RobotState/ChanCtx）在 worker.rs，主流程在 mod.rs。
@@ -599,11 +599,11 @@ async fn download_span(
     Ok(meter.first_frame_ms()) // T2 首帧爬坡由机器人随 SpanDone 记账
 }
 
-/// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；从接收口收 (区间, 是否探路片) 下载，
-/// 片完交机器人记账等下一片（消息通道自然排队），失败把结果交回来源协调线程。
+/// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；建立即自拨号（拨号规则在 robot::dial_h1：表内内容域竞速、
+/// 表外 SNI=host），拨好报就绪（DialOk 带建连端点），机器人收到才交付名下首片（先建后给）；
+/// 从接收口收 (区间, 是否探路片) 下载，片完交机器人记账等下一片（消息通道自然排队），失败把结果交回来源协调线程。
 pub(crate) async fn channel_task(
     chan_id: u64,
-    initial_conn: Option<upstream::H1Sender>,
     base_url: String,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(Span, bool)>,
     cur_end: Arc<std::sync::atomic::AtomicU64>,
@@ -611,31 +611,28 @@ pub(crate) async fn channel_task(
     ctx: ChanCtx,
 ) -> (u64, ChanExit) {
     let log = &ctx.log;
-    let mut conn = match initial_conn {
-        Some(s) => Some(s),
-        None => {
-            let t1 = Instant::now();
-            let (dialed, endpoint) = match crate::robot::dial_h1(&host_of(&base_url), log).await {
-                Ok(x) => x,
-                Err(e) => return (chan_id, ChanExit::DialFailed(format!("建连失败: {e}"))),
-            };
-            if stopped(&ctx.cs) || !alive.load(Ordering::Relaxed) {
-                return (chan_id, ChanExit::Stopped);
-            }
-            let s = match upstream::h1_connect(dialed).await {
-                Ok(s) => s,
-                Err(e) => return (chan_id, ChanExit::DialFailed(format!("h1 握手失败: {e}"))),
-            };
-            let t1_ms = t1.elapsed().as_millis() as u64;
-            if stopped(&ctx.cs) || !alive.load(Ordering::Relaxed) {
-                return (chan_id, ChanExit::Stopped);
-            }
-            // 拨号成功交机器人记账：置 Idle、记 t1。
-            let _ = ctx.robot_tx.send(RobotMsg::DialOk { chan_id, t1_ms });
-            (log)(&format!("[通道] 通道#{chan_id} {} ✅h1 {endpoint}", ctx.label));
-            Some(s)
-        }
+    let t1 = Instant::now();
+    let (dialed, endpoint) = match crate::robot::dial_h1(&host_of(&base_url), log).await {
+        Ok(x) => x,
+        Err(e) => return (chan_id, ChanExit::DialFailed(format!("建连失败: {e}"))),
     };
+    if stopped(&ctx.cs) || !alive.load(Ordering::Relaxed) {
+        return (chan_id, ChanExit::Stopped);
+    }
+    let s = match upstream::h1_connect(dialed).await {
+        Ok(s) => s,
+        Err(e) => return (chan_id, ChanExit::DialFailed(format!("h1 握手失败: {e}"))),
+    };
+    let t1_ms = t1.elapsed().as_millis() as u64;
+    if stopped(&ctx.cs) || !alive.load(Ordering::Relaxed) {
+        return (chan_id, ChanExit::Stopped);
+    }
+    // 拨号成功交机器人记账：置 Idle、记 t1（首条通道带端点更新面板名/建连日志）；片的交付由机器人在收到就绪后进行。
+    let _ = ctx
+        .robot_tx
+        .send(RobotMsg::DialOk { chan_id, t1_ms, endpoint: endpoint.clone() });
+    (log)(&format!("[通道] 通道#{chan_id} {} ✅h1 {endpoint}", ctx.label));
+    let mut conn = Some(s);
     let mut url = base_url;
     loop {
         let (span, probe) = match rx.recv().await {

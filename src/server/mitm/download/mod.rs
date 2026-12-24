@@ -285,8 +285,12 @@ pub(crate) enum RobotMsg {
         new_end: u64,
         reply: tokio::sync::oneshot::Sender<Option<Span>>,
     },
-    /// 通道→机器人记账：拨号成功，置 Idle、记 t1。
-    DialOk { chan_id: u64, t1_ms: u64 },
+    /// 通道→机器人记账：拨号成功，置 Idle、记 t1；带建连端点（首条通道就绪时据此更新面板名/建连日志）。
+    DialOk {
+        chan_id: u64,
+        t1_ms: u64,
+        endpoint: String,
+    },
     /// 通道→机器人记账：领片（置 Busy、重置本片计时）；续传校正在途时重发一条。
     SpanStart { chan_id: u64, in_flight: u64 },
     /// 通道→机器人记账：每帧到货（done/recent 窗口/通道累计/首帧时刻/坏连接清零/探路胜者仲裁）。
@@ -986,7 +990,20 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
         let save_dir = path.to_string();
         let robot_tx = robot_txs[si].clone();
         handles.push(tokio::spawn(async move {
-            worker::source_worker(label, kind, save_dir, rx, bell, cs, probe, robot_tx, log).await;
+            // 探路片是主流程开局定的任务（不走派发器）：随来源线程显式下发，机器人转交第 0 条通道。
+            worker::source_worker(
+                label,
+                kind,
+                save_dir,
+                rx,
+                bell,
+                cs,
+                probe,
+                robot_tx,
+                log,
+                (0, probe::PROBE_LEN),
+            )
+            .await;
         }));
     }
     // 声明在前、析构在后：先让 WorkerGuard 掐掉来源线程，再封存缓存、删临时文件夹。

@@ -1,10 +1,10 @@
-//! 来源机器人（每来源一个协调线程）：拨号探路、按响应头分流（206 分段 / 200 流式）、经营本来源全部通道子任务——
+//! 来源机器人（每来源一个协调线程）：不拨号——建第 0 条空闲通道子任务（子任务自拨号），就绪（DialOk）后交付主流程
+//! 开局给的探路片（先建后给），经营本来源全部通道子任务——
 //! 收主流程派发器指令（新建通道 / 转发给已有通道 / 切尾）与通道子任务的记账消息（拨号成功/领片/帧到货/片完）统一记账，
 //! 收通道子任务退出并统一收口。RobotState 线程私有无锁（唯一写者就是本 select 循环），被问才给快照，不自派发不自加速。
 //! 主流程（派发器/加速器/对账/收尾）在 mod.rs 的 run()；起步片不再由机器人自领——分片就绪后由派发器按 ECT 派（含给没通道的来源新建通道）。
 
 use super::*;
-use crate::server::upstream::{self};
 // BodyExt 仅测试经 use super::* 复用（map_err 于 Empty 体）；release 生产路径不碰，避免警告。
 #[cfg(test)]
 use http_body_util::BodyExt;
@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use channel::{channel_task, ChanExit, ChanState, ChanStat};
-use crate::robot::dial_h1;
 
 /// 来源速度的计时窗口：最近这么多秒内的到货字节 ÷ 计时跨度。
 const SPEED_WINDOW: Duration = Duration::from_secs(2);
@@ -228,7 +227,7 @@ fn retire_source(s: &mut RobotState) {
     s.chans.clear();
 }
 
-/// 来源协调线程：拨号建连后把连接交给第 0 条通道子任务并发探路片，自己只管本来源：
+/// 来源协调线程：不拨号——建第 0 条空闲通道子任务（子任务自拨号），就绪（DialOk）后交付主流程开局给的探路片，自己只管本来源：
 /// 收派发器通知（新建通道 / 转发给已有通道 / 切尾）、收通道子任务的记账与退出消息、失败时统一收口。
 pub(super) async fn source_worker(
     label0: String,
@@ -240,6 +239,7 @@ pub(super) async fn source_worker(
     probe: Arc<Mutex<ProbeState>>,
     robot_tx: tokio::sync::mpsc::UnboundedSender<RobotMsg>,
     log: LogFn,
+    probe_span: Span,
 ) {
     // 退出即销活 + 面板移除：无论哪条路径 return，都减全局计数、把本来源从面板彻底删掉。
     struct AliveGuard(Arc<CancelState>, String);
@@ -269,71 +269,31 @@ pub(super) async fn source_worker(
     };
     s.base_url = kind.initial_url();
 
-    let original_url = kind.initial_url();
-    let url = original_url.clone();
-    let host = host_of(&url);
-    let t1 = Instant::now();
-    let (conn, endpoint) = match dial_h1(&host, &log).await {
-        Ok((d, ep)) => (d, ep),
-        Err(e) => {
-            (log)(&format!("[建连] {label0} ❌ {e}"));
-            return;
-        }
-    };
-    let t1_ms = t1.elapsed().as_millis() as u64;
-    (log)(&format!("[建连] {label0} ✅h1 {endpoint}"));
-    let label = if label0 == "直连" {
-        format!("直连 {endpoint}")
-    } else {
-        label0
-    };
-    // 建连连接升级为可复用 h1 句柄，直接交给第 0 条通道子任务跑探路片。
-    let conn = match upstream::h1_connect(conn).await {
-        Ok(s) => Some(s),
-        Err(e) => {
-            (log)(&format!("[建连] {label} ❌ {e}"));
-            return;
-        }
-    };
-    if cs.streaming.load(Ordering::Relaxed) {
-        return; // 别的来源已切流式：本线程自毁
-    }
-    let chan_id = CHAN_SEQ.fetch_add(1, Ordering::Relaxed);
-    s.label = label.clone();
-    s.t1_ms = t1_ms;
-    // 探路片记进名单：它是 [0, 512K) 这段区间的负责人（探路片不进 want 账，只占名单）。
-    // 主循环在胜者一产生就切片，对账要能看到这段有人负责。
-    let (cur_end, alive) = register_chan(
-        &mut s,
-        chan_id,
-        ChanState::Idle,
-        0,
-        vec![(0, super::probe::PROBE_LEN)],
-        0,
-    );
+    // 不拨号：直接建第 0 条空闲通道子任务（子任务自拨号）。探路片先记进名单：它是 [0, 512K)
+    // 这段区间的负责人（探路片不进 want 账，只占名单），主循环在胜者一产生就切片，对账要能看到这段有人负责。
+    let chan0 = CHAN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (cur_end, alive) = register_chan(&mut s, chan0, ChanState::Dial, 0, vec![probe_span], 0);
 
-    // 本来源机器人持有全部通道子任务与其任务发送口；建连连接直接交给第 0 条通道。
+    // 本来源机器人持有全部通道子任务与其任务发送口；建与给分离：此刻不发片，
+    // 通道拨好报就绪（DialOk）后才交付探路片。
     let mut js: tokio::task::JoinSet<(u64, ChanExit)> = tokio::task::JoinSet::new();
     let (tx0, rx0) = tokio::sync::mpsc::unbounded_channel::<(Span, bool)>();
     let mut channels: Vec<(u64, tokio::sync::mpsc::UnboundedSender<(Span, bool)>)> =
-        vec![(chan_id, tx0.clone())];
-    let ctx = ChanCtx {
+        vec![(chan0, tx0.clone())];
+    let mut ctx = ChanCtx {
         cs: cs.clone(),
         probe: probe.clone(),
         robot_tx: robot_tx.clone(),
-        label: label.clone(),
+        label: label0.clone(),
         log: log.clone(),
         save_dir: save_dir.clone(),
     };
-    js.spawn(channel_task(chan_id, conn, url, rx0, cur_end, alive, ctx.clone()));
+    js.spawn(channel_task(chan0, s.base_url.clone(), rx0, cur_end, alive, ctx.clone()));
 
-    // 并行探路：探路片 [0, 512K) 直发第 0 通道（不进账），全源同时开跑；谁的首帧记账消息先到机器人处谁胜
-    // （单线程按到达顺序仲裁），败者通道自毁；胜者把 512KB 收满落 part(0)，探路收场后主循环按存活来源数切起步片。
-    if tx0.send(((0, super::probe::PROBE_LEN), true)).is_err() {
-        (log)(&format!("[来源] {label} 探路片发送失败, 来源下架"));
-        return;
-    }
-
+    let mut label = label0.clone();
+    // 建连日志只发一次（首条通道就绪时）；探路片只交付一次。
+    let mut connect_logged = false;
+    let mut probe_handed = false;
     // 起跑3s ok 的日志只发一次（就绪状态不再被任何逻辑读取，故用局部旗不用字段）。
     let mut ready_logged = false;
     enum SrcEv {
@@ -392,21 +352,16 @@ pub(super) async fn source_worker(
                                 register_chan(&mut s, new_id, ChanState::Dial, len, vec![m.span], len);
                             let (tx, crx) = tokio::sync::mpsc::unbounded_channel::<(Span, bool)>();
                             channels.push((new_id, tx.clone()));
+                            // 先建后给：只建空闲子任务（子任务自拨号），片等它报就绪（DialOk）再交付。
                             js.spawn(channel_task(
                                 new_id,
-                                None,
                                 s.base_url.clone(),
                                 crx,
                                 cur_end,
                                 alive,
                                 ctx.clone(),
                             ));
-                            if tx.send((m.span, false)).is_err() {
-                                // 通道已经没了：从名单划掉，这片没人负责了，主流程对账补上。
-                                drop_chan(&mut s, &mut channels, &cs, &bell, new_id);
-                            } else {
-                                (log)(&format!("[扩容] 通道#{new_id} {label} 拨号中"));
-                            }
+                            (log)(&format!("[扩容] 通道#{new_id} {label} 拨号中"));
                         }
                     }
                     DispatchTarget::Channel(chan_id) => {
@@ -449,10 +404,47 @@ pub(super) async fn source_worker(
                 }
                 bell.notify_one();
             }
-            SrcEv::Msg(RobotMsg::DialOk { chan_id, t1_ms }) => {
+            SrcEv::Msg(RobotMsg::DialOk { chan_id, t1_ms, endpoint }) => {
                 s.t1_ms = t1_ms;
                 if let Some(c) = chan_mut(&mut s, chan_id) {
                     c.state = ChanState::Idle;
+                }
+                // 建连日志 + 面板名带端点：每来源一次（首条通道就绪时）。
+                if !connect_logged {
+                    connect_logged = true;
+                    if label0 == "直连" {
+                        label = format!("直连 {endpoint}");
+                        s.label = label.clone();
+                        ctx.label = label.clone();
+                    }
+                    (log)(&format!("[建连] {label0} ✅h1 {endpoint}"));
+                }
+                // 先建后给：通道就绪才交付名下首片；第 0 通道交付的是主流程开局给的探路片。
+                let is_probe = chan_id == chan0 && !probe_handed;
+                if is_probe {
+                    probe_handed = true;
+                }
+                let sender = channels
+                    .iter()
+                    .find(|(id, _)| *id == chan_id)
+                    .map(|(_, tx)| tx.clone());
+                let span = chan_mut(&mut s, chan_id).and_then(|c| c.spans.first().copied());
+                match (sender, span) {
+                    (Some(sender), Some(span)) => {
+                        if sender.send((span, is_probe)).is_err() {
+                            if is_probe {
+                                (log)(&format!("[来源] {label} 探路片发送失败, 来源下架"));
+                                channels.clear();
+                                retire_source(&mut s);
+                                note_orphan(&cs, &bell);
+                                js.abort_all();
+                                return;
+                            }
+                            // 通道已经没了：从名单划掉，这片没人负责了，主流程对账补上。
+                            drop_chan(&mut s, &mut channels, &cs, &bell, chan_id);
+                        }
+                    }
+                    _ => {} // 通道不在名单或名下无片：无可交付（通道即死的收口在 Exit 臂）
                 }
             }
             SrcEv::Msg(RobotMsg::SpanStart { chan_id, in_flight }) => {
@@ -532,7 +524,16 @@ pub(super) async fn source_worker(
             }
             SrcEv::Exit(Ok((chan_id, exit))) => match exit {
                 ChanExit::DialFailed(reason) => {
-                    // 新拨没成：从名单划掉这条通道、记一笔坏连接；它领的片从此没人负责，主流程对账会补上，这里不用交。
+                    if chan_id == chan0 {
+                        // 首条通道拨号失败 = 来源从未建连：整来源下架（拨号责任在通道子任务后，与旧"机器人拨号失败即下架"同义）。
+                        (log)(&format!("[建连] {label0} ❌ {reason}"));
+                        channels.clear();
+                        retire_source(&mut s);
+                        note_orphan(&cs, &bell);
+                        js.abort_all();
+                        return;
+                    }
+                    // 扩容新拨没成：从名单划掉这条通道、记一笔坏连接；它领的片从此没人负责，主流程对账会补上，这里不用交。
                     let n = chan_mut(&mut s, chan_id).map_or(0, |c| c.spans.len());
                     s.cool_until = Some(Instant::now() + COOL_MS);
                     drop_chan(&mut s, &mut channels, &cs, &bell, chan_id);

@@ -119,6 +119,13 @@ fn run() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
     }
+    // 下载通道服务：godl CLI 的专用口子（DLT1 行协议，仅绑 127.0.0.1），与代理同生命周期。
+    let dl_srv = Arc::new(server::dltun::DlTunnelServer {
+        log: log_fn.clone(),
+    });
+    if let Err(e) = server::dltun::start_dl_tunnel_with(&rt, dl_srv, config::DL_TUNNEL_PORT) {
+        log_fn(&format!("[DL隧道] 启动失败: {e}"));
+    }
     let t_proxy = t0.elapsed();
 
     // 启动打点：区分卡在路由表/CA/系统代理。
@@ -175,6 +182,7 @@ fn run() {
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);
+            server::dltun::stop_dl_tunnel(&rt);
         });
     });
     desktop::run(desktop::DesktopArgs {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::server::mitm::download::channel::{check_range_start, resolve_location, stream_to_file};
 use crate::server::mitm::download::{plan_spans_with_head, CancelState, DispatchState, Span};
+use crate::server::upstream;
 
 /// 冷却判定：静默超时/拨号失败后 report.cooling 生效，派发器跳过；到期/出货解封。
 #[test]
