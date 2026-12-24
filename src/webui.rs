@@ -110,19 +110,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         )
         .route("/api/show", axum::routing::post(api_show))
         .route(
-            "/api/download/pick-folder",
-            axum::routing::post(api_pick_folder),
-        )
-        .route(
-            "/api/download/open-folder",
-            axum::routing::post(api_open_folder),
-        )
-        .route("/api/download", axum::routing::post(api_download).get(api_download_status))
-        .route(
-            "/api/download/cancel",
-            axum::routing::post(api_download_cancel),
-        )
-        .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
         )
@@ -341,46 +328,6 @@ struct OnBody {
 }
 
 #[derive(Deserialize)]
-struct DownloadBody {
-    url: String,
-    path: String,
-}
-
-/// 启动下载：URL + 本地保存路径交给孤岛下载器。
-async fn api_download(
-    State(st): State<Arc<App>>,
-    axum::Json(body): axum::Json<DownloadBody>,
-) -> Response {
-    let url = body.url.trim().to_string();
-    let path = body.path.trim().to_string();
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return err_json("URL 须以 http(s):// 开头");
-    }
-    if path.is_empty() {
-        return err_json("请填写保存路径");
-    }
-    // 路径记忆：下次打开页面回填。
-    if let Err(e) = settings::set_download_path(path.clone()) {
-        return err_json(format!("保存路径记忆失败: {e}"));
-    }
-    match crate::server::mitm::download::start(url, path, st.log_fn(), false) {
-        Ok(()) => ok_json(),
-        Err(e) => err_json(e),
-    }
-}
-
-/// 中途取消当前下载。
-async fn api_download_cancel() -> Response {
-    crate::server::mitm::download::cancel();
-    ok_json()
-}
-
-/// 查下载进度。
-async fn api_download_status(State(_st): State<Arc<App>>) -> Response {
-    write_json(&crate::server::mitm::download::status())
-}
-
-#[derive(Deserialize)]
 struct WorkerMirrorsBody {
     /// 完整镜像注册表清单（settings 持久化，download 建链直查）。
     mirrors: Vec<crate::settings::WorkerMirror>,
@@ -475,68 +422,6 @@ async fn api_settings() -> Response {
 }
 
 /// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）；选完立即落盘记住，不必等点“开始下载”。
-async fn api_pick_folder() -> Response {
-    let picked = tokio::task::spawn_blocking(pick_folder_blocking)
-        .await
-        .ok()
-        .flatten();
-    match picked {
-        Some(path) => match settings::set_download_path(path.clone()) {
-            Ok(()) => write_json(&serde_json::json!({"ok": true, "path": path})),
-            Err(e) => err_json(e),
-        },
-        None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
-    }
-}
-
-#[derive(Deserialize)]
-struct OpenFolderBody {
-    path: String,
-}
-
-/// 用资源管理器打开保存文件夹。路径不存在直接报错，不替用户建目录。
-async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
-    let path = body.path.trim().to_string();
-    if path.is_empty() {
-        return err_json("请先填写保存文件夹");
-    }
-    if !std::path::Path::new(&path).is_dir() {
-        return err_json(format!("文件夹不存在: {path}"));
-    }
-    match std::process::Command::new("explorer").arg(&path).spawn() {
-        Ok(_) => ok_json(),
-        Err(e) => err_json(format!("打开失败: {e}")),
-    }
-}
-
-/// Windows 11 现代“选择文件夹”对话框（IFileOpenDialog + 只选文件夹）；取消返回 None。
-fn pick_folder_blocking() -> Option<String> {
-    use windows::core::w;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-    };
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let picked = (|| -> windows::core::Result<String> {
-            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
-            dlg.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?;
-            dlg.SetTitle(w!("选择下载保存文件夹"))?;
-            dlg.Show(Some(HWND::default()))?;
-            let item = dlg.GetResult()?;
-            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            Ok(String::from_utf16_lossy(name.as_wide()))
-        })();
-        if init.is_ok() {
-            CoUninitialize();
-        }
-        picked.ok()
-    }
-}
-
 async fn api_show() -> Response {
     // 界面已死的旧实例让位：回 ok:false 自退，新实例等锁接管。
     if crate::desktop::ui_dead() {

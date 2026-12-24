@@ -46,10 +46,6 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
-    /// 浏览器下载转交的弹窗：开窗并让页面切到下载页。
-    ShowDownload,
-    /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
-    HideWindow,
     RequestQuit,
 }
 
@@ -422,16 +418,6 @@ pub fn show_via_proxy() -> bool {
     proxy_send(AppEvent::ShowWindow)
 }
 
-/// 浏览器下载转交的弹窗：开托盘里的 GitPort 窗口并让页面切到下载页。
-pub fn show_download_via_proxy() -> bool {
-    proxy_send(AppEvent::ShowDownload)
-}
-
-/// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
-pub fn hide_via_proxy() -> bool {
-    proxy_send(AppEvent::HideWindow)
-}
-
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
@@ -749,21 +735,6 @@ pub fn run(args: DesktopArgs) -> ! {
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &url, &log);
                 }
-            }
-            Event::UserEvent(AppEvent::ShowDownload) => {
-                // 重开时带 #download 出生（无竞态）；已有窗口就地切 hash 并显式刷一次（上一帧可能是失败终态）。
-                let dl_url = format!("{url}#download");
-                if !show_window(&slot) {
-                    show_or_open(&slot, elwt, &dl_url, &log);
-                }
-                if let Some(wv) = slot.lock().unwrap().wv.as_ref() {
-                    let _ = wv.evaluate_script(
-                        "(function wait(){ if (window.route) { location.hash='#download'; refreshDownload(); } else { setTimeout(wait,100); } })()",
-                    );
-                }
-            }
-            Event::UserEvent(AppEvent::HideWindow) => {
-                hide_to_tray(&slot, &tray_hidden);
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
             Event::LoopDestroyed => {

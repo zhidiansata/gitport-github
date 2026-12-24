@@ -31,20 +31,21 @@ type appSettings struct {
 		Template string `json:"template"`
 		Invalid  bool   `json:"invalid"`
 	} `json:"workerMirrors"`
-	AccelThreads int `json:"accelThreads"`
+	AccelThreads int    `json:"accelThreads"`
+	DownloadPath string `json:"downloadPath"`
 }
 
-// loadSettings：读 settings.json（镜像 + 加速片数）；文件缺失 = 无镜像、加速 32。
-func loadSettings(path string) ([]workerMirrorT, int) {
+// loadSettings：读 settings.json（镜像 + 加速片数 + 默认下载目录）；文件缺失 = 无镜像、加速 32、无默认目录。
+func loadSettings(path string) ([]workerMirrorT, int, string) {
 	var mirrors []workerMirrorT
 	accel := 32
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return mirrors, accel
+		return mirrors, accel, ""
 	}
 	var s appSettings
 	if json.Unmarshal(raw, &s) != nil {
-		return mirrors, accel
+		return mirrors, accel, ""
 	}
 	for _, m := range s.WorkerMirrors {
 		on := true
@@ -56,7 +57,7 @@ func loadSettings(path string) ([]workerMirrorT, int) {
 	if s.AccelThreads > 0 {
 		accel = s.AccelThreads
 	}
-	return mirrors, accel
+	return mirrors, accel, s.DownloadPath
 }
 
 // exeDir：可执行文件所在目录（临时文件夹/默认配置位置）。
@@ -116,9 +117,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "用法: godl <URL> --out <目录> [--proxy 主程序通道地址] [--settings 路径] [--routes 路径] [--ui auto|tui|plain|json] [--log 文件] [--hold]")
 		os.Exit(2)
 	}
-	if outDir == "" {
-		outDir = "."
-	}
 	if settingsPath == "" {
 		settingsPath = filepath.Join(exeDir(), "settings.json")
 	}
@@ -126,7 +124,13 @@ func main() {
 		routesPath = filepath.Join(exeDir(), "routes.json")
 	}
 
-	mirrors, accel := loadSettings(settingsPath)
+	mirrors, accel, defaultOut := loadSettings(settingsPath)
+	if outDir == "" {
+		outDir = defaultOut
+	}
+	if outDir == "" {
+		outDir = "."
+	}
 	// content 名单只决定 TLS 的 SNI 分流；上游选 IP/竞速全在主程序侧。
 	content := loadContentList(routesPath)
 	if len(content.rules) == 0 {

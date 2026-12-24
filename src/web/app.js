@@ -16,7 +16,6 @@ let S = { running: false, mitm: false, port: 7810 };
 const titles = {
   overview: '概览',
   logs:     '日志',
-  download: '下载',
   mirrors:  '镜像',
   settings: '设置',
 };
@@ -45,7 +44,6 @@ async function copyText(t) {
 /* hash 路由 */
 function route() {
   if ((location.hash || '#overview') === '#mirrors') refreshSettings();
-  if ((location.hash || '#overview') === '#download') refreshDownload();
   const view = (location.hash || '#overview').slice(1);
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   const el = $('view-' + view);
@@ -180,116 +178,9 @@ async function postJSON(url, body) {
   return (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-GitPort-Request':'1'}, body: JSON.stringify(body || {})})).json();
 }
 
-/* 孤岛下载器 */
-let dlTimer = null;
-function fmtBytes(n) {
-  if (n < 1024) return n + 'B';
-  if (n < 1048576) return (n / 1024).toFixed(1) + 'KB';
-  if (n < 1073741824) return (n / 1048576).toFixed(1) + 'MB';
-  return (n / 1073741824).toFixed(2) + 'GB';
-}
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-async function refreshDownload() {
-  let s;
-  try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
-  const box = $('dlProgress');
-  dlButton(s && s.running);
-  // 轮询自管：running 即起，非 running 即停——按钮/弹窗/启动各路调用都通用。
-  if (!s || !s.running) {
-    if (s && (s.stage === '失败' || s.stage === '已取消')) {
-      // 失败/取消留着不藏——原因可见到下一次下载；终态不变，停轮询。
-      if (box) box.style.display = 'block';
-      renderDl(s);
-      clearInterval(dlTimer);
-      dlTimer = null;
-      return;
-    }
-    // 空闲/完成：消失即成功，面板隐藏、轮询停。
-    if (box) box.style.display = 'none';
-    clearInterval(dlTimer);
-    dlTimer = null;
-    return;
-  }
-  if (box) box.style.display = 'block';
-  if (s.url && !$('dlUrl').value) $('dlUrl').value = s.url; // 浏览器转交：地址自动回填
-  renderDl(s);
-  if (!dlTimer) dlTimer = setInterval(refreshDownload, 250);
-}
-
-/* 开始/取消同体按钮：运行中变红色「取消」，其余时候是绿色「开始下载」。 */
-function dlButton(running) {
-  const b = $('dlStart');
-  b.textContent = running ? '取消' : '开始下载';
-  b.classList.toggle('danger', running);
-  b.classList.toggle('primary', !running);
-}
-
-function renderDl(s) {
-  $('dlBar').style.width = (s.percent || 0) + '%';
-  $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
-  $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
-  $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)
-    + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
-  const chans = s.channels || [];
-  $('dlChannels').innerHTML = chans.map(c => {
-    // 失败来源已由后端从列表移除，这里剩下的：建连中 / 下载中 / 完成。一来源一行。
-    const state = c.reason || (c.alive ? '进行中' : '段完');
-    const want = c.want ? ' / ' + fmtBytes(c.want) : '';
-    const n = c.chan_count ? ' · ' + c.chan_count + ' 通道' : '';
-    const spd = c.speed ? ' · ' + fmtBytes(c.speed) + '/s' : '';
-    return '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + want
-      + n + spd + ' · ' + state + '</div>';
-  }).join('');
-}
-// 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
-$('dlPick').onclick = async () => {
-  const msg = $('dlMsg');
-  msg.textContent = '选择中…';
-  try {
-    const r = await postJSON('/api/download/pick-folder', {});
-    if (r.ok && r.path) { $('dlPath').value = r.path; msg.textContent = ''; }
-    else if (r.canceled) msg.textContent = '';
-    else msg.textContent = '选择失败';
-  } catch (e) { msg.textContent = '选择失败: ' + e; }
-};
-
-// 打开保存文件夹：用资源管理器打开当前填的路径。
-$('dlOpen').onclick = async () => {
-  const msg = $('dlMsg');
-  const path = $('dlPath').value.trim();
-  if (!path) { msg.textContent = '请先填写保存文件夹'; return; }
-  try {
-    const r = await postJSON('/api/download/open-folder', {path});
-    if (!r.ok) msg.textContent = r.error || '打开失败';
-    else msg.textContent = '';
-  } catch (e) { msg.textContent = '打开失败: ' + e; }
-};
-
-$('dlStart').onclick = async () => {
-  // 运行中同一颗按钮 = 取消。
-  if ($('dlStart').classList.contains('danger')) {
-    try { await postJSON('/api/download/cancel', {}); } catch (e) {}
-    refreshDownload();
-    return;
-  }
-  const url = $('dlUrl').value.trim();
-  const path = $('dlPath').value.trim();
-  const msg = $('dlMsg');
-  if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
-  msg.textContent = '启动中…';
-  const body = {url, path};
-  let r;
-  try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
-  if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
-  msg.textContent = '已启动';
-  refreshDownload(); // 轮询自管：running 即起，非 running 即停
-};
-
-/* URL 框悬停 ×：一键清空并聚焦，方便贴下一条。 */
-$('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
-
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
   if (!r.ok) alert('操作失败: ' + (r.error || ''));
@@ -303,13 +194,9 @@ function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
-  if ($('swDlPopup')) $('swDlPopup').checked = s.downloadPopup !== false; // 旧版无此键时维持缺省(开)
-  if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
-  // 下载区回填上次的保存目录。
-  if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表 */
@@ -327,8 +214,6 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
-if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
-if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 
 /* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */
 let MIRRORS = [];
@@ -440,7 +325,7 @@ async function runProbe(btn) {
 $('probeBtn').onclick = () => runProbe($('probeBtn'));
 
 /* 启动 */
-route(); refreshStatus(); refreshLogs(); refreshSettings(); refreshDownload();
+route(); refreshStatus(); refreshLogs(); refreshSettings();
 // 页面在后台(挂托盘/切走)时完全停轮询 —— 后台零请求
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 2000);
 setInterval(() => { if (!document.hidden) refreshLogs(); }, 2000);

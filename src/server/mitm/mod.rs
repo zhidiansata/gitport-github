@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod cache;
  mod defuse;
-pub(crate) mod download;
 pub(crate) mod intent;
  mod mirror_discover;
  mod switchboard;

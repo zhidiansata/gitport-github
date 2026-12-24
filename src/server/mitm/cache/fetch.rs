@@ -1,6 +1,5 @@
 //! 分片拉取器：给一个 URL 还完整内容；128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并。
 //! 纯拉取不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
-use crate::server::mitm::download::cache::check_sequential;
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -492,6 +491,18 @@ async fn pull_range(
         }
     }
     Err(format!("段{a}-{b} 两拨皆败: {why}"))
+}
+
+/// 分片连续性校验：起点必须等于期望位置（缺口/重叠都报具体字节数）。
+fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
+    if start != expect {
+        return Err(format!(
+            "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {}, 重叠 {})",
+            start.saturating_sub(expect),
+            expect.saturating_sub(start)
+        ));
+    }
+    Ok(())
 }
 
 /// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err。

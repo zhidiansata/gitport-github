@@ -34,24 +34,17 @@ fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
 /// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
 enum Route {
     Telemetry,
-    DlHandoff,
     Cache,
     Shard,
     Direct,
 }
 
-/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；下载转交还要求 GET、无 Range、已配置下载目录，缓存还要求过缓存门，任一不满足落直连。
+/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；缓存/分片各要求过对应门，任一不满足落直连。
+/// 下载类（Intent::Download）不再由主程序接管，走直连交浏览器/CLI。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
     use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
         Some(Intent::Intercept) => Route::Telemetry,
-        Some(Intent::Download)
-            if req.method() == Method::GET
-                && !req.headers().contains_key("range")
-                && !crate::settings::download_path().is_empty() =>
-        {
-            Route::DlHandoff
-        }
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
         // 通用分片：过分片门即走（GET、无 Range），不查库存不落盘。
         Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => Route::Shard,
@@ -85,33 +78,6 @@ pub(super) async fn dispatch(
                 .body(empty_body())
                 .unwrap();
             Ok((resp, "telemetry"))
-        }
-        // 命中下载机构即由它负责到底：转交失败不落回缓存/直连。
-        Route::DlHandoff => {
-            let url = format!(
-                "https://{}{}",
-                host,
-                req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
-            );
-            let save_dir = crate::settings::download_path();
-            match crate::server::mitm::download::start(url.clone(), save_dir, log.clone(), true) {
-                Ok(()) => {
-                    (log)(&format!("[下载器] 浏览器下载转交: {url}"));
-                    if crate::settings::download_popup() {
-                        // 弹窗=唤起托盘里的 GitPort 窗口并切到下载页；浏览器侧保持静默(204)。
-                        crate::desktop::show_download_via_proxy();
-                    }
-                    let resp = hyper::Response::builder()
-                        .status(StatusCode::NO_CONTENT)
-                        .body(empty_body())
-                        .unwrap();
-                    Ok((resp, "dlhandoff"))
-                }
-                Err(e) => {
-                    (log)(&format!("[下载器] 转交失败({e}): {url}"));
-                    Err(mitm_unavailable(req, host, "下载器转交失败, 请重试。"))
-                }
-            }
         }
         // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
         Route::Cache => {

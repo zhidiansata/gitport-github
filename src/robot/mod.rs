@@ -268,12 +268,6 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     race_dial(host, |ip| async move { dial_one(&ip, false).await }).await
 }
 
-/// 内容域 h1 竞速（下载器直连腿用）：每条腿拨 TCP 后接着做无 SNI 的 h1 握手（表内直连配方 3b0bef8）。
-pub(crate) async fn race_h1(host: &str) -> Result<(Dialed, String), String> {
-    use hands::dial_ip_h1;
-    race_dial(host, |ip| async move { dial_ip_h1(&ip).await }).await
-}
-
 /* ---------- h2 通道诞生 ---------- */
 
 /// 通道诞生：h2 握手 + 交给池子看护任务；返回句柄（尚未入库）。
@@ -483,32 +477,6 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
-}
-
-/// h1.1 拨号统一入口（viewscreen 类单流域用）：内容域全候选并发竞速（每条腿无 SNI 的 h1 连接）；会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。
-/// 表外走 SNI=host 现成 h1 拨号；返回 (裸 TLS 连接, 端点描述)，hyper http1 握手交调用方（upstream::h1_connect）。
-pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
-    if route::is_content(host) {
-        // 内容域（如 release-assets）：候选并发拨，谁先通用谁；走串发每个死 IP 干等 1.5s 超时，且被 h2 池认领跳过候选（实测 4 个候选只试 1 个就判死）。
-        return race_h1(host).await;
-    }
-    if route::dial_targets(host).is_some() {
-        let (d, ip) = serial_dial_skip(
-            DialSkip {
-                host,
-                tls_handshake: true,
-                h1: true,
-            },
-            Some(log),
-        )
-        .await?;
-        Ok((d, ip))
-    } else {
-        let tls = hands::dial_host_h1(host)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((Dialed::Tls(tls), host.to_string()))
-    }
 }
 
 #[cfg(test)]
