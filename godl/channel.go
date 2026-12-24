@@ -255,7 +255,7 @@ func (m *meter) bent() bool {
 func channelTask(p chanParams) {
 	host := hostOf(p.baseURL)
 	t1 := time.Now()
-	// 建连 = DLT1 隧道 + TLS(ALPN h2) + h2 连接（无 SNI/SNI 按 content 名单分流）。
+	// 建连 = DLT1 隧道 + TLS(ALPN h2) + h2 连接（镜像带 SNI=host，GitHub 无 SNI）。
 	// 预建连接由首个请求直接使用（先建后给边界的"建"就是真建连）。
 	conn, endpoint, err := dialTunnel(p.env.svcAddr, host)
 	if err != nil {
@@ -268,7 +268,7 @@ func channelTask(p chanParams) {
 		return
 	}
 	sni := ""
-	if !p.env.isContent(host) {
+	if p.env.mirror {
 		sni = host
 	}
 	tlsC, err := utlsHandshake(conn, sni)
@@ -280,7 +280,7 @@ func channelTask(p chanParams) {
 	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms, endpoint: endpoint}
 	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2 %s", p.id, p.label, endpoint))
 
-	cc, err := newChanConn(tlsC, p.env.svcAddr, p.env.isContent)
+	cc, err := newChanConn(tlsC, p.env.svcAddr, p.env.mirror)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, err.Error()}}
 		return

@@ -21,7 +21,6 @@ type engine struct {
 	accelThreads int
 	agg          *Agg
 	svcAddr      string
-	isContent    func(string) bool
 	cs           *cancelState
 	probe        *probeState
 	bell         chan struct{}

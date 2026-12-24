@@ -1,6 +1,6 @@
 // 通道连接：向主程序的下载通道服务（DLT1 行协议）要一条裸 TCP 隧道，再在隧道上跑 utls TLS(ALPN h2) + h2。
 // 上游选 IP/竞速/防干扰拨号全部归主程序（它生产在跑的那套）；CLI 只负责 TLS——
-// 透传看不见 ClientHello，无 SNI 配方（内容域）/SNI=host（镜像）留在这一侧。
+// 透传看不见 ClientHello，SNI 只按来源决定：Cloudflare 镜像带 SNI=host，GitHub 全系不带 SNI。
 // 协议必须 h2：GitHub 边缘节点对无 SNI 连接只伺候 h2（h1 请求被直接断连，实测；
 // 主程序上游 require_alpn("h2") 同款），这也让跟跳换 host 变成同连接换流。
 // 主程序不在 = 拨隧道失败 = 来源下架，无回退（CLI 是主程序的附属）。
@@ -77,41 +77,23 @@ func dialTunnel(svcAddr, host string) (net.Conn, string, error) {
 	}
 }
 
-// dialFor：内容域无 SNI（干扰入口不存在，配方核心）、镜像 SNI=host——TLS 侧策略，
-// TCP 侧一律向主程序要隧道。
-func dialFor(svcAddr string, isContent bool, host string) (net.Conn, string, error) {
-	conn, endpoint, err := dialTunnel(svcAddr, host)
-	if err != nil {
-		return nil, "", err
-	}
-	sni := ""
-	if !isContent {
-		sni = host
-	}
-	tlsC, err := utlsHandshake(conn, sni)
-	if err != nil {
-		return nil, "", err
-	}
-	return tlsC, endpoint, nil
-}
-
 // chanConn：通道的 h2 连接（一条隧道一条 TLS，一条 TLS 一条 h2 连接，片请求在其上顺序跑流）。
 // pre 是通道建立时已建好的隧道+TLS 连接：首个请求直接用它（先建后给边界的"建"就是真建连）；
 // 跟跳换 host / 连接死亡时 dialLeg 重拨（新隧道新 h2 连接，旧连接关闭）。
 type chanConn struct {
-	cc          *http2.ClientConn
-	svcAddr     string
-	isContentOf func(string) bool
-	endpoint    string
+	cc       *http2.ClientConn
+	svcAddr  string
+	mirror   bool
+	endpoint string
 }
 
-func newChanConn(pre net.Conn, svcAddr string, isContentOf func(string) bool) (*chanConn, error) {
+func newChanConn(pre net.Conn, svcAddr string, mirror bool) (*chanConn, error) {
 	cc, err := (&http2.Transport{}).NewClientConn(pre)
 	if err != nil {
 		_ = pre.Close()
 		return nil, fmt.Errorf("h2 建连失败: %w", err)
 	}
-	return &chanConn{cc: cc, svcAddr: svcAddr, isContentOf: isContentOf}, nil
+	return &chanConn{cc: cc, svcAddr: svcAddr, mirror: mirror}, nil
 }
 
 // dialLeg：跟跳换 host / 重拨——新隧道 + 新 TLS + 新 h2 连接，旧连接关闭。
@@ -122,7 +104,7 @@ func (c *chanConn) dialLeg(host string) error {
 		return err
 	}
 	sni := ""
-	if !c.isContentOf(host) {
+	if c.mirror {
 		sni = host
 	}
 	tlsC, err := utlsHandshake(conn, sni)

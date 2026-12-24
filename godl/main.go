@@ -1,6 +1,6 @@
 // godl：独立多来源下载 CLI（Go 版 gitport 下载器）。
 // 走主程序 7820 的 DLT1 裸 TCP 隧道（选 IP/竞速全在主程序侧），隧道上跑 utls TLS(ALPN h2) + h2；
-// 读 settings.json（镜像源 + 加速片数）与 routes.json（只取 content 名单做 SNI 分流），
+// 只读 settings.json（镜像源 + 加速片数 + 默认下载目录），镜像带 SNI、GitHub 全系无 SNI；
 // 多通道分段并发：探路 → 切片 → ECT 派发 → 加速器切尾 → 对账 → 绝对位置落盘 → 收尾。
 package main
 
@@ -75,7 +75,7 @@ func exeDir() string {
 func reorderArgs(argv []string) []string {
 	valueFlags := map[string]bool{
 		"-out": true, "--out": true, "-settings": true, "--settings": true,
-		"-routes": true, "--routes": true, "-ui": true, "--ui": true,
+		"-ui": true, "--ui": true,
 		"-log": true, "--log": true,
 	}
 	var flags, positional []string
@@ -101,11 +101,10 @@ func reorderArgs(argv []string) []string {
 }
 
 func main() {
-	var outDir, routesPath, settingsPath, uiMode, logPath, proxyAddr string
+	var outDir, settingsPath, uiMode, logPath, proxyAddr string
 	var hold bool
-	flag.StringVar(&outDir, "out", "", "保存目录（默认当前目录）")
+	flag.StringVar(&outDir, "out", "", "保存目录（默认 settings.json 的 downloadPath，空则当前目录）")
 	flag.StringVar(&settingsPath, "settings", "", "settings.json 路径（默认 exe 同目录）")
-	flag.StringVar(&routesPath, "routes", "", "routes.json 路径（默认 exe 同目录；只取 content 名单做 SNI 分流）")
 	flag.StringVar(&proxyAddr, "proxy", "127.0.0.1:7820", "主程序下载通道服务地址（DLT1）")
 	flag.StringVar(&uiMode, "ui", "auto", "界面模式: auto|tui|plain|json")
 	flag.StringVar(&logPath, "log", "", "全量事件日志文件（追加）")
@@ -114,14 +113,11 @@ func main() {
 	flag.Parse()
 	url := flag.Arg(0)
 	if url == "" {
-		fmt.Fprintln(os.Stderr, "用法: godl <URL> --out <目录> [--proxy 主程序通道地址] [--settings 路径] [--routes 路径] [--ui auto|tui|plain|json] [--log 文件] [--hold]")
+		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--proxy 主程序通道地址] [--settings 路径] [--ui auto|tui|plain|json] [--log 文件] [--hold]")
 		os.Exit(2)
 	}
 	if settingsPath == "" {
 		settingsPath = filepath.Join(exeDir(), "settings.json")
-	}
-	if routesPath == "" {
-		routesPath = filepath.Join(exeDir(), "routes.json")
 	}
 
 	mirrors, accel, defaultOut := loadSettings(settingsPath)
@@ -130,11 +126,6 @@ func main() {
 	}
 	if outDir == "" {
 		outDir = "."
-	}
-	// content 名单只决定 TLS 的 SNI 分流；上游选 IP/竞速全在主程序侧。
-	content := loadContentList(routesPath)
-	if len(content.rules) == 0 {
-		fmt.Fprintf(os.Stderr, "[警告] routes.json content 名单不可用, 全部按镜像处理(SNI=host)\n")
 	}
 
 	agg := NewAgg()
@@ -153,11 +144,11 @@ func main() {
 	bell := make(chan struct{}, 1)
 	eng := &engine{
 		url: url, saveDir: outDir, accelThreads: accel,
-		agg: agg, svcAddr: proxyAddr, isContent: content.isContent,
+		agg: agg, svcAddr: proxyAddr,
 		cs: cs, probe: probe, bell: bell,
 	}
 	for _, s := range sources {
-		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, outDir, cs, probe, agg, proxyAddr, content.isContent, bell))
+		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, outDir, cs, probe, agg, proxyAddr, bell))
 	}
 	cancelFn := func() {
 		cs.cancel.Store(true)

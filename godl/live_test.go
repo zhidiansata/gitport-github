@@ -12,8 +12,7 @@ import (
 // 超时时 Go 会打印全部 goroutine 栈，直接暴露卡点。
 func TestLiveEngine(t *testing.T) {
 	agg := NewAgg()
-	mirrors, accel := loadSettings(`D:\Source_Code\Rust\gitport-github\dist\settings.json`)
-	content := loadContentList(`D:\Source_Code\Rust\gitport-github\dist\routes.json`)
+	mirrors, accel, _ := loadSettings(`D:\Source_Code\Rust\gitport-github\dist\settings.json`)
 	url := "https://raw.githubusercontent.com/octocat/Hello-World/master/README?token=1"
 	sources := collectSources(url, mirrors)
 	cs := &cancelState{}
@@ -22,11 +21,11 @@ func TestLiveEngine(t *testing.T) {
 	bell := make(chan struct{}, 1)
 	eng := &engine{
 		url: url, saveDir: t.TempDir(), accelThreads: accel,
-		agg: agg, svcAddr: "127.0.0.1:7820", isContent: content.isContent,
+		agg: agg, svcAddr: "127.0.0.1:7820",
 		cs: cs, probe: probe, bell: bell,
 	}
 	for _, s := range sources {
-		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, eng.saveDir, cs, probe, agg, "127.0.0.1:7820", content.isContent, bell))
+		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, eng.saveDir, cs, probe, agg, "127.0.0.1:7820", bell))
 	}
 	coreDone := make(chan error, 1)
 	go func() { coreDone <- eng.run() }()
