@@ -186,6 +186,9 @@ func (e *Engine) dispatchFree() bool {
 				if len(c.Spans) != 1 {
 					continue
 				}
+				if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
+					continue // 在途通道帧间隔超 P90 动态预算：疑似卡死，调度侧跳过
+				}
 				need = piece + c.InFlight
 			default:
 				continue
@@ -298,6 +301,9 @@ func (e *Engine) accelerator(nMax int) {
 			if c.State != chanBusy || c.Trace == nil || len(c.Spans) == 0 {
 				continue
 			}
+			if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
+				continue
+			}
 			if ms, ok := c.Trace.projectMS(c.InFlight, now); ok && ms < fastest {
 				fastest = ms
 			}
@@ -310,6 +316,9 @@ func (e *Engine) accelerator(nMax int) {
 		for _, c := range rep.Chans {
 			if c.State != chanBusy || c.Trace == nil || len(c.Spans) == 0 || now.Before(c.Cooldown) {
 				continue
+			}
+			if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
+				continue // 已卡死无需再切尾，交给传输层硬火警收场
 			}
 			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
 			if !ok || remainMS <= cutOverMS || fastest > remainMS {
@@ -418,6 +427,9 @@ func (e *Engine) accelerator(nMax int) {
 					need = length
 				case chanBusy:
 					if len(c.Spans) != 1 {
+						continue
+					}
+					if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
 						continue
 					}
 					need = length + c.InFlight + sim[c.ID]
