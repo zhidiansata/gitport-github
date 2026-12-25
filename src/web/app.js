@@ -197,6 +197,8 @@ function applySettings(s) {
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
   $('dlPath').value = s.downloadPath || '';
+  if ($('swDlPopup')) $('swDlPopup').checked = s.downloadPopup === true;
+  if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -217,6 +219,8 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
+if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
+if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {
   const path = $('dlPath').value.trim();
   try {

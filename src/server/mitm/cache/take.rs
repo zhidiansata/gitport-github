@@ -1,7 +1,6 @@
 //! 取：缓存主流程，对外唯一入口；进来的请求都已过总机缓存门与行路径限定。
-//! URL 表内行先查库存命中（过期当场唤起续期/删除），未命中按行拉法叫存；表外媒体只拉不存；None = 缓存不管，总机走直连。
+//! 只服务资产与首页快照：命中即交回（首页过期删除），未命中按行拉法叫存；图片/媒体在 routes.json 归 shard，不进这里；None = 缓存不管，总机走直连。
 
-use super::fetch;
 use super::store;
 use crate::server::mitm::UpstreamInfo;
 use crate::server::upstream::BoxBody;
@@ -26,36 +25,18 @@ pub(in crate::server::mitm) async fn get(
 > {
     // 清扫按需唤起：距上次超 10 分钟才真跑一轮（见 manage.rs）。
     super::manage::sweep_if_due(log);
-    // URL 表：按 host 找行（行路径限定已在总机判过）；表在前、资格表在后，表内行优先于媒体后缀。
+    // URL 表：按 host 找行（行路径限定已在总机判过）。
     if let Some(kind) = store::kind(host, path) {
         let url = format!("https://{host}{path}");
-        // 表内行统一先查库存：旧版先交回顶上（不管新旧），过期再唤起对应处理。
+        // 表内行统一先查库存：旧版先交回顶上（不管新旧），首页过期删条目，资产刷新时间戳。
         if let Some((cached, ts)) = store::take(&url) {
-            // ts 来自索引表（不是文件 mtime）；过期判定同样读索引时间戳。
-            let expired = store::is_expired(host, ts, crate::util::now_ms());
             match kind {
                 store::Kind::Home => {
                     // 首页：索引时间戳超 7 天 = 过期 → 通知管删条目（下次随请求存新），旧版交回。
-                    if expired {
+                    if store::is_expired(ts, crate::util::now_ms()) {
                         store::remove(&url, "github.com");
                         (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
                     }
-                }
-                store::Kind::Content => {
-                    // 图库：过期 → 旧版交回 + 通知管问 GitHub（没失效刷新索引时间戳 / 失效覆盖 / 没了仅删）。
-                    if expired {
-                        store::revalidate(
-                            &url,
-                            host,
-                            store::header_of(&cached.hdrs, "etag"),
-                            store::header_of(&cached.hdrs, "last-modified"),
-                            log,
-                        );
-                    }
-                }
-                store::Kind::Media => {
-                    // githubassets 的 immutable 图片：命中即就地刷新索引时间戳（保鲜期重新起算），永不问 GitHub、永不删。
-                    super::index::touch(&url);
                 }
                 // 资产（Assets/Whole）：命中就地刷新索引时间戳（改内存、不写盘），供超量淘汰按最近使用排序。
                 super::store::Kind::Assets | super::store::Kind::Whole => {
@@ -87,16 +68,9 @@ pub(in crate::server::mitm) async fn get(
                     "direct",
                 ))
             }
-            store::Kind::Content | store::Kind::Media => {
-                store::serve_content(log, req, host, path).await
-            }
             store::Kind::Whole => store::serve_whole(log, host, path).await,
             store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });
-    }
-    // 内容资格表（表外媒体）：分片只拉不存，不登记、不落盘。
-    if crate::server::mitm::intent::is_media_suffix(path) {
-        return Some(fetch::deliver(log, req, host, path).await);
     }
     None
 }

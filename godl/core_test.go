@@ -198,16 +198,6 @@ func TestFileNameOf(t *testing.T) {
 	}
 }
 
-// hasToken：token/sig/expires 查询串 = 私有链接。
-func TestHasToken(t *testing.T) {
-	if !hasToken("https://x.com/f.zip?token=abc") || !hasToken("https://x.com/f.zip?X-Amz-Signature=1") {
-		t.Fatal("带凭据应判 true")
-	}
-	if hasToken("https://x.com/f.zip") || hasToken("https://x.com/f.zip?q=1") {
-		t.Fatal("无凭据应判 false")
-	}
-}
-
 // meter.recentRate：窗口首尾累计相减 ÷ 跨度；样本不足不预测。
 func TestMeterRecentRateIsWindowSlope(t *testing.T) {
 	now := time.Now()

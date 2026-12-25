@@ -2,14 +2,16 @@
 // 浏览器下载经主程序 --proxy-request <host> <path_and_query> 转交，本侧拼 URL；
 // 纯镜像模式：只读 settings.json（镜像源 + 加速片数 + 默认下载目录），
 // CLI 自己用 Go 标准 TLS + ALPN h2 直连镜像域名；
-// 总进度写 .cache/godl_status.json 给主程序 WebUI，明细日志写 .cache/godl.log；
+// 总进度每 250ms 推给主程序内存态（不落盘），明细日志只走 stdout（不落盘）；
 // 多通道分段并发：探路 → 切片 → ECT 派发 → 加速器切尾 → 对账 → 绝对位置落盘 → 收尾。
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -79,21 +81,28 @@ type dlStatus struct {
 	Stage    string `json:"stage"`
 	Error    string `json:"error,omitempty"`
 	Finished bool   `json:"finished"`
-	Updated  int64  `json:"updated"`
+	Handoff  bool   `json:"handoff"`
 }
 
-// writeStatus：原子替换状态文件（WebUI 读到的一定是完整一帧）。
-func writeStatus(path string, st dlStatus) {
-	st.Updated = time.Now().UnixMilli()
+var statusHTTP = &http.Client{Timeout: 1 * time.Second}
+
+// postStatus：把总进度快照推给主程序内存态（不落盘）；主程序没开或推送失败静默忽略，不影响下载。
+func postStatus(endpoint string, st dlStatus) {
 	b, err := json.Marshal(st)
 	if err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(b))
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, path)
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("x-gitport-request", "1")
+	resp, err := statusHTTP.Do(req)
+	if err != nil {
+		return
+	}
+	_ = resp.Body.Close()
 }
 
 // reorderArgs：把 flag 类参数提到位置参数前面——URL 放首位是主用法，
@@ -102,8 +111,7 @@ func writeStatus(path string, st dlStatus) {
 func reorderArgs(argv []string) []string {
 	valueFlags := map[string]bool{
 		"-out": true, "--out": true, "-settings": true, "--settings": true,
-		"-ui": true, "--ui": true,
-		"-log": true, "--log": true,
+		"-ui": true, "--ui": true, "-status-url": true, "--status-url": true,
 	}
 	var flags, positional []string
 	for i := 0; i < len(argv); i++ {
@@ -128,12 +136,12 @@ func reorderArgs(argv []string) []string {
 }
 
 func main() {
-	var outDir, settingsPath, uiMode, logPath string
+	var outDir, settingsPath, uiMode, statusURL string
 	var proxyReq bool
 	flag.StringVar(&outDir, "out", "", "保存目录（默认 settings.json 的 downloadPath，空则当前目录）")
 	flag.StringVar(&settingsPath, "settings", "", "settings.json 路径（默认 exe 同目录）")
 	flag.StringVar(&uiMode, "ui", "plain", "输出模式: plain|json")
-	flag.StringVar(&logPath, "log", "", "全量事件日志文件（默认 exe 同目录 .cache/godl.log，追加）")
+	flag.StringVar(&statusURL, "status-url", "http://127.0.0.1:7811/api/download/status", "总进度上报地址（主程序内存态，不落盘）")
 	flag.BoolVar(&proxyReq, "proxy-request", false, "代理转交模式：位置参数为 <host> <path_and_query>，由本侧拼 URL")
 	os.Args = append([]string{os.Args[0]}, reorderArgs(os.Args[1:])...)
 	flag.Parse()
@@ -152,7 +160,7 @@ func main() {
 		url = flag.Arg(0)
 	}
 	if url == "" {
-		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--settings 路径] [--ui plain|json] [--log 文件]")
+		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--settings 路径] [--ui plain|json]")
 		os.Exit(2)
 	}
 	if settingsPath == "" {
@@ -166,18 +174,7 @@ func main() {
 		outDir = "."
 	}
 
-	cacheDir := filepath.Join(exeDir(), ".cache")
-	_ = os.MkdirAll(cacheDir, 0o755)
-	statusPath := filepath.Join(cacheDir, "godl_status.json")
-	if logPath == "" {
-		logPath = filepath.Join(cacheDir, "godl.log")
-	}
-
 	agg := NewAgg()
-	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-		defer f.Close()
-		agg.SetFileLog(func(text string) { fmt.Fprintln(f, text) })
-	}
 
 	// 来源收集：纯镜像，无可用镜像直接失败（不静默卡住）。
 	sources := collectSources(url, mirrors)
@@ -212,29 +209,29 @@ func main() {
 		cancelFn()
 	}()
 
-	// 总进度快照：每 250ms 写一次，结束后写终态再退出。
+	// 总进度快照：每 250ms 推给主程序内存态，结束后推终态再退出（全程不落盘）。
 	statusStop := make(chan struct{})
 	statusDone := make(chan struct{})
 	go func() {
 		defer close(statusDone)
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
-		for {
+		report := func() bool {
 			s := agg.Snapshot()
-			writeStatus(statusPath, dlStatus{
+			postStatus(statusURL, dlStatus{
 				Done: totalDone.Load(), Total: s.Total, SpeedBps: s.SpeedBps,
 				Stage: s.Stage, Error: s.Err, Finished: s.Finished,
+				Handoff: proxyReq,
 			})
-			if s.Finished {
+			return s.Finished
+		}
+		for {
+			if report() {
 				return
 			}
 			select {
 			case <-statusStop:
-				s = agg.Snapshot()
-				writeStatus(statusPath, dlStatus{
-					Done: totalDone.Load(), Total: s.Total, SpeedBps: s.SpeedBps,
-					Stage: s.Stage, Error: s.Err, Finished: s.Finished,
-				})
+				report()
 				return
 			case <-ticker.C:
 			}

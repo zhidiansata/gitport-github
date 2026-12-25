@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -75,21 +76,16 @@ type RobotReport struct {
 	Chans    []ChanReport
 }
 
-// sourceKind：来源身份（镜像前缀/模板 + 原始 URL，或直连）。
+// sourceKind：来源身份（镜像前缀/模板 + 原始 URL）。
 type sourceKind struct {
-	mirror   bool
 	prefix   string
 	template string
 	origURL  string
-	url      string
 }
 
 // initialURL：镜像拼 URL（模板支持 {mirror}/{url}/{url_noscheme}/{url_enc}，空模板前缀裸拼；
 // owner/repo 等仓库占位符 v1 不支持——下载镜像用不上）。
 func (k sourceKind) initialURL() string {
-	if !k.mirror {
-		return k.url
-	}
 	if k.template == "" {
 		return k.prefix + "/" + k.origURL
 	}
@@ -99,10 +95,10 @@ func (k sourceKind) initialURL() string {
 		if i := indexScheme(noscheme); i >= 0 {
 			noscheme = noscheme[i:]
 		}
-		s = replaceAll(s, "{url_enc}", urlEscape(k.origURL))
-		s = replaceAll(s, "{url_noscheme}", noscheme)
-		s = replaceAll(s, "{mirror}", k.prefix)
-		s = replaceAll(s, "{url}", k.origURL)
+		s = strings.ReplaceAll(s, "{url_enc}", urlEscape(k.origURL))
+		s = strings.ReplaceAll(s, "{url_noscheme}", noscheme)
+		s = strings.ReplaceAll(s, "{mirror}", k.prefix)
+		s = strings.ReplaceAll(s, "{url}", k.origURL)
 		return s
 	}
 	return fill(k.template)
@@ -110,50 +106,8 @@ func (k sourceKind) initialURL() string {
 
 func indexScheme(u string) int {
 	for _, p := range []string{"http://", "https://"} {
-		if len(u) > len(p) && equalFoldASCII(u[:len(p)], p) {
+		if len(u) > len(p) && strings.EqualFold(u[:len(p)], p) {
 			return len(p)
-		}
-	}
-	return -1
-}
-
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := 0; i < len(a); i++ {
-		ca, cb := a[i], b[i]
-		if 'A' <= ca && ca <= 'Z' {
-			ca += 32
-		}
-		if 'A' <= cb && cb <= 'Z' {
-			cb += 32
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
-}
-
-func replaceAll(s, old, new string) string {
-	for {
-		i := indexOf(s, old)
-		if i < 0 {
-			return s
-		}
-		s = s[:i] + new + s[i+len(old):]
-	}
-}
-
-func indexOf(s, sub string) int {
-	n := len(sub)
-	if n == 0 {
-		return 0
-	}
-	for i := 0; i+n <= len(s); i++ {
-		if s[i:i+n] == sub {
-			return i
 		}
 	}
 	return -1
@@ -299,9 +253,8 @@ type msgCutTail struct {
 }
 
 type msgDialOK struct {
-	chanID   uint64
-	t1ms     int64
-	endpoint string
+	chanID uint64
+	t1ms   int64
 }
 
 type msgSpanStart struct {
@@ -374,7 +327,6 @@ type chanEnv struct {
 type robot struct {
 	label0   string
 	baseURL  string
-	kind     sourceKind
 	env      *chanEnv
 	bell     chan struct{}
 	msgs     chan robotMsg
@@ -398,7 +350,6 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	r := &robot{
 		label0:  label0,
 		baseURL: kind.initialURL(),
-		kind:    kind,
 		bell:    bell,
 		msgs:    make(chan robotMsg, 4096),
 		results: make(chan chanResult, 256),
@@ -640,13 +591,10 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		if c := r.chanByID(m.chanID); c != nil {
 			c.State = chanIdle
 		}
-		// 建连日志 + 面板名带端点：每来源一次（首条通道就绪时）。
+		// 建连日志：每来源一次（首条通道就绪时）。
 		if !r.connectLogged {
 			r.connectLogged = true
-			if r.label0 == "直连" {
-				r.st.label = "直连 " + m.endpoint
-			}
-			r.agg.Event("建连", fmt.Sprintf("%s ✅h2 %s", r.label0, m.endpoint))
+			r.agg.Event("建连", fmt.Sprintf("%s ✅h2", r.label0))
 		}
 		// 先建后给：通道就绪才交付名下首片；第 0 通道交付的是主流程开局给的探路片。
 		isProbe := r.chan0Set && m.chanID == r.chan0 && !r.probeHanded

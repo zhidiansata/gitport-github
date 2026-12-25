@@ -79,6 +79,22 @@ fn index_rebuilds_from_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 旧图片索引迁移：载入时剔除 shelf=images 的旧行，资产行不受影响。
+#[test]
+fn legacy_images_rows_dropped_on_load() {
+    let (dir, _g) = own("legacy-images");
+    let asset = "https://x/keep.js";
+    let img = "https://avatars.githubusercontent.com/u/1";
+    let _ = store::put(asset, "github.githubassets.com", 200, &js_hdrs(), b"a");
+    super::super::index::put(img, "images", crate::util::stable_hash16(img), crate::util::now_ms());
+    index::flush_now();
+    index::init_test(&dir);
+    index::init(&dir, std::sync::Arc::new(|_| {}));
+    assert!(index::get(asset).is_some(), "资产行必须留住");
+    assert!(index::get(img).is_none(), "旧图片行必须剔除");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 超限淘汰：按索引时间戳删最旧，删文件同时删索引记录。
 #[test]
 fn eviction_deletes_oldest_and_index_record() {

@@ -20,7 +20,6 @@ type ChanView struct {
 	ID       uint64 `json:"id"`
 	State    string `json:"state"` // dial/idle/busy
 	InFlight uint64 `json:"in_flight"`
-	Done     uint64 `json:"done"`
 	Span     spanT  `json:"span"`
 }
 
@@ -70,7 +69,6 @@ type Agg struct {
 	nextSeq   int
 	finished  bool
 	err       string
-	fileLog   func(text string) // --log 全量事件落文件（可为 nil）
 }
 
 const eventRingCap = 300
@@ -82,26 +80,16 @@ func NewAgg() *Agg {
 	}
 }
 
-// SetFileLog：挂全量事件落文件。
-func (a *Agg) SetFileLog(f func(text string)) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.fileLog = f
-}
-
-// Event：记一条事件（标签风格沿用 Rust：[建连]/[探路]/[派发]/[加速器]/[对账]/[警报]/[收尾]）。
+// Event：记一条事件到内存环形缓冲（最多 eventRingCap 条，供 plain 模式增量打印；不落盘）。
+// 标签风格沿用 Rust：[建连]/[探路]/[派发]/[加速器]/[对账]/[警报]/[收尾]。
 func (a *Agg) Event(tag, text string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.nextSeq++
 	ev := Event{Seq: a.nextSeq, At: time.Now(), Tag: tag, Text: text}
 	a.events = append(a.events, ev)
 	if len(a.events) > eventRingCap {
 		a.events = a.events[len(a.events)-eventRingCap:]
-	}
-	fl := a.fileLog
-	a.mu.Unlock()
-	if fl != nil {
-		fl(ev.At.Format("15:04:05 ") + "[" + tag + "] " + text)
 	}
 }
 
@@ -116,13 +104,6 @@ func (a *Agg) EventsSince(seq int) []Event {
 		}
 	}
 	return out
-}
-
-// LastSeq：当前事件序号。
-func (a *Agg) LastSeq() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.nextSeq
 }
 
 // UpsertSource：来源登记/更新（按 key 找到则覆盖，否则追加；order 保持首现顺序）。

@@ -50,8 +50,6 @@ fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
-    /// h1 腿（download 专用）：表内无SNI + ALPN 只报 http/1.1（3b0bef8 配方），不选 ECH。
-    pub h1: bool,
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -85,12 +83,11 @@ fn brief_err(msg: &str) -> String {
 }
 
 /// 串发腿共用段：认领（仅 TLS/池腿；被别的 host 占着返回 None）→ 计时拨号 → 放认领。
-/// 拨法：h1 走无SNI 配方（不选 ECH），TLS 腿带 ech 走双信封否则普通握手；日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
+/// 拨法：TLS 腿带 ech 走双信封否则普通握手；日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
 async fn try_leg(
     ip: &str,
     host: &str,
     tls_handshake: bool,
-    h1: bool,
     ech: Option<&str>,
 ) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
     use hands::{claim_dial, dial_one, dial_one_ech, release_dial};
@@ -100,13 +97,9 @@ async fn try_leg(
         return None;
     }
     let t0 = Instant::now();
-    let result = if h1 {
-        hands::dial_ip_h1(ip).await
-    } else {
-        match (tls_handshake, ech) {
-            (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
-            _ => dial_one(ip, tls_handshake).await,
-        }
+    let result = match (tls_handshake, ech) {
+        (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
+        _ => dial_one(ip, tls_handshake).await,
     };
     if claim {
         release_dial(ip);
@@ -124,7 +117,6 @@ pub async fn serial_dial_skip(
     let DialSkip {
         host,
         tls_handshake,
-        h1,
     } = req;
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
@@ -136,7 +128,7 @@ pub async fn serial_dial_skip(
     // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表；游标只存 IP 不带 ech 配置走普通拨号，失败作废后第二段带完整信息重试 ——
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
-            if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, h1, None).await {
+            if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, None).await {
                 match result {
                     Ok(conn) => {
                         return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
@@ -170,8 +162,8 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for &ci in order.iter() {
         let p = &circle[ci];
-        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。h1 腿走无SNI 配方，不选 ECH。
-        let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, h1, p.ech.as_deref()).await
+        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
+        let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, p.ech.as_deref()).await
         else {
             continue;
         };
@@ -324,7 +316,6 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         DialSkip {
             host,
             tls_handshake: true,
-            h1: false,
         },
         Some(log),
     )

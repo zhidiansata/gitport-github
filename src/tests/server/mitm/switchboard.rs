@@ -1,4 +1,4 @@
-﻿//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 资产后缀，其余全域。查询串先剥掉再匹配。
+﻿//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 与 githubassets 资产后缀；图片域归分片。查询串先剥掉再匹配。
 
 use crate::server::mitm::switchboard::{cache_row_open, shard_gate_open};
 use http::{HeaderMap, Method};
@@ -73,12 +73,21 @@ fn viewscreen_row_limit_is_asset_suffix() {
     ));
 }
 
-/// 其余行全域（表里没有限定要求的 host 恒放行）。
+/// 图片域已归分片、不再进缓存行；githubassets 资产行仍按后缀进缓存。
 #[test]
-fn other_rows_are_domain_wide() {
+fn image_domains_are_shard_not_cache() {
+    use crate::server::mitm::intent::{intent_of, Intent};
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    assert!(cache_row_open("camo.githubusercontent.com", "/anything/noext"));
-    assert!(cache_row_open("raw.githubusercontent.com", "/o/r/main.c"));
+    assert!(!cache_row_open("camo.githubusercontent.com", "/anything/noext"));
+    assert_eq!(
+        intent_of("camo.githubusercontent.com", "/anything/noext"),
+        Some(Intent::Shard)
+    );
+    assert_eq!(
+        intent_of("raw.githubusercontent.com", "/o/r/main.c"),
+        Some(Intent::Shard)
+    );
     assert!(cache_row_open("github.githubassets.com", "/assets/x.js"));
+    assert!(!cache_row_open("github.githubassets.com", "/assets/x.png"));
 }

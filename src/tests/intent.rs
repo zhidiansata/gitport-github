@@ -1,6 +1,6 @@
 ﻿//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
 
-use super::{fixture_rows, install_fixture, install_rows, intent_of, is_media_suffix, Intent};
+use super::{fixture_rows, install_fixture, install_rows, intent_of, Intent};
 
 #[test]
 fn intercept_hits() {
@@ -33,10 +33,10 @@ fn download_hits() {
         intent_of("release-assets.githubusercontent.com", "/x"),
         Some(Intent::Download)
     );
-    // 图片 CDN 归缓存键，不是下载端点。
+    // 图片 CDN 归分片键，不是下载端点。
     assert_eq!(
         intent_of("user-images.githubusercontent.com", "/x.png"),
-        Some(Intent::Cache)
+        Some(Intent::Shard)
     );
 }
 
@@ -52,13 +52,20 @@ fn cache_hits() {
         intent_of("github.com", "/assets-cdn/worker/chunk-11852-7a9b.js"),
         Some(Intent::Cache)
     );
-    // 全域缓存行。
+    // githubassets 只缓存资产后缀，图片归 shard。
     assert_eq!(
-        intent_of("camo.githubusercontent.com", "/anything"),
+        intent_of("github.githubassets.com", "/assets/app.js"),
         Some(Intent::Cache)
     );
-    // viewscreen 不进代码默认表：运行行为由 routes.json 承载（资产走库存、页面/埋点直答）。
-    assert_eq!(intent_of("viewscreen.githubusercontent.com", "/static/a.mermaid.js"), None);
+    assert_eq!(
+        intent_of("github.githubassets.com", "/assets/mona.gif"),
+        Some(Intent::Shard)
+    );
+    // viewscreen 资产走库存，页面/埋点直答。
+    assert_eq!(
+        intent_of("viewscreen.githubusercontent.com", "/static/a.mermaid.js"),
+        Some(Intent::Cache)
+    );
     assert_eq!(intent_of("viewscreen.githubusercontent.com", "/markdown/mermaid"), None);
 }
 
@@ -76,11 +83,17 @@ fn query_stripped_before_match() {
 }
 
 #[test]
-fn media_suffix_dict() {
-    assert!(is_media_suffix("/a/b/c.png"));
-    assert!(is_media_suffix("/a/b/c.WEBP?token=x"));
-    assert!(!is_media_suffix("/a/b/c.js"));
-    assert!(!is_media_suffix("/a/b/noext"));
+fn shard_hits_github_images() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    install_fixture();
+    // 图片域全归分片，不进缓存库存（含无扩展名的 camo/头像）。
+    assert_eq!(intent_of("avatars.githubusercontent.com", "/u/1?s=40"), Some(Intent::Shard));
+    assert_eq!(intent_of("camo.githubusercontent.com", "/abcdef"), Some(Intent::Shard));
+    assert_eq!(intent_of("raw.githubusercontent.com", "/o/r/main/a.png"), Some(Intent::Shard));
+    assert_eq!(intent_of("user-images.githubusercontent.com", "/x.gif?token=1"), Some(Intent::Shard));
+    // 全站媒体后缀也归分片。
+    assert_eq!(intent_of("example.com", "/a/b/c.WEBP?token=x"), Some(Intent::Shard));
+    assert_eq!(intent_of("example.com", "/a/b/c.js"), None);
 }
 
 #[test]
@@ -107,8 +120,8 @@ fn shard_spares_pixiv_pages_and_github() {
     assert_eq!(intent_of("embed.pixiv.net", "/"), None);
     // 广告遥测仍归拦截键，没被分片表项抢走。
     assert_eq!(intent_of("ads.pixiv.net", "/any"), Some(Intent::Intercept));
-    // GitHub 图片仍归缓存键，不受新增分片键影响。
-    assert_eq!(intent_of("camo.githubusercontent.com", "/x.png"), Some(Intent::Cache));
+    // GitHub 图片归分片键，资产仍归缓存键。
+    assert_eq!(intent_of("camo.githubusercontent.com", "/x.png"), Some(Intent::Shard));
     assert_eq!(intent_of("github.githubassets.com", "/assets/x.js"), Some(Intent::Cache));
 }
 

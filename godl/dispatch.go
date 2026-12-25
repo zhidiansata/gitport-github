@@ -23,12 +23,11 @@ const (
 	mainTick       = 200 * time.Millisecond
 )
 
-// DispatchState：主流程调度态（待派队列/派发途中/切片就绪/上次切尾时刻）。
+// DispatchState：主流程调度态（待派队列/派发途中/切片就绪）。
 type DispatchState struct {
 	pending   []spanT // 队首 = 下标 0
 	inTransit []spanT
 	spansReady bool
-	lastCutAt time.Time
 }
 
 // cutSpans：均分切块——[start,end) 切 n 片等大（末片吸收尾差）、首尾相接。

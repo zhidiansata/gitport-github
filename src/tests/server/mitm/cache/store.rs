@@ -77,28 +77,20 @@ fn shelf_split_by_host_and_path() {
     assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js?v=1"), "assets/github");
     assert_eq!(shelf_of("github.com", "/"), "keep");
     assert_eq!(shelf_of("github.com", "/features"), "keep");
-    assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), "images");
-    // githubassets 的媒体后缀落 images（图库待遇），js 仍落 assets/githubassets。
-    assert_eq!(shelf_of("github.githubassets.com", "/assets/mona.gif"), "images");
-    assert_eq!(shelf_of("github.githubassets.com", "/assets/logo.svg?v=1"), "images");
+    // 图片/媒体不走库存，githubassets 全域只落 assets/githubassets（类型门会拒收非 js/css/font）。
     assert_eq!(shelf_of("github.githubassets.com", "/assets/app.js"), "assets/githubassets");
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/mona.gif"), "assets/githubassets");
+    assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), "keep");
 }
 
-/// githubassets 的图片按 Media 行：过类型门入库（gif 不再被拒）、命中即刷新时间戳、永不核对。
+/// 图片不再入库：即使直接调 put，githubassets 的 gif 也被资产类型门拒收。
 #[test]
-fn githubassets_media_is_immutable_in_gallery() {
+fn githubassets_gif_rejected_by_asset_gate() {
     let (dir, _g) = own_dir("gmedia");
     let gif = "https://github.githubassets.com/assets/mona-loading-default-c3c7aad1282f.gif";
     let gif_hdrs = vec![vec!["content-type".to_string(), "image/gif".to_string()]];
-    // 图片过门入库（旧的资产类型门会拒收 image/gif）。
-    let _ = put(gif, "github.githubassets.com", 200, &gif_hdrs, b"gif-body");
-    let (hit, _) = take(gif).expect("githubassets 的 gif 应入库命中");
-    assert_eq!(hit.body, &b"gif-body"[..]);
-
-    let kind_media = super::kind("github.githubassets.com", "/assets/mona.gif");
-    assert!(matches!(kind_media, Some(super::Kind::Media)), "图片必须走 Media 行（图库待遇、永不失效）");
-    let kind_js = super::kind("github.githubassets.com", "/assets/app.js");
-    assert!(matches!(kind_js, Some(super::Kind::Assets)), "js 仍走 Assets 分片行");
+    assert!(put(gif, "github.githubassets.com", 200, &gif_hdrs, b"gif-body").is_err());
+    assert!(take(gif).is_none(), "图片不得入库命中");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -132,7 +124,7 @@ fn collision_never_serves_wrong_url() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, &foreign).unwrap();
     // 索引登记 victim → 该文件名，取时才能走到键校验并自愈。
-    super::index::put(victim, "images", crate::util::stable_hash16(victim), crate::util::now_ms());
+    super::index::put(victim, "keep", crate::util::stable_hash16(victim), crate::util::now_ms());
     assert!(take(victim).is_none(), "键不符必须当 miss");
     assert!(!path.exists(), "坏条目应被删（自愈）");
     let _ = std::fs::remove_dir_all(&dir);
@@ -200,73 +192,33 @@ fn touch_refreshes_ts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 过期判定钉子：图库统一 24 小时、首页 7 天；时间戳读不到（0）保守按不过期。
+/// 过期判定钉子：首页 7 天；时间戳读不到（0）保守按不过期。
 #[test]
 fn ttl_boundaries() {
     let min = 60 * 1000u64;
     let day = 24 * 60 * min;
-    // 图库统一 24h。
-    assert!(!is_expired("avatars.githubusercontent.com", 1, 1 + 23 * 60 * min), "头像 23h 不过期");
-    assert!(is_expired("avatars.githubusercontent.com", 1, 1 + day + 1), "头像超 24h 过期");
-    assert!(is_expired("raw.githubusercontent.com", 1, 1 + day + 1), "raw 也统一 24h");
-    // 首页 7 天。
-    assert!(!is_expired("github.com", 1, 1 + 7 * day - min), "首页 7 天内不过期");
-    assert!(is_expired("github.com", 1, 1 + 7 * day + 1), "首页超 7 天过期");
-    assert!(!is_expired("avatars.githubusercontent.com", 0, u64::MAX), "无时间戳不过期");
+    assert!(!is_expired(1, 1 + 7 * day - min), "首页 7 天内不过期");
+    assert!(is_expired(1, 1 + 7 * day + 1), "首页超 7 天过期");
+    assert!(!is_expired(0, u64::MAX), "无时间戳不过期");
 }
 
-/// take 级时间戳钉子：命中返回条目文件 mtime 供调用方判过期；过期条目照样交旧（先顶上）。
+/// take 级时间戳钉子：命中返回索引时间戳供调用方判过期；过期条目照样交旧（先顶上）。
 #[test]
 fn take_returns_file_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");
-    let url = "https://avatars.githubusercontent.com/u/1?s=40&v=4";
+    let url = "https://github.com/";
     let name = crate::util::stable_hash16(url);
     let path = dir.join(&name);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&path, entry::encode(url, &js_hdrs(), b"img")).unwrap();
-    // 索引时间戳拨旧 25h（头像保鲜期 24h，已过期）。
-    let stale_ms = crate::util::now_ms().saturating_sub(25 * 3600 * 1000);
-    super::index::put(url, "images", name, stale_ms);
+    std::fs::write(&path, entry::encode(url, &html_hdrs(), b"<html></html>")).unwrap();
+    // 索引时间戳拨旧 8 天（首页保鲜期 7 天，已过期）。
+    let stale_ms = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
+    super::index::put(url, "keep", name, stale_ms);
     let (hit, ts) = take(url).expect("过期条目照样交旧（先顶上）");
-    assert_eq!(hit.body, &b"img"[..]);
+    assert_eq!(hit.body, &b"<html></html>"[..]);
     let ts_ms = ts as i64;
     assert!((ts_ms - stale_ms as i64).abs() < 5000, "返回的时间戳应等于索引时间戳");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-// 续期钉子
-
-/// 分类钉子：304 走续期、200 走覆盖、其余（404/403/500）回退整包重拉。
-#[test]
-fn probe_classification() {
-    use super::classify_probe;
-    use super::ProbeAction::*;
-    assert!(matches!(classify_probe(304), Revalidate), "304 必须走续期");
-    assert!(matches!(classify_probe(200), Replace), "200 必须走覆盖");
-    assert!(matches!(classify_probe(404), Fallback));
-    assert!(matches!(classify_probe(403), Fallback));
-    assert!(matches!(classify_probe(500), Fallback));
-}
-
-/// 凭证 → 条件头钉子：有 etag/last-modified 就带对应条件头；没凭证空表（那次问询即整包重拉）。
-#[test]
-fn revalidate_conds_builds() {
-    let empty = super::revalidate_conds(&None, &None);
-    assert!(empty.is_empty(), "没凭证必须回退整包重拉（空条件头）");
-    let both = super::revalidate_conds(
-        &Some("\"a1\"".to_string()),
-        &Some("Wed, 01 Jan 2026 00:00:00 GMT".to_string()),
-    );
-    assert_eq!(both.len(), 2);
-    assert_eq!(both[0], ("if-none-match".to_string(), "\"a1\"".to_string()));
-    assert_eq!(both[1].0, "if-modified-since");
-}
-
-/// 凭证提取钉子：头名大小写不敏感（条目头快照保留上游原始大小写）。
-#[test]
-fn header_of_case_insensitive() {
-    let hdrs = vec![vec!["ETag".to_string(), "\"x\"".to_string()]];
-    assert_eq!(super::header_of(&hdrs, "etag").as_deref(), Some("\"x\""));
 }
 
 /// 正文编码识别：四档压缩各归各位，其余（含 identity/bogus）当明文。

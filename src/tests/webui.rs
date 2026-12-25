@@ -18,6 +18,22 @@ fn local_host_and_origin_gate() {
 }
 
 #[test]
+fn hide_window_decision_only_for_browser_success_once() {
+    let ok = serde_json::json!({"handoff": true, "finished": true, "stage": "完成"});
+    assert!(should_hide_window(&ok, false, true), "浏览器转交成功完成且开关开应触发");
+    assert!(!should_hide_window(&ok, false, false), "开关关不触发");
+    assert!(!should_hide_window(&ok, true, true), "同一任务重复完成帧不重复触发");
+    let manual = serde_json::json!({"handoff": false, "finished": true, "stage": "完成"});
+    assert!(!should_hide_window(&manual, false, true), "网页手输不走收窗");
+    let running = serde_json::json!({"handoff": true, "finished": false, "stage": "下载中"});
+    assert!(!should_hide_window(&running, false, true), "未完成不触发");
+    let failed = serde_json::json!({"handoff": true, "finished": true, "stage": "失败", "error": "x"});
+    assert!(!should_hide_window(&failed, false, true), "失败不触发");
+    let cancelled = serde_json::json!({"handoff": true, "finished": true, "stage": "已取消"});
+    assert!(!should_hide_window(&cancelled, false, true), "取消不触发");
+}
+
+#[test]
 fn same_site_write_rules() {
     let mut h = HeaderMap::new();
     assert!(

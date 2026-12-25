@@ -1060,7 +1060,6 @@ dependencies = [
  "tokio-boring",
  "tokio-rustls",
  "tokio-util",
- "url",
  "windows",
  "winreg",
  "wry",

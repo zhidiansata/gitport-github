@@ -7,7 +7,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -20,6 +19,32 @@ pub struct App {
     pub ca: Option<Arc<Authority>>,
     pub dir: String, // exe 目录（CA 证书所在）
     pub version: &'static str,
+}
+
+/// 当前下载进度快照、接收时刻毫秒与是否已完成；启动新任务前会清空。
+struct DlStatus {
+    snap: serde_json::Value,
+    ts: u64,
+    finished: bool,
+}
+
+static DL_STATUS: std::sync::Mutex<Option<DlStatus>> = std::sync::Mutex::new(None);
+
+/// 拉起新下载前清空上一份进度状态，避免旧任务终态影响本次收窗判定。
+pub(crate) fn reset_download_status() {
+    *crate::util::lock(&DL_STATUS) = None;
+}
+
+/// 进度上报是否应触发自动收窗：浏览器转交、成功完成、开关开、且本次任务首次完成帧。
+fn should_hide_window(snap: &serde_json::Value, prev_finished: bool, hide_setting: bool) -> bool {
+    if !hide_setting || prev_finished {
+        return false;
+    }
+    let handoff = snap.get("handoff").and_then(|v| v.as_bool()).unwrap_or(false);
+    let finished = snap.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
+    let stage = snap.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+    let error = snap.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    handoff && finished && stage == "完成" && error.is_empty()
 }
 
 impl App {
@@ -98,12 +123,20 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_download_done_hide),
         )
         .route(
+            "/api/settings/downloadPopup",
+            axum::routing::post(api_download_popup),
+        )
+        .route(
             "/api/settings/downloadPath",
             axum::routing::post(api_download_path),
         )
         .route(
             "/api/download",
             axum::routing::post(api_download_start).get(api_download_status),
+        )
+        .route(
+            "/api/download/status",
+            axum::routing::post(api_download_status_report),
         )
         .route(
             "/api/download/pick-folder",
@@ -318,16 +351,7 @@ struct LogsQuery {
 async fn api_logs(State(st): State<Arc<App>>, Query(q): Query<LogsQuery>) -> Response {
     let after = q.after.unwrap_or(0);
     let (raw, latest) = st.logs.since(after);
-    let logs: Vec<[serde_json::Value; 2]> = raw
-        .into_iter()
-        .map(|(seq, line)| {
-            [
-                serde_json::Value::from(seq),
-                serde_json::Value::String(line),
-            ]
-        })
-        .collect();
-    write_json(&serde_json::json!({ "logs": logs, "latest": latest }))
+    write_json(&serde_json::json!({ "logs": raw, "latest": latest }))
 }
 
 async fn api_logs_clear(State(st): State<Arc<App>>) -> Response {
@@ -530,6 +554,11 @@ async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Respons
     on_flag_response(settings::set_download_done_hide_window(body.on))
 }
 
+/// 下载页「显示 cmd 日志窗口」开关：开=拉起 CLI 时弹控制台看滚动日志，关=隐藏窗口。
+async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_popup(body.on))
+}
+
 /// 设置页改默认下载目录（godl CLI 转交时读 settings.json 的 downloadPath）。
 #[derive(Deserialize)]
 struct DownloadPathBody {
@@ -554,48 +583,42 @@ async fn api_download_start(axum::Json(body): axum::Json<DownloadStartBody>) -> 
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return err_json("URL 须以 http(s):// 开头");
     }
-    let cli = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("godl.exe")))
-    {
-        Some(p) if p.is_file() => p,
-        _ => return err_json("找不到 godl.exe, 请确认与主程序同目录"),
-    };
-    match std::process::Command::new(cli)
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台下载不弹黑框
-        .arg(url)
-        .spawn()
-    {
-        Ok(_) => ok_json(),
-        Err(e) => err_json(format!("拉起下载 CLI 失败: {e}")),
+    match crate::server::launch_godl(&[url]) {
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
     }
 }
 
-/// 读 CLI 写的一行总进度快照（.cache/godl_status.json）；文件缺失或终态超过 15s = 空闲。
-async fn api_download_status(State(st): State<Arc<App>>) -> Response {
-    let path = std::path::Path::new(&st.dir)
-        .join(".cache")
-        .join("godl_status.json");
-    let raw = match std::fs::read_to_string(path) {
-        Ok(r) => r,
-        Err(_) => return write_json(&serde_json::json!({"running": false})),
+/// CLI 上报总进度快照：只写进程内存，不落盘；浏览器转交成功完成且开关开时触发收窗。
+async fn api_download_status_report(axum::Json(body): axum::Json<serde_json::Value>) -> Response {
+    let finished = body.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
+    let hide = {
+        let mut g = crate::util::lock(&DL_STATUS);
+        let prev_finished = g.as_ref().is_some_and(|s| s.finished);
+        let hide = should_hide_window(&body, prev_finished, settings::download_done_hide_window());
+        *g = Some(DlStatus {
+            snap: body,
+            ts: crate::util::now_ms(),
+            finished,
+        });
+        hide
     };
-    let v: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return write_json(&serde_json::json!({"running": false})),
+    if hide {
+        crate::desktop::hide_via_proxy();
+    }
+    ok_json()
+}
+
+/// 读内存中的总进度快照；无上报或终态超过 15s = 空闲。
+async fn api_download_status() -> Response {
+    let snap = crate::util::lock(&DL_STATUS)
+        .as_ref()
+        .map(|s| (s.snap.clone(), s.ts, s.finished));
+    let Some((mut v, ts, finished)) = snap else {
+        return write_json(&serde_json::json!({"running": false}));
     };
-    let stale = v
-        .get("updated")
-        .and_then(|u| u.as_i64())
-        .map(|u| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            now - u > 15_000
-        })
-        .unwrap_or(false);
-    if stale && v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
+    v["updated"] = serde_json::json!(ts);
+    if finished && crate::util::now_ms().saturating_sub(ts) > 15_000 {
         return write_json(&serde_json::json!({"running": false}));
     }
     write_json(&v)

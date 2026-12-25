@@ -105,7 +105,6 @@ type probeState struct {
 	headLen   uint64
 	streamDone  bool
 	streamError string
-	streamWritten uint64
 }
 
 // claimWin：首帧仲裁——没人登记过就登记并返回 true。
@@ -255,9 +254,9 @@ func (m *meter) bent() bool {
 func channelTask(p chanParams) {
 	host := hostOf(p.baseURL)
 	t1 := time.Now()
-	// 建连 = Named Pipe 向主程序申请已握手的明文 h2 通道（SNI/ALPN 全在主程序侧）。
+	// 建连 = Go 标准 TLS + ALPN h2 直连镜像域名（CLI 自己拨号）。
 	// 预建连接由首个请求直接使用（先建后给边界的"建"就是真建连）。
-	conn, endpoint, err := dialTunnel(host)
+	conn, err := dialTunnel(host)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, fmt.Sprintf("建连失败: %v", err)}}
 		return
@@ -268,15 +267,14 @@ func channelTask(p chanParams) {
 		return
 	}
 	t1ms := time.Since(t1).Milliseconds()
-	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms, endpoint: endpoint}
-	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2 %s", p.id, p.label, endpoint))
+	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms}
+	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2", p.id, p.label))
 
 	cc, err := newChanConn(conn)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, err.Error()}}
 		return
 	}
-	cc.endpoint = endpoint
 	defer cc.close()
 
 	curURL := p.baseURL
@@ -448,14 +446,12 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 				p.env.probe.mu.Unlock()
 				return -1, nil
 			}
-			outcome := streamToFile(p, spanCtx, streamBody, head, total, name)
+			outcome := streamToFile(p, streamBody, head, total, name)
 			resp.Body.Close()
 			p.env.probe.mu.Lock()
 			p.env.probe.streamDone = true
 			if outcome.err != nil {
 				p.env.probe.streamError = outcome.err.Error()
-			} else {
-				p.env.probe.streamWritten = outcome.written
 			}
 			p.env.probe.mu.Unlock()
 			return -1, nil
@@ -635,35 +631,21 @@ func pumpBody(body io.ReadCloser, frames chan<- []byte, done chan<- error) {
 
 // readFirstFrame：限时等首个非空数据帧（200 流式切换专用）。
 func readFirstFrame(body io.ReadCloser, budget time.Duration) ([]byte, error) {
-	type res struct {
-		b   []byte
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		buf := make([]byte, 64<<10)
-		for {
-			n, err := body.Read(buf)
-			if n > 0 {
-				b := make([]byte, n)
-				copy(b, buf[:n])
-				ch <- res{b, nil}
-				return
-			}
-			if err != nil {
-				ch <- res{nil, err}
-				return
-			}
+	deadline := time.Now().Add(budget)
+	for {
+		b, err := readWithBudget(body, time.Until(deadline))
+		if len(b) > 0 {
+			return b, nil
 		}
-	}()
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			return nil, r.err
+		if err != nil {
+			if errors.Is(err, errBudget) {
+				return nil, errors.New("探测首帧超时")
+			}
+			return nil, err
 		}
-		return r.b, nil
-	case <-time.After(budget):
-		return nil, errors.New("探测首帧超时")
+		if time.Now().After(deadline) {
+			return nil, errors.New("探测首帧超时")
+		}
 	}
 }
 
@@ -674,7 +656,7 @@ type streamOutcome struct {
 }
 
 // streamToFile：200 单流顺序写临时文件，写完发布；总长已知时校验长度；取消看取消旗。
-func streamToFile(p chanParams, spanCtx context.Context, body io.ReadCloser, head []byte, total uint64, name string) streamOutcome {
+func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, name string) streamOutcome {
 	full, err := targetPathNamedOrURL(p.env.saveDir, p.baseURL, name)
 	if err != nil {
 		return streamOutcome{0, err}
@@ -708,7 +690,7 @@ func streamToFile(p chanParams, spanCtx context.Context, body io.ReadCloser, hea
 			cleanup(false)
 			return streamOutcome{0, errors.New("取消")}
 		}
-		b, err := readWithBudget(spanCtx, body, frameBudget)
+		b, err := readWithBudget(body, frameBudget)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break // 流尽，进入长度校验
@@ -748,7 +730,7 @@ func streamToFile(p chanParams, spanCtx context.Context, body io.ReadCloser, hea
 var errBudget = errors.New("预算超时")
 
 // readWithBudget：限时读一段（超时返回 errBudget）。
-func readWithBudget(ctx context.Context, body io.ReadCloser, budget time.Duration) ([]byte, error) {
+func readWithBudget(body io.ReadCloser, budget time.Duration) ([]byte, error) {
 	type res struct {
 		b   []byte
 		err error

@@ -352,7 +352,7 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），代理原样交回、浏览器自己跟跳，真图片那一跳走图库缓存；
+/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），代理原样交回、浏览器自己跟跳，真图片那一跳走分片拉取；
 /// 这条引路 302 零信息量却每次刷屏，静音其日志。只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
 fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
     host == "github.com"

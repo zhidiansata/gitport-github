@@ -6,7 +6,6 @@ use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,46 +87,20 @@ pub(super) async fn dispatch(
         }
         // 浏览器下载转交 CLI：只递原始 (host, path_and_query)，URL 拼装与镜像展开全在 CLI；
         // 拉起失败即明确报错（不静默吞错），浏览器侧保持静默 204。
-        Route::CliHandoff => {
-            let cli = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("godl.exe")));
-            let cli = match cli {
-                Some(p) if p.is_file() => p,
-                _ => {
-                    (log)(&format!("[下载转交] 找不到 godl.exe: {host}{path}"));
-                    return Err(super::mitm_unavailable(
-                        req,
-                        host,
-                        "下载 CLI 缺失, 请确认 godl.exe 与主程序同目录",
-                    ));
-                }
-            };
-            match std::process::Command::new(cli)
-                .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台下载不弹黑框
-                .arg("--proxy-request")
-                .arg(host)
-                .arg(path)
-                .spawn()
-            {
-                Ok(_) => {
-                    (log)(&format!("[下载转交] 已交给 godl: {host}{path}"));
-                    let resp = hyper::Response::builder()
-                        .status(StatusCode::NO_CONTENT)
-                        .body(empty_body())
-                        .unwrap();
-                    Ok((resp, "cli-handoff"))
-                }
-                Err(e) => {
-                    (log)(&format!("[下载转交] 拉起失败({e}): {host}{path}"));
-                    Err(super::mitm_unavailable(
-                        req,
-                        host,
-                        "下载 CLI 拉起失败, 请重试",
-                    ))
-                }
+        Route::CliHandoff => match crate::server::launch_godl(&["--proxy-request", host, path]) {
+            Ok(()) => {
+                (log)(&format!("[下载转交] 已交给 godl: {host}{path}"));
+                let resp = hyper::Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(empty_body())
+                    .unwrap();
+                Ok((resp, "cli-handoff"))
             }
-        }
+            Err(e) => {
+                (log)(&format!("[下载转交] {e}: {host}{path}"));
+                Err(super::mitm_unavailable(req, host, &e))
+            }
+        },
         // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
         Route::Cache => {
             match cache::take::get(log, req, out_body, host, path, info, replay).await {

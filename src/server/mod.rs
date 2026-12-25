@@ -13,6 +13,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
 pub struct ProxyServer {
@@ -63,6 +64,30 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
             let _ = j.await;
         }
     });
+}
+
+/// 拉起同目录 godl CLI：按 cmd 日志窗口开关决定是否隐藏控制台、附带进度上报地址；
+/// 启动前清空上一份下载进度快照，两个下载入口共用。
+pub fn launch_godl(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let cli = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("godl.exe")))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| "找不到 godl.exe, 请确认与主程序同目录".to_string())?;
+    crate::webui::reset_download_status();
+    let mut cmd = std::process::Command::new(cli);
+    if !crate::settings::download_popup() {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：默认后台静默跑
+    }
+    let status_url = format!(
+        "http://127.0.0.1:{}/api/download/status",
+        crate::config::webui_port()
+    );
+    cmd.args(args).arg("--status-url").arg(status_url);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("拉起下载 CLI 失败: {e}"))
 }
 
 pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToken) {
@@ -403,7 +428,6 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
                 crate::robot::DialSkip {
                     host,
                     tls_handshake: false,
-                    h1: false,
                 },
                 None,
             )
@@ -422,7 +446,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
     .map_err(|_| format!("系统 DNS 拨号超时: {host}"))?
     .map_err(|e| format!("系统 DNS 拨号失败: {host}: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    Ok((Dialed::Plain(tcp), "system-dns".to_string()))
+    Ok((Either::Left(tcp), "system-dns".to_string()))
 }
 
 /// 双向透传，任一方向结束即关两侧；首字节判死掐断另一路（只 shutdown 写半部会永久 pending）。

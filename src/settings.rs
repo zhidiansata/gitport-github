@@ -121,11 +121,11 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
-    // load 前的兜底初值：downloadPopup 默认开、镜像表铺内置默认。
+    // load 前的兜底初值：cmd 日志窗口默认关、镜像表铺内置默认。
     SETTINGS
         .get_or_init(|| {
             Mutex::new(SettingsFile {
-                download_popup: true,
+                download_popup: false,
                 worker_mirrors: default_worker_mirrors(),
                 ..SettingsFile::default()
             })
@@ -194,9 +194,13 @@ fn normalize_dir(p: &str) -> String {
     out
 }
 
-/// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
+/// 是否弹 CLI 的 cmd 日志窗口（开=弹窗显示滚动日志，关=隐藏窗口后台跑）。
 pub fn download_popup() -> bool {
     state().download_popup
+}
+
+pub fn set_download_popup(on: bool) -> Result<(), String> {
+    save_with_rollback(|| state().download_popup, |v| state().download_popup = v, on)
 }
 
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
@@ -668,7 +672,7 @@ struct SettingsFile {
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,
-    /// 浏览器下载转交后是否弹出进度页。
+    /// 是否弹 CLI 的 cmd 日志窗口。
     #[serde(deserialize_with = "lenient")]
     download_popup: bool,
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。

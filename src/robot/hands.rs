@@ -6,61 +6,12 @@ use foreign_types::{ForeignType, ForeignTypeRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio_util::either::Either;
 
 pub type BoringTls = tokio_boring::SslStream<TcpStream>;
 
-pub enum Dialed {
-    Plain(TcpStream),
-    Tls(BoringTls),
-}
-
-impl AsyncRead for Dialed {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Dialed::Plain(t) => std::pin::Pin::new(t).poll_read(cx, buf),
-            Dialed::Tls(t) => std::pin::Pin::new(t).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Dialed {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Dialed::Plain(t) => std::pin::Pin::new(t).poll_write(cx, buf),
-            Dialed::Tls(t) => std::pin::Pin::new(t).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Dialed::Plain(t) => std::pin::Pin::new(t).poll_flush(cx),
-            Dialed::Tls(t) => std::pin::Pin::new(t).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Dialed::Plain(t) => std::pin::Pin::new(t).poll_shutdown(cx),
-            Dialed::Tls(t) => std::pin::Pin::new(t).poll_shutdown(cx),
-        }
-    }
-}
+pub type Dialed = Either<TcpStream, BoringTls>;
 
 /// TLS 会话恢复缓存：按键存最近一张 ticket，重拨走 1-RTT；仅内存，不启用 0-RTT。
 fn session_cache() -> &'static std::sync::Mutex<HashMap<String, SslSession>> {
@@ -233,11 +184,11 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
     let tcp = tcp_connect(ip).await?;
 
     if !tls_handshake {
-        return Ok(Dialed::Plain(tcp));
+        return Ok(Either::Left(tcp));
     }
 
     let tls = tls_connect(tcp).await?;
-    Ok(Dialed::Tls(tls))
+    Ok(Either::Right(tls))
 }
 
 /// 拨一条：TCP → 可选 TLS，带全局闸门供常规请求走。
@@ -267,7 +218,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
         super::resolve::invalidate(ech_name);
         return Err(std::io::Error::other("ECH 内层未被接受(公钥可能过期)".to_string()));
     }
-    Ok(Dialed::Tls(tls))
+    Ok(Either::Right(tls))
 }
 
 /// IP 测速专用：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
@@ -292,15 +243,6 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     require_alpn(&tls, b"http/1.1", "镜像")?;
     Ok(tls)
-}
-
-/// 表内 IP 拨一条纯 h1（表内直连防干扰配方 3b0bef8：无SNI，干扰入口不存在；ALPN 只报 http/1.1，服务器无视 ALPN 时按 HTTP 默认即 h1.1，故不硬校验）。证书不校验。
-pub async fn dial_ip_h1(ip: &str) -> std::io::Result<Dialed> {
-    let _permit = gate_acquire().await;
-    let tcp = tcp_connect(ip).await?;
-    let ssl = client_ssl_h1()?;
-    let tls = tls_handshake(ssl, tcp, "直连 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    Ok(Dialed::Tls(tls))
 }
 
 // ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------

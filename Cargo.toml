@@ -27,9 +27,8 @@ bytes = "1"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 镜像模板 {url_enc} 的百分号编码；url→wry 传递已引入本 crate，升直依赖零编译成本。
+# 镜像模板 {url_enc} 的百分号编码。
 percent-encoding = "2"
-url = "2"
 axum = { version = "0.8", features = ["json"] }
 rcgen = { version = "0.14", features = ["x509-parser"] } # Issuer::from_ca_cert_der 需要，误删会构建失败
 time = { version = "0.3", features = ["macros", "local-offset"] }

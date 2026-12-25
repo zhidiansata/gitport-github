@@ -43,22 +43,6 @@ func fileNameOf(rawURL string) string {
 	return seg
 }
 
-// hasToken：查询串带 token/sig/expires = 私有链接，只走直连。
-func hasToken(rawURL string) bool {
-	_, query, found := strings.Cut(rawURL, "?")
-	if !found {
-		return false
-	}
-	for _, pair := range strings.Split(query, "&") {
-		key := strings.SplitN(pair, "=", 2)[0]
-		key = strings.ToLower(key)
-		if strings.Contains(key, "token") || strings.Contains(key, "sig") || strings.Contains(key, "expires") {
-			return true
-		}
-	}
-	return false
-}
-
 // resolveLocation：相对 Location 解析成绝对 URL（url 包处理绝对/相对/../query 全形态），解析失败原样交回。
 func resolveLocation(base, loc string) string {
 	b, err := url.Parse(base)

@@ -46,6 +46,8 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
+    /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
+    HideWindow,
     RequestQuit,
 }
 
@@ -418,6 +420,11 @@ pub fn show_via_proxy() -> bool {
     proxy_send(AppEvent::ShowWindow)
 }
 
+/// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
+pub fn hide_via_proxy() -> bool {
+    proxy_send(AppEvent::HideWindow)
+}
+
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
@@ -734,6 +741,15 @@ pub fn run(args: DesktopArgs) -> ! {
             Event::UserEvent(AppEvent::ShowWindow) => {
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &url, &log);
+                }
+            }
+            Event::UserEvent(AppEvent::HideWindow) => {
+                let has_win = {
+                    let g = slot.lock().unwrap();
+                    g.win.is_some()
+                };
+                if has_win {
+                    hide_to_tray(&slot, &tray_hidden);
                 }
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),

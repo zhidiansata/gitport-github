@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 	"time"
 )
@@ -289,12 +290,11 @@ func (e *engine) accelerator(nMax int) {
 	if len(tails) == 0 {
 		return
 	}
-	sortSpans(tails)
+	sort.Slice(tails, func(i, j int) bool { return tails[i].Start < tails[j].Start })
 	reclaimed := uint64(0)
 	for _, t := range tails {
 		reclaimed += t.End - t.Start
 	}
-	e.dsp.lastCutAt = time.Now()
 	if nMax < 1 {
 		nMax = 1
 	}
@@ -376,14 +376,6 @@ func (e *engine) accelerator(nMax int) {
 	}
 }
 
-func sortSpans(s []spanT) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j].Start < s[j-1].Start; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
-}
-
 // sourceEntry：来源清单一条。
 type sourceEntry struct {
 	label string
@@ -397,7 +389,7 @@ func collectSources(url string, mirrors []workerMirrorT) []sourceEntry {
 		if w.on && !w.invalid {
 			out = append(out, sourceEntry{
 				label: hostOf(w.url),
-				kind:  sourceKind{mirror: true, prefix: w.url, template: w.template, origURL: url},
+				kind:  sourceKind{prefix: w.url, template: w.template, origURL: url},
 			})
 		}
 	}

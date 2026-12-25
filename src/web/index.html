@@ -124,6 +124,8 @@
           <div class="dl-start-row">
             <button class="btn primary" id="dlStart">开始下载</button>
             <span id="dlMsg" class="hint"></span>
+            <label class="check dl-checks" style="white-space:nowrap" title="打开后拉起 CLI 时显示 cmd 窗口看滚动日志；关闭则纯后台运行，日志只在内存不落盘"><input type="checkbox" id="swDlPopup"> 显示 cmd 日志窗口</label>
+            <label class="check" style="white-space:nowrap" title="仅浏览器点下载地址转交的下载成功完成时缩回托盘；手动填 URL、失败或取消不触发"><input type="checkbox" id="swDlHide"> 下载完成后自动缩回托盘</label>
           </div>
           <div id="dlProgress" style="margin-top:20px; display:none">
             <div class="addr-row"><div class="bar"><div class="bar-fill" id="dlBar"></div></div><span id="dlPercent" class="meta">0%</span></div>

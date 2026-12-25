@@ -81,7 +81,7 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
                     let tls = crate::robot::hands::dial_host_h1(&host)
                         .await
                         .map_err(|e| format!("镜像拨号失败: {e}"))?;
-                    upstream::h1_send(crate::robot::hands::Dialed::Tls(tls), req).await
+                    upstream::h1_send(tokio_util::either::Either::Right(tls), req).await
                 })
                 .await
                 {

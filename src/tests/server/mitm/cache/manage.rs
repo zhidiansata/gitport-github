@@ -1,4 +1,4 @@
-//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层超龄清扫、keep mtime 清扫、首页过期条目删除；目录覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、keep 超龄清扫、首页过期条目删除；目录覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::super::store;
 use super::super::tmpdir;
@@ -11,17 +11,6 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     *store::STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
     super::super::index::init_test(&dir);
     (dir, guard)
-}
-
-fn put_avatar(dir: &std::path::Path, url: &str, stale_hours_ago: u64) {
-    let name = crate::util::stable_hash16(url);
-    let path = dir.join(&name);
-    std::fs::create_dir_all(dir).unwrap();
-    let hdrs = vec![vec!["content-type".to_string(), "image/png".to_string()]];
-    std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"img")).unwrap();
-    // 时间戳权威在索引：登记条目，ts 拨到 stale_hours_ago 小时前。
-    let past = crate::util::now_ms().saturating_sub(stale_hours_ago * 3600 * 1000);
-    super::super::index::put(url, "images", name, past);
 }
 
 // 清扫节流
@@ -51,29 +40,6 @@ async fn sweep_if_due_claims_and_updates() {
     assert!(
         (after as i64 - crate::util::now_ms() as i64).abs() < 5000,
         "周期内再调不许重新盖戳"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 清扫删线钉子：31 天无人访问的冷条目删，远未到线（25h/1h）的保留。
-#[test]
-fn sweep_images_grace_window() {
-    let (dir, _g) = own_dir("grace");
-    put_avatar(&dir, "https://avatars.githubusercontent.com/u/1", 25);
-    put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 32 * 24);
-    put_avatar(&dir, "https://avatars.githubusercontent.com/u/3", 1);
-    store::sweep_images();
-    assert!(
-        dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/1")).exists(),
-        "未到 31 天删线的条目必须保留"
-    );
-    assert!(
-        !dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/2")).exists(),
-        "32 天无人访问的条目应被删"
-    );
-    assert!(
-        dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/3")).exists(),
-        "新鲜条目必须保留"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

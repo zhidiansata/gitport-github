@@ -1,6 +1,6 @@
-//! 全缓存索引表：常驻内存，5 秒 debounce 落盘；三大板块（images / assets / keep），assets 下分 github / githubassets / viewscreen，
+//! 全缓存索引表：常驻内存，5 秒 debounce 落盘；两大板块（assets / keep），assets 下分 github / githubassets / viewscreen，
 //! 每条记 url → (板块, 哈希缓存名, 时间戳毫秒)；时间戳唯一权威在此（不读文件 mtime），取函数统一查这里拿缓存名与时间戳；
-//! 索引文件损坏/缺失：扫各夹层目录、读文件头 key 重建，时间戳用文件 mtime 兜底。
+//! 索引文件损坏/缺失：扫各夹层目录、读文件头 key 重建，时间戳用文件 mtime 兜底。旧 images 板块在载入时一次性剔除并回写。
 
 use crate::fsx;
 use crate::util::lock;
@@ -60,27 +60,34 @@ pub(crate) fn init(root: &Path, log: crate::util::LogFn) {
     let loaded = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Doc>(&b).ok());
-    let mut rebuilt = false;
+    let mut need_flush = false;
     {
         let mut g = lock(&INDEX);
         match loaded {
-            Some(doc) => {
-                let n = doc.rows.len();
+            Some(mut doc) => {
+                // 图片缓存已退役：旧索引里残留的 images 行一次性剔除并回写，避免旧 URL 命中已清空的文件。
+                let before = doc.rows.len();
+                doc.rows.retain(|_, e| e.shelf != "images");
+                let dropped = before - doc.rows.len();
+                if dropped > 0 {
+                    log(&format!("[缓存] 剔除旧图片索引 {dropped} 条"));
+                    need_flush = true;
+                }
                 g.doc = doc;
-                log(&format!("[缓存] 索引载入 {n} 条"));
+                log(&format!("[缓存] 索引载入 {} 条", g.doc.rows.len()));
             }
             None => {
                 g.doc = rebuild(root);
                 let n = g.doc.rows.len();
-                rebuilt = true;
+                need_flush = true;
                 log(&format!("[缓存] 索引重建 {n} 条"));
             }
         }
         g.dirty_since = 0;
         g.epoch = 0;
     }
-    // 重建出的索引也要落一次盘（走 5 秒 debounce，不阻塞启动/退出），否则每次启动都得重新扫盘；载入的索引来自盘，无需再写。
-    if rebuilt {
+    // 重建或剔除旧行后的索引要落一次盘（走 5 秒 debounce，不阻塞启动/退出）；纯载入无需再写。
+    if need_flush {
         schedule_flush();
     }
 }
@@ -89,7 +96,7 @@ pub(crate) fn init(root: &Path, log: crate::util::LogFn) {
 fn rebuild(root: &Path) -> Doc {
     let mut doc = Doc::default();
     // 还扫根目录自身：测试用扁平目录覆盖时文件直接落在根（生产根无缓存文件，扫了也无妨）。
-    for sh in ["", "images", "keep", "assets/github", "assets/githubassets", "assets/viewscreen"] {
+    for sh in ["", "keep", "assets/github", "assets/githubassets", "assets/viewscreen"] {
         let Ok(rd) = std::fs::read_dir(root.join(sh)) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -101,8 +108,8 @@ fn rebuild(root: &Path) -> Doc {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            // 根目录扫到的（测试扁平覆盖）归 images，生产根无缓存文件。
-            let shelf = if sh.is_empty() { "images" } else { sh };
+            // 根目录扫到的（测试扁平覆盖）归 keep，生产根无缓存文件。
+            let shelf = if sh.is_empty() { "keep" } else { sh };
             doc.rows.insert(
                 url,
                 Entry { shelf: shelf.to_string(), name, ts },

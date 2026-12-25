@@ -16,22 +16,6 @@ fn strand_count_formula() {
     assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 511);
 }
 
-/// 引路判定钉子：资格表只剩媒体扩展名（域级全域已全部进 URL 表），query 不碍事。
-#[test]
-fn takes_routing() {
-    use crate::server::mitm::intent::is_media_suffix as takes;
-    // 媒体后缀：任何域。
-    assert!(takes("/doc/logo.svg"));
-    assert!(takes("/a/b/c.png?token=x"));
-    assert!(takes("/v/demo.MP4"));
-    assert!(takes("/img/pic.JPEG"));
-    // 非媒体后缀不接（js/html 等归 URL 表或直连）。
-    assert!(!takes("/static/assets/7139-928d6cf.js"));
-    assert!(!takes("/repo/blob/dev/Cargo.toml"));
-    assert!(!takes("/repos/x/y"));
-    assert!(!takes("/search?q=.png")); // query 里的扩展名不算
-}
-
 /// h1 上线请求改写钉子：绝对 URI → origin-form + 显式 Host（无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
 #[test]
 fn h1_origin_form_rewrites_uri_and_host() {
