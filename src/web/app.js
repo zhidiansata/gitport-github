@@ -17,7 +17,7 @@ let S = { running: false, mitm: false, port: 7810 };
 const titles = {
   overview: '概览',
   logs:     '日志',
-  dl:       '多段下载',
+  download: '下载',
   mirrors:  '镜像',
   settings: '设置',
 };
@@ -46,6 +46,7 @@ async function copyText(t) {
 /* hash 路由 */
 function route() {
   if ((location.hash || '#overview') === '#mirrors') refreshSettings();
+  if ((location.hash || '#overview') === '#download') refreshDownload();
   const view = (location.hash || '#overview').slice(1);
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   const el = $('view-' + view);
@@ -183,6 +184,67 @@ async function postJSON(url, body) {
   return (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-GitPort-Request':'1'}, body: JSON.stringify(body || {})})).json();
 }
 
+/* ---------- 孤岛下载器 ---------- */
+let dlTimer = null;
+function fmtBytes(n) {
+  if (n < 1024) return n + 'B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + 'KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + 'MB';
+  return (n / 1073741824).toFixed(2) + 'GB';
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function refreshDownload() {
+  let s;
+  try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
+  const box = $('dlProgress');
+  if (!s || !s.running && (!s.stage || s.stage === '空闲')) {
+    if (box) box.style.display = 'none';
+    return;
+  }
+  if (box) box.style.display = 'block';
+  $('dlBar').style.width = (s.percent || 0) + '%';
+  $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
+  $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
+  $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)
+    + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
+  const chans = s.channels || [];
+  $('dlChannels').innerHTML = chans.map(c =>
+    '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + (c.alive ? ' · 进行中' : ' · 已停') + '</div>'
+  ).join('');
+  if (!s.running && clearInterval(dlTimer)) { dlTimer = null; }
+}
+// 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
+$('dlPick').onclick = async () => {
+  const msg = $('dlMsg');
+  msg.textContent = '选择中…';
+  try {
+    const r = await postJSON('/api/download/pick-folder', {});
+    if (r.ok && r.path) { $('dlPath').value = r.path; msg.textContent = ''; }
+    else if (r.canceled) msg.textContent = '';
+    else msg.textContent = '选择失败';
+  } catch (e) { msg.textContent = '选择失败: ' + e; }
+};
+
+$('dlStart').onclick = async () => {
+  const url = $('dlUrl').value.trim();
+  const path = $('dlPath').value.trim();
+  const thr = parseInt($('dlThreads') && $('dlThreads').value, 10);
+  const msg = $('dlMsg');
+  if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
+  msg.textContent = '启动中…';
+  const body = {url, path};
+  if (thr > 0) body.threads = thr; // 留空 = 自动，不覆盖已存值
+  let r;
+  try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
+  if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
+  msg.textContent = '已启动';
+  refreshDownload();
+  clearInterval(dlTimer);
+  dlTimer = setInterval(refreshDownload, 250);
+};
+
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
   if (!r.ok) alert('操作失败: ' + (r.error || ''));
@@ -201,6 +263,9 @@ function applySettings(s) {
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
+  // 下载区回填上次的保存目录与线程数。
+  if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
+  if ($('dlThreads') && s.downloadThreads > 0) $('dlThreads').value = s.downloadThreads;
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表（启动与切页都不再拉两次） */

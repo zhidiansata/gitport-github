@@ -1,52 +1,8 @@
 use super::*;
 
 #[test]
-fn release_asset_path_gate() {
-    use crate::server::mitm::download::download_picker::is_release_asset_path;
-    // 先锁住全局表并装回种子，再判（断言依赖种子 hosts 声明）。
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join("gitport_release_gate_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
-    let mirror = |host: &str, path: &str| is_release_asset_path(host, path);
-    let not_mirror = |host: &str, path: &str| !is_release_asset_path(host, path);
-    assert!(
-        not_mirror(
-            "github.com",
-            "/torvalds/linux/archive/refs/tags/v6.6.tar.gz"
-        ),
-        "archive 已迁池，不再走镜像"
-    );
-    assert!(mirror(
-        "github.com",
-        "/cli/cli/releases/download/v2.0.0/gh_2.0.0_windows_amd64.zip"
-    ));
-    assert!(mirror(
-        "github.com",
-        "/docmirror/dev-sidecar/releases/latest/download/DevSidecar.exe"
-    ));
-    assert!(not_mirror("github.com", "/torvalds/linux/releases"));
-    assert!(not_mirror(
-        "github.com",
-        "/torvalds/linux/releases/tag/v6.6"
-    ));
-    assert!(not_mirror(
-        "github.com",
-        "/torvalds/linux/info/refs?service=git-upload-pack"
-    ));
-    assert!(not_mirror("github.com", "/torvalds/linux/git-upload-pack"));
-    assert!(not_mirror("api.github.com", "/repos/x/y/releases/assets/1"));
-    assert!(
-        not_mirror("codeload.github.com", "/x/y/legacy.tar.gz"),
-        "codeload 命中 github.com 裸键走池"
-    );
-}
-
-#[test]
 fn telemetry_paths_intercepted_only() {
+    use crate::server::mitm::switchboard::is_telemetry;
     assert!(is_telemetry(
         "api.github.com",
         "/_private/browser/rum?ddforward=x"
@@ -180,6 +136,8 @@ fn codeload_alias_rewrites_host_keeps_path() {
 /// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断。
 #[test]
 fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
+    use crate::server::mitm::switchboard::reuse_failure_text;
+    use crate::server::upstream::ERR_BUDGET_TIMEOUT;
     assert_eq!(
         reuse_failure_text(ERR_BUDGET_TIMEOUT, Duration::from_secs(4)),
         "响应超时(4s) 放弃复用"

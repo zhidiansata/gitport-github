@@ -24,7 +24,6 @@ path = "src/tests/probe_tcp_info.rs"
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt", "rt-multi-thread", "macros"] }
 rustls-pki-types = "1"
-rustls-native-certs = "0.8"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -58,10 +57,12 @@ windows = { version = "0.61", features = [
   "Win32_System_Memory",
   "Win32_System_DataExchange",
   "Win32_System_Ole",
+  "Win32_System_Com",
   "Win32_System_Threading",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
 ] }
 wry = "0.56"
 tao = "0.34"
@@ -71,6 +72,11 @@ tao = "0.34"
 # 一个依赖图只允许一份 BoringSSL native，勿引入第二份。
 boring = "4"
 tokio-boring = "4"
+# boring-sys 直连：boring 把 ffi 模块设为私有，ECH 双信封要拿原始指针调
+# SSL_set1_ech_config_list / SSL_ech_accepted，只有从这里进（同一份 native）。
+boring-sys = "4"
+# foreign-types 0.5：boring 的 Ssl/SslRef 指针出口（as_ptr）来自这个 trait。
+foreign-types = "0.5"
 
 [dev-dependencies]
 # 仅测试用作独立实现的客户端（rustls ↔ boring 互操作验证），不进发布二进制。

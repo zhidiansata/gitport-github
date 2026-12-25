@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use super::{clear_cursors, clear_dead, dial, msg_is_tcp_dead, note_dead, route};
+use super::hands::{self as dial, clear_cursors, clear_dead, note_dead};
+use super::msg_is_tcp_dead;
+use crate::pool::route;
 use crate::util::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -33,22 +35,28 @@ pub fn probe_begin() -> bool {
 
 /// 串发建通道（TCP+TLS，建完即断）→ 写 latency → 落盘 routes.json + 清游标；前置 probe_begin() 为 true。
 pub async fn probe_serial_domains(log: &LogFn) -> String {
-    let targets = route::probe_targets();
+    // ech 节点跳过：无 SNI 探针对 CF 系边缘必败（CF 拒无 SNI 连接），测了必报不通。
+    let all = route::probe_targets();
+    let skipped = all.iter().filter(|t| t.ech.is_some()).count();
+    let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
     if targets.is_empty() {
         return "路由表未装载，无 IP 可测".into();
     }
     (log)(&format!(
-        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）",
-        targets.len()
+        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）{}",
+        targets.len(),
+        if skipped > 0 {
+            format!("，跳过 {skipped} 个 ech 节点(无 SNI 探不通)")
+        } else {
+            String::new()
+        }
     ));
     let mut rows = Vec::with_capacity(targets.len());
     let mut ok = 0usize;
     let mut fail = 0usize;
     for t in &targets {
-        // sni 空串 = ClientHello 无 SNI 扩展；显示记为「无SNI」。
-        let sni_show = if t.sni.is_empty() { "无SNI".to_string() } else { t.sni.clone() };
         // 计时起点在拿到闸门名额后；排队不计入延迟。
-        match dial::dial_one_timed(&t.ip, &t.sni, &t.verify, true).await {
+        match dial::dial_one_timed(&t.ip, true).await {
             Ok((_conn, ms, queued_ms)) => {
                 if queued_ms >= 50 {
                     (log)(&format!(
@@ -60,18 +68,18 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                 // 成功即清死亡退避。
                 clear_dead(&t.ip);
                 ok += 1;
-                rows.push(format!("{} [{}] 通，{}ms", t.ip, sni_show, ms));
-                (log)(&format!("[IP 测速] {} [{}] 通，{}ms", t.ip, sni_show, ms));
+                rows.push(format!("{} 通，{}ms", t.ip, ms));
+                (log)(&format!("[IP 测速] {} 通，{}ms", t.ip, ms));
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
-                // TCP 失败进死亡退避（60s 绕行）；TLS 失败只清基线。
+                // TCP 失败进死亡退避（60s 起递增）；TLS 失败只把 latency 置 0。
                 if msg_is_tcp_dead(&e) {
                     note_dead(&t.ip);
                 }
                 fail += 1;
-                rows.push(format!("{} [{}] 不通（{e}）", t.ip, sni_show));
-                (log)(&format!("[IP 测速] {} [{}] 不通（{e}）", t.ip, sni_show));
+                rows.push(format!("{} 不通（{e}）", t.ip));
+                (log)(&format!("[IP 测速] {} 不通（{e}）", t.ip));
             }
         }
     }
@@ -95,5 +103,5 @@ fn save_results() {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/probe.rs"]
+#[path = "../tests/robot/probe.rs"]
 mod tests;

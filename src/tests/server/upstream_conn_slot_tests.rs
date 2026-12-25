@@ -1,4 +1,13 @@
 use super::*;
+use crate::pool::ledger::{
+    cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
+    NEXT_ID,
+};
+use crate::pool::ledger::now_secs;
+use crate::server::protocol::empty_body;
+use crate::server::upstream::h2_send;
+use crate::util::lock;
+use std::sync::atomic::AtomicU32;
 
 /// 造合法 H2Upstream：本机 duplex 对拉 h2 握手，无真网。
 async fn mk_up(ip: &str) -> H2Upstream {
@@ -97,34 +106,6 @@ async fn one_ip_one_channel() {
     let _ = lock(conn_pool()).remove(ip);
 }
 
-/// 竞速排名：按拨号耗时升序。
-#[tokio::test]
-async fn race_ranks_by_dial_ms() {
-    let legs = vec![
-        RaceLeg {
-            ip: "c".into(),
-            dial_ms: 500,
-            up: mk_up("9.9.9.33").await,
-            pooled: false,
-        },
-        RaceLeg {
-            ip: "a".into(),
-            dial_ms: 100,
-            up: mk_up("9.9.9.31").await,
-            pooled: false,
-        },
-        RaceLeg {
-            ip: "b".into(),
-            dial_ms: 300,
-            up: mk_up("9.9.9.32").await,
-            pooled: false,
-        },
-    ];
-    let ranked = rank_legs(legs);
-    let order: Vec<&str> = ranked.iter().map(|l| l.ip.as_str()).collect();
-    assert_eq!(order, vec!["a", "b", "c"], "按拨号耗时升序");
-}
-
 /// 内容域同 IP 只准一条：第二条当场作废、返回池里现成那条；要多通道换 IP 另起。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -188,67 +169,6 @@ async fn overflow_only_pool_never_hands_out_overflow_handle() {
         assert!(!h[0].up.overflow, "池里那条应是正编");
     }
     let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 只有真连接算已有通道，空壳不算占用。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn empty_entry_is_not_an_occupied_channel() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let ip = "9.9.9.4";
-    {
-        let mut g = lock(conn_pool());
-        g.entry(ip.to_string()).or_default();
-    }
-    assert!(
-        occupied_ips(&[ip.to_string()]).is_empty(),
-        "没有连接的条目不算占用"
-    );
-    store_h2(ip, mk_up(ip).await);
-    assert_eq!(
-        occupied_ips(&[ip.to_string()]),
-        vec![ip.to_string()],
-        "真正有连接才算占用"
-    );
-    let _ = lock(conn_pool()).remove(ip);
-
-}
-
-/// 会话域优先用自己建的通道：池里另有公共连接时也不去蹭，没有自己的才退回任意。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn session_host_prefers_own_channel_over_public() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let own_ip = "9.9.7.1";
-    let public_ip = "9.9.7.2";
-    let mut own = mk_up(own_ip).await;
-    own.owner = Some("api.github.com".into());
-    let own_id = own.id;
-    store_h2(own_ip, own);
-    let mut public = mk_up(public_ip).await;
-    public.owner = Some("raw.githubusercontent.com".into());
-    store_h2(public_ip, public);
-
-    let ips = vec![own_ip.to_string(), public_ip.to_string()];
-    let up = cached_h2_own("api.github.com", &ips).expect("应有连接");
-    assert_eq!(up.id, own_id, "会话域先认自己建的通道");
-
-    // 自己没建过：入口不抢公共，返回 None，让调用方去自建。
-    let ips_public_first = vec![public_ip.to_string(), own_ip.to_string()];
-    assert!(
-        cached_h2_own("gist.github.com", &ips_public_first).is_none(),
-        "入口只认自己的通道；公共连接留给拨号失败后的兜底"
-    );
-
-    let _ = lock(conn_pool()).remove(own_ip);
-    let _ = lock(conn_pool()).remove(public_ip);
-
 }
 
 /// 选路看空闲：一条顶到并发上限，请求该落到另一条闲着的，哪怕它慢一点。
@@ -336,9 +256,10 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 #[tokio::test]
 #[ignore]
 async fn probe_content_edges() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -354,31 +275,26 @@ async fn probe_content_edges() {
     for last in ["133", "153", "154", "215"] {
         for third in 108..=111 {
             let ip = format!("185.199.{third}.{last}");
-            let verify = if last == "133" || last == "153" {
-                "github.com"
-            } else {
-                "githubassets.com"
-            };
             let dialed = match tokio::time::timeout(
                 Duration::from_secs(12),
-                dial_one(&ip, "baidu.com", verify, true),
+                dial_one(&ip, true),
             )
             .await
             {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
-                    println!("PROBE\t{ip}\t{verify}\tTLS\tERR {e}");
+                    println!("PROBE\t{ip}\tTLS\tERR {e}");
                     continue;
                 }
                 Err(_) => {
-                    println!("PROBE\t{ip}\t{verify}\tTLS\tTIMEOUT");
+                    println!("PROBE\t{ip}\tTLS\tTIMEOUT");
                     continue;
                 }
             };
             let up = match h2_from_dialed("probe", dialed, &ip, &log).await {
                 Ok(u) => u,
                 Err(e) => {
-                    println!("PROBE\t{ip}\t{verify}\th2\tERR {e}");
+                    println!("PROBE\t{ip}\th2\tERR {e}");
                     continue;
                 }
             };
@@ -409,7 +325,7 @@ async fn probe_content_edges() {
                     Ok(Err(e)) => format!("ERR {e}"),
                     Err(_) => "TIMEOUT".to_string(),
                 };
-                println!("PROBE\t{ip}\t{verify}\t{d}{path}\t{s}");
+                println!("PROBE\t{ip}\t{d}{path}\t{s}");
             }
         }
     }
@@ -419,9 +335,10 @@ async fn probe_content_edges() {
 #[tokio::test]
 #[ignore]
 async fn probe_new_hosts() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -447,38 +364,23 @@ async fn probe_new_hosts() {
     ];
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
     for host in hosts {
-        // 证书锚点：先按域名本身，再回落基础域。
-        let anchors: Vec<&str> = match host {
-            "api.mcp.github.com" => vec![host, "github.com"],
-            "githubapp.com" => vec!["githubapp.com"],
-            _ => vec![host, "githubusercontent.com"],
-        };
         for ip in ips {
-            let mut chosen: Option<(String, crate::pool::dial::Dialed)> = None;
-            let mut last_err = String::new();
-            for anchor in &anchors {
-                match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    dial_one(ip, "baidu.com", anchor, true),
-                )
-                .await
-                {
-                    Ok(Ok(d)) => {
-                        chosen = Some(((*anchor).to_string(), d));
-                        break;
-                    }
-                    Ok(Err(e)) => last_err = e.to_string(),
-                    Err(_) => last_err = "TLS 超时".to_string(),
+            let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\tERR {e}");
+                    continue;
                 }
-            }
-            let Some((anchor, dialed)) = chosen else {
-                println!("HOSTPROBE\t{ip}\t{host}\t-\tERR {last_err}");
-                continue;
+                Err(_) => {
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\tTLS 超时");
+                    continue;
+                }
             };
             let up = match h2_from_dialed(host, dialed, ip, &log).await {
                 Ok(u) => u,
                 Err(e) => {
-                    println!("HOSTPROBE\t{ip}\t{host}\t{anchor}\th2 ERR {e}");
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\th2 ERR {e}");
                     continue;
                 }
             };
@@ -500,7 +402,7 @@ async fn probe_new_hosts() {
                 Ok(Err(e)) => format!("ERR {e}"),
                 Err(_) => "TIMEOUT".to_string(),
             };
-            println!("HOSTPROBE\t{ip}\t{host}\t{anchor}\t{s}");
+            println!("HOSTPROBE\t{ip}\t{host}\t-\t{s}");
         }
     }
 }
@@ -509,17 +411,16 @@ async fn probe_new_hosts() {
 #[tokio::test]
 #[ignore]
 async fn probe_cross_sni_reuse() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
     let ip = "140.82.112.21";
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
-    let dialed = dial_one(ip, "api.mcp.github.com", "api.mcp.github.com", true)
-        .await
-        .expect("api.mcp 握手应成功");
+    let dialed = dial_one(ip, true).await.expect("140.82.21 握手应成功");
     let up = h2_from_dialed("api.mcp.github.com", dialed, ip, &log)
         .await
         .expect("h2 握手");
@@ -545,24 +446,20 @@ async fn probe_cross_sni_reuse() {
     }
 }
 
-/// 一次性探针：验证基线节点（SNI=baidu, verify=actions.githubusercontent.com）是否服务三个域名；cargo test probe_baseline_actions -- --ignored --nocapture
+/// 一次性探针：验证基线节点是否服务三个域名；cargo test probe_baseline_actions -- --ignored --nocapture
 #[tokio::test]
 #[ignore]
 async fn probe_baseline_actions() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
     for ip in ["140.82.112.21", "140.82.113.22", "140.82.114.21"] {
-        let dialed = match tokio::time::timeout(
-            Duration::from_secs(8),
-            dial_one(ip, "baidu.com", "actions.githubusercontent.com", true),
-        )
-        .await
-        {
+        let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
                 println!("BASE\t{ip}\tTLS ERR {e}");
@@ -761,7 +658,7 @@ async fn report_failure_moves_cursor_before_blacklisting() {
     let up = mk_up(&head).await;
     crate::pool::report_failure(&up, "github.com", true);
     assert_eq!(
-        crate::pool::cursor_of(&key).as_deref(),
+        crate::robot::hands::cursor_of(&key).as_deref(),
         Some(next.as_str()),
         "失败后游标应挪到下一候选（顺序反了会停在原候选）"
     );

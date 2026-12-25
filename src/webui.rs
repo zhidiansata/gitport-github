@@ -2,7 +2,7 @@
 use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
-use crate::{pool, settings};
+use crate::{pool, robot, settings};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -112,6 +112,11 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         )
         .route("/api/show", axum::routing::post(api_show))
         .route(
+            "/api/download/pick-folder",
+            axum::routing::post(api_pick_folder),
+        )
+        .route("/api/download", axum::routing::post(api_download).get(api_download_status))
+        .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
         )
@@ -189,7 +194,9 @@ async fn guide_img(Path(file): Path<String>) -> Response {
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
-/// 分流 PAC：host 名单来自路由表。
+/// 分流 PAC：host 名单来自路由表；统计信标拉黑（DNS 污染域直连挂死拖页面，命中回必败代理秒死）。
+const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
+
 fn pac_script() -> String {
     let (proxy_hosts, direct_hosts) = crate::pool::route::pac_lists();
     let domains = if settings::github_pac() {
@@ -208,12 +215,22 @@ fn pac_script() -> String {
         .map(|d| format!("'{d}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let block_list = PAC_BLOCKED
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
 function FindProxyForURL(url, host) {{\n\
   var h = (host + '').toLowerCase();\n\
   var dl = [{direct_list}];\n\
   for (var i = 0; i < dl.length; i++) {{ if (h === dl[i]) return 'DIRECT'; }}\n\
+  var bl = [{block_list}];\n\
+  for (var i = 0; i < bl.length; i++) {{\n\
+    var d = bl[i];\n\
+    if (h === d || (h.length > d.length && h.lastIndexOf('.' + d) === h.length - d.length - 1)) return 'PROXY 127.0.0.1:9';\n\
+  }}\n\
   if (fpMatch(h)) return '{proxy}; DIRECT';\n\
   return 'DIRECT';\n\
 }}\n\
@@ -268,14 +285,14 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
 
 async fn api_probe_status() -> Response {
     write_json(&serde_json::json!({
-        "running": pool::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
-        "report": pool::probe::probe_report(),
+        "running": robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
+        "report": robot::probe::probe_report(),
     }))
 }
 
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
     let log = st.log_fn();
-    if !pool::probe::probe_begin() {
+    if !robot::probe::probe_begin() {
         return (
             [
                 ("content-type", "text/plain; charset=utf-8"),
@@ -287,9 +304,9 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
     }
     tokio::spawn(async move {
         // 护栏：panic/提前返回也复位"进行中"标志。
-        let _done = pool::probe::ProbeGuard;
-        let report = pool::probe::probe_serial_domains(&log).await;
-        pool::probe::set_probe_report(Some(report));
+        let _done = robot::probe::ProbeGuard;
+        let report = robot::probe::probe_serial_domains(&log).await;
+        robot::probe::set_probe_report(Some(report));
     });
     (
         [
@@ -331,6 +348,49 @@ async fn api_logs_clear(State(st): State<Arc<App>>) -> Response {
 #[derive(Deserialize)]
 struct OnBody {
     on: bool,
+}
+
+#[derive(Deserialize)]
+struct DownloadBody {
+    url: String,
+    path: String,
+    /// 线程数（并发通道上限）；缺省/0 = 自动，不覆盖已存值。
+    #[serde(default)]
+    threads: Option<u32>,
+}
+
+/// 启动下载：URL + 本地保存路径 + 线程数交给孤岛下载器。
+async fn api_download(
+    State(st): State<Arc<App>>,
+    axum::Json(body): axum::Json<DownloadBody>,
+) -> Response {
+    let url = body.url.trim().to_string();
+    let path = body.path.trim().to_string();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return write_json(&serde_json::json!({"ok": false, "error": "URL 须以 http(s):// 开头"}));
+    }
+    if path.is_empty() {
+        return write_json(&serde_json::json!({"ok": false, "error": "请填写保存路径"}));
+    }
+    if let Some(t) = body.threads {
+        let t = t.min(crate::server::mitm::download::MAX_K as u32);
+        if let Err(e) = settings::set_download_threads(t) {
+            return write_json(&serde_json::json!({"ok": false, "error": format!("线程数保存失败: {e}")}));
+        }
+    }
+    // 路径记忆：下次打开页面回填。
+    if let Err(e) = settings::set_download_path(path.clone()) {
+        return write_json(&serde_json::json!({"ok": false, "error": format!("保存路径记忆失败: {e}")}));
+    }
+    match crate::server::mitm::download::start(url, path, st.log_fn()) {
+        Ok(()) => write_json(&serde_json::json!({"ok": true})),
+        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+    }
+}
+
+/// 查下载进度。
+async fn api_download_status(State(_st): State<Arc<App>>) -> Response {
+    write_json(&crate::server::mitm::download::status())
 }
 
 #[derive(Deserialize)]
@@ -409,6 +469,8 @@ struct SettingsResp {
     close_to_tray: bool,
     #[serde(rename = "githubPAC")]
     github_pac: bool,
+    download_threads: u32,
+    download_path: String,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -417,8 +479,54 @@ async fn api_settings() -> Response {
         autostart: settings::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
+        download_threads: settings::download_threads(),
+        download_path: settings::download_path(),
         worker_mirrors: settings::worker_mirrors(),
     })
+}
+
+/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）。
+/// 选完立即落盘记住，不必等点“开始下载”。
+async fn api_pick_folder() -> Response {
+    let picked = tokio::task::spawn_blocking(pick_folder_blocking)
+        .await
+        .ok()
+        .flatten();
+    match picked {
+        Some(path) => match settings::set_download_path(path.clone()) {
+            Ok(()) => write_json(&serde_json::json!({"ok": true, "path": path})),
+            Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        },
+        None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
+    }
+}
+
+/// Windows 11 现代“选择文件夹”对话框（IFileOpenDialog + 只选文件夹）；取消返回 None。
+fn pick_folder_blocking() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<String> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            dlg.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?;
+            dlg.SetTitle(w!("选择下载保存文件夹"))?;
+            dlg.Show(Some(HWND::default()))?;
+            let item = dlg.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            Ok(String::from_utf16_lossy(name.as_wide()))
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked.ok()
+    }
 }
 
 async fn api_show() -> Response {

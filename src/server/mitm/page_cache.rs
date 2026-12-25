@@ -1,6 +1,6 @@
-//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）；githubassets 按 URL 落盘回放。
+//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）。
 //! 闸门页/限流降级页拒存；仓库页零转换直出（防旧 JS 配新数据白屏）。
-use super::{asset_store, BoxBody};
+use super::BoxBody;
 use crate::server::protocol::{self, Incoming};
 use crate::server::upstream;
 use crate::util::{lock, LogFn};
@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 const CACHE_HOST: &str = "github.com";
 
 /// 骨架缓存上限 5MB，满则整盘重来。
-const PAGE_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const PAGE_CACHE_MAX_BYTES: u64 = 1 * 1024 * 1024;
 const PAGE_CACHE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_CHANNEL_CAP: usize = 64; // 任务筐上限，满则丢弃
 
@@ -81,17 +81,11 @@ enum CacheMsg {
         status: u16,
         hdrs: Vec<Vec<String>>,
     },
-    /// githubassets 资产入库（管家线程落盘）。
-    SaveAsset {
-        url: String,
-        bytes: Bytes,
-        hdrs: Vec<Vec<String>>,
-    },
     /// 写操作后标过期 keep 快照（SWR）。
     Invalidate { host: String, path: String },
 }
 
-// ---------- 对外唯二入口 ----------
+// ---------- 对外入口 ----------
 
 /// 准入：github.com 的 GET 且非 no-cache。
 fn cache_eligible<B>(req: &hyper::Request<B>, host: &str) -> bool {
@@ -113,7 +107,7 @@ fn cache_eligible_rules(host: &str, method: &Method, cache_control: Option<&str>
             .unwrap_or(false)
 }
 
-/// 取路由：XHR 内存→首页 keep→上游；githubassets 由资产库分支接管。
+/// 取路由：XHR 内存→首页 keep→未命中回源。
 pub(super) fn cache_take<B>(
     log: &LogFn,
     req: &hyper::Request<B>,
@@ -169,8 +163,7 @@ pub(super) fn cache_take<B>(
     if !is_home_path(req.uri().path()) {
         return None; // 首页以外无磁盘骨架
     }
-    let variant = keep_lookup_variant(req.uri().path(), accept);
-    let key = live_cache_key(req.uri(), host, enc, variant);
+    let key = live_cache_key(req.uri(), host, "-html");
     let ((status, hdrs, body), swr_expired) = match load_disk_entry_reason(&key) {
             Ok(v) => v,
             Err(reason) => {
@@ -181,14 +174,19 @@ pub(super) fn cache_take<B>(
                 return None;
             }
         };
+    let Some((hdrs, body)) = replay_fit_client(req, hdrs, body) else {
+        (log)(&format!(
+            "[缓存] 命中失败 {path} (客户端解不了存档编码且现解压失败)"
+        ));
+        return None;
+    };
     // 命中留痕：写盘静默，小正文按字节显示。
     if super::quiet::first_time("cachehit", &path) {
         (log)(&format!("[缓存] 命中 {path} ({}) 本地", fmt_size(body.len())));
     }
-    // SWR：过期快照交旧 + 后台重拉。
     if swr_expired {
         (log)(&format!("[缓存] 页面快照过期, 交旧 + 后台重拉 {path}"));
-        spawn_page_refetch(log, host, &key, &path, cookies, upstream::encoding_bucket(req));
+        spawn_page_refetch(log, host, &key, &path, cookies);
     }
     Some(rebuild_cached_response(status, &hdrs, body))
 }
@@ -314,10 +312,7 @@ pub(super) async fn cache_put(
     host: &str,
     resp: axum::response::Response<BoxBody>,
 ) -> axum::response::Response<BoxBody> {
-    // ① 资产库：githubassets 白名单条目入库。
-    if host == asset_store::ASSET_HOST {
-        return collect_asset(log, req, resp).await;
-    }
+    // ① 页面缓存准入。
     if !cache_eligible(req, host) {
         return resp;
     }
@@ -485,11 +480,6 @@ fn worker_loop(log: LogFn, rx: mpsc::Receiver<CacheTask>) {
                         (log)(&format!("[缓存] 后台写盘失败({e})，{key} 本次不缓存"));
                     }
                 }
-                CacheMsg::SaveAsset { url, bytes, hdrs } => {
-                    if let Err(e) = asset_store::persist_blocking(dir, &url, &bytes, &hdrs) {
-                        (log)(&format!("[资产] 后台写盘失败({e})，{url} 本次不入库"));
-                    }
-                }
                 CacheMsg::Invalidate { host, path } => {
                     let k = invalidate_prefix_blocking(dir, &host, &path);
                     if k > 0 {
@@ -536,6 +526,37 @@ fn rebuild_cached_response(
         hyper::header::HeaderValue::from_static("hit"),
     );
     resp
+}
+
+/// 回放适配：客户端解得压缩就原样回放，解不了现解压交明文；解压失败当 miss。
+fn replay_fit_client<B>(
+    req: &hyper::Request<B>,
+    mut hdrs: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+    body: Bytes,
+) -> Option<(Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>, Bytes)> {
+    let stored_enc = hdrs
+        .iter()
+        .find(|(k, _)| k.as_str() == "content-encoding")
+        .and_then(|(_, v)| v.to_str().ok())
+        .map(body_encoding)
+        .unwrap_or("identity");
+    let client_ok = match stored_enc {
+        "identity" => true,
+        "gzip" => upstream::accepts_gzip(req),
+        "br" => upstream::accepts_brotli(req),
+        _ => false,
+    };
+    if client_ok {
+        return Some((hdrs, body));
+    }
+    let plain = super::defuse::decompress_partial(&body, stored_enc, PAGE_CACHE_MAX_BODY_BYTES);
+    if plain.is_empty() && !body.is_empty() {
+        return None; // 解压失败，宁回源不塞解不开的体
+    }
+    hdrs.retain(|(k, _)| {
+        k.as_str() != "content-encoding" && k.as_str() != "content-length"
+    });
+    Some((hdrs, Bytes::from(plain)))
 }
 
 // ---------- 内部：目录与 ACL ----------
@@ -604,48 +625,18 @@ fn dbg_path(key: &str) -> &str {
     key.split_once(' ').map(|(_, rest)| rest).unwrap_or(key)
 }
 
-/// 搜索页内容分钥匙：存侧按 Content-Type、取侧按 Accept 预测。
-fn search_variant(accept: Option<&str>) -> &'static str {
-    let wants_json = accept
-        .map(|a| {
-            let a = a.to_ascii_lowercase();
-            a.contains("application/json") && !a.contains("text/html")
-        })
-        .unwrap_or(false);
-    if wants_json {
-        "-json"
-    } else {
-        "-html"
-    }
+/// keep 骨架键 = 方法 + host + 路径查询 + 变体；编码不分桶，回放按客户端解压能力适配。
+fn live_cache_key(uri: &http::Uri, host: &str, variant: &str) -> String {
+    format!("{}{variant}-k", page_cache_key(uri, host))
 }
 
-/// 取侧骨架变体：首页恒 "-html"，搜索页按 Accept 预测。
-fn keep_lookup_variant(path: &str, accept: Option<&str>) -> &'static str {
-    if is_search_page(path) {
-        search_variant(accept)
-    } else {
-        "-html"
-    }
-}
-
-/// keep 骨架键 = 方法 + host + 路径查询 + 变体 + 编码标签，不含身份标签（跨会话复用）。
-fn live_cache_key(uri: &http::Uri, host: &str, enc: &str, variant: &str) -> String {
-    format!("{}{variant}-k", page_cache_key(uri, host, enc))
-}
-
-fn page_cache_key(uri: &http::Uri, host: &str, enc: &str) -> String {
+fn page_cache_key(uri: &http::Uri, host: &str) -> String {
     let path = uri.path();
     let q = uri
         .query()
         .map(|q| normalize_query(uri.path(), q))
         .unwrap_or_default();
-    // 编码进键。
-    let enc_tag = match enc {
-        "br" => "-br",
-        "gzip" => "-gz",
-        _ => "-id",
-    };
-    format!("GET {host}{path}{q}{enc_tag}")
+    format!("GET {host}{path}{q}")
 }
 
 /// /search 查询串归一化：补 p=1 + 参数排序；其他路径原样。
@@ -824,14 +815,7 @@ fn page_refresh_done(key: &str) {
 }
 
 /// 过期快照后台重拉：200+完整才覆盖，失败 60s 再试。
-fn spawn_page_refetch(
-    log: &LogFn,
-    host: &str,
-    key: &str,
-    path_q: &str,
-    cookie: Option<&str>,
-    bucket: &'static str,
-) {
+fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: Option<&str>) {
     let g = PAGE_REFRESHING.get_or_init(|| Mutex::new(HashSet::new()));
     if !lock(g).insert(key.to_string()) {
         return; // 同键在途去重
@@ -856,16 +840,13 @@ fn spawn_page_refetch(
                     continue;
                 }
             };
-            // ② 请求：带 cookie + 按桶协商压缩。
+            // ② 请求：带 cookie + 固定协商 gzip（GitHub 对 br 只回明文，
+            //    gzip 是它实际能给的最优档；单条目键下存取同源）。
             let mut b = hyper::Request::builder()
                 .uri(format!("https://{host}{path_q}"))
                 .header("accept", "text/html, */*")
-                .header("user-agent", upstream::BROWSER_UA);
-            b = match bucket {
-                "br" => b.header("accept-encoding", "br"),
-                "gzip" => b.header("accept-encoding", "gzip"),
-                _ => b,
-            };
+                .header("user-agent", upstream::BROWSER_UA)
+                .header("accept-encoding", "gzip");
             if let Some(c) = &cookie {
                 b = b.header("cookie", c);
             }
@@ -925,19 +906,17 @@ fn spawn_page_refetch(
                 }
             };
             let bytes = collected.to_bytes();
-            // ③ 门检：与正常写入共用同一套。
+            // ③ 门检：与正常写入共用同一套。键已与编码无关，存取天然同键。
+            //    明文骨架不收（与存侧守门一致），GitHub 偶发裸体时 60s 后再试。
             let enc = response_encoding(&parts.headers);
-            // 编码档按响应实际编码定。
-            let real_key = format!("https://{host}{path_q}")
-                .parse::<http::Uri>()
-                .map(|uri| live_cache_key(&uri, &host, enc, "-html"))
-                .unwrap_or_else(|_| key.clone());
-            if real_key != key {
-                // 旧键条目删掉，免得被旧编码客户端命中。
-                let stale = entry_dir(&page_cache_dir()).join(page_file_name(&key));
-                let _ = std::fs::remove_file(stale);
+            if enc == "identity" {
+                (log)(&format!(
+                    "[缓存] 页面重拉第 {attempt} 次拿到明文裸体, 不收, 60s 后再试, 旧壳继续"
+                ));
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
             }
-            if let Some(why) = skeleton_reject_reason(&real_key, &bytes, enc, &parts.headers) {
+            if let Some(why) = skeleton_reject_reason(&key, &bytes, enc, &parts.headers) {
                 (log)(&format!(
                     "[缓存] 页面重拉第 {attempt} 次门检不过({why}), 60s 后再试, 旧壳继续"
                 ));
@@ -947,7 +926,7 @@ fn spawn_page_refetch(
             // ④ 覆盖入库，mtime 复新。
             match write_entry_file(
                 &page_cache_dir(),
-                &real_key,
+                &key,
                 &bytes,
                 http::StatusCode::OK.as_u16(),
                 &hdrs,
@@ -972,8 +951,31 @@ fn page_cache_get(key: &str) -> Option<axum::response::Response<BoxBody>> {
 
 // ---------- 内部：容量管理 ----------
 
-/// 攒够 5MB 整盘重来。
+/// 攒够 1MB 整盘重来（首页骨架量很小，1MB 足够，也顺带清掉旧残留）。
 static BYTES_SINCE_WIPE: AtomicU64 = AtomicU64::new(0);
+
+/// 清掉过期 keep（mtime 超过 7 天）；未过期的不动。写 keep 时顺带跑，免旧文件长期堆积。
+fn sweep_expired_keep(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(entry_dir(dir)) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        let meta = match e.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_millis() as u64 > KEEP_MAX_AGE_MS)
+            .unwrap_or(false);
+        if expired {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
 
 fn maybe_wipe_on_growth(dir: &std::path::Path, written: usize) {
     let pending = BYTES_SINCE_WIPE.fetch_add(written as u64, Ordering::Relaxed) + written as u64;
@@ -997,7 +999,8 @@ fn write_entry_file(
     hdrs: &[Vec<String>],
 ) -> Result<(), String> {
     let buf = super::entry::encode(key, status, hdrs, body);
-    // 记账口径 = 实际写入量。
+    // 记账口径 = 实际写入量；写前顺带清过期 keep。
+    sweep_expired_keep(dir);
     maybe_wipe_on_growth(dir, buf.len());
     let pages = entry_dir(dir);
     let tmp = dir.join("tmp");
@@ -1102,8 +1105,16 @@ async fn collect_and_submit_keep(
             }
             // 门检需先解压。
             let enc = response_encoding(&parts.headers);
-            // 按响应实际编码分桶。
-            let key = live_cache_key(uri, host, enc, "-html");
+            // 明文骨架不收（占盘拖带宽），压缩壳才是要存的。
+            if enc == "identity" {
+                let mut rebuilt = hyper::Response::builder()
+                    .status(parts.status)
+                    .body(protocol::full_body(bytes))
+                    .unwrap();
+                *rebuilt.headers_mut() = parts.headers;
+                return rebuilt;
+            }
+            let key = live_cache_key(uri, host, "-html");
             // Set-Cookie 只从缓存元数据剔除。
             let cache_hdrs: Vec<Vec<String>> = parts
                 .headers
@@ -1155,75 +1166,6 @@ async fn collect_and_submit_keep(
                 .unwrap()
         }
     }
-}
-
-// ---------- 资产库入库（githubassets → 本地回放；强绑定入口在 asset_store::serve_or_fetch） ----------
-
-/// 资产入库分支：白名单 200 体投管家保存。
-async fn collect_asset<B>(
-    log: &LogFn,
-    req: &hyper::Request<B>,
-    resp: axum::response::Response<BoxBody>,
-) -> axum::response::Response<BoxBody> {
-    let url = asset_store::asset_request_url(req, asset_store::ASSET_HOST);
-    let name = asset_store::asset_dbg_name(&url).to_string();
-    let (mut parts, body) = resp.into_parts();
-    if parts.status != StatusCode::OK {
-        return hyper::Response::from_parts(parts, body);
-    }
-    let ct = parts
-        .headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    // 嗅探读走的前几帧要拼回，否则入库半帧。
-    let mut peek: Vec<u8> = Vec::new();
-    if let Some(p) = parts.extensions.remove::<super::PeekRaw>() {
-        for b in p.0 {
-            peek.extend_from_slice(&b);
-        }
-    }
-    let collected = match http_body_util::BodyExt::collect(body).await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return hyper::Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(protocol::full_body(Bytes::from_static(b"asset collect failed")))
-                .unwrap();
-        }
-    };
-    let bytes = if peek.is_empty() {
-        collected
-    } else {
-        let mut full = Vec::with_capacity(peek.len() + collected.len());
-        full.extend_from_slice(&peek);
-        full.extend_from_slice(&collected);
-        Bytes::from(full)
-    };
-    if asset_store::storable(parts.status, &ct) {
-        let cache_hdrs: Vec<Vec<String>> = parts
-            .headers
-            .iter()
-            .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-            .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-            .collect();
-        if worker_send(
-            CacheMsg::SaveAsset {
-                url: url.clone(),
-                bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
-                hdrs: cache_hdrs,
-            },
-            log,
-        ) && super::quiet::first_time("assetnew", &name)
-        {
-            (log)(&format!(
-                "[资产] 入库 {name} ({})",
-                fmt_size(bytes.len())
-            ));
-        }
-    }
-    hyper::Response::from_parts(parts, protocol::full_body(bytes))
 }
 
 /// keep 条目改标过期：mtime 拨到保质期外；set_times 无需额外状态。
