@@ -390,20 +390,17 @@ type sourceEntry struct {
 	kind  sourceKind
 }
 
-// collectSources：镜像读 settings（on 且未标废），直连恒在队尾；带 token 链接只走直连。
+// collectSources：纯镜像模式——只收 settings 里 on 且未标废的镜像，不走直连。
 func collectSources(url string, mirrors []workerMirrorT) []sourceEntry {
 	var out []sourceEntry
-	if !hasToken(url) {
-		for _, w := range mirrors {
-			if w.on && !w.invalid {
-				out = append(out, sourceEntry{
-					label: hostOf(w.url),
-					kind:  sourceKind{mirror: true, prefix: w.url, template: w.template, origURL: url},
-				})
-			}
+	for _, w := range mirrors {
+		if w.on && !w.invalid {
+			out = append(out, sourceEntry{
+				label: hostOf(w.url),
+				kind:  sourceKind{mirror: true, prefix: w.url, template: w.template, origURL: url},
+			})
 		}
 	}
-	out = append(out, sourceEntry{label: "直连", kind: sourceKind{url: url}})
 	return out
 }
 

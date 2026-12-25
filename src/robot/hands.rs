@@ -164,8 +164,8 @@ fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<
     ))
 }
 
-/// 无 SNI + h2 握手（生产直连池与 TLS Broker 表内腿共用）。
-pub(crate) async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
+/// 无 SNI + h2 握手（生产直连池用）。
+async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
     let ssl = client_ssl()?;
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     require_alpn(&tls, b"h2", "上游")?;
@@ -291,20 +291,6 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
     let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     require_alpn(&tls, b"http/1.1", "镜像")?;
-    Ok(tls)
-}
-
-/// 表外镜像拨一条带 SNI + h2（Cloudflare CDN 靠 SNI 选站点，下载器侧全线 h2）。
-/// 证书不校验，会话缓存按 host 复用；ALPN 必须协商出 h2，否则 fail-fast。
-pub async fn dial_host_h2(host: &str) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
-    apply_cached_session(&mut ssl, host);
-    let addrs = super::resolve::system(host, 443).await?;
-    let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
-    let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    require_alpn(&tls, b"h2", "镜像")?;
     Ok(tls)
 }
 

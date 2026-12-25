@@ -119,13 +119,6 @@ fn run() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
     }
-    // TLS Broker：godl CLI 的 Named Pipe 通道（不监听 TCP 端口），与代理同生命周期。
-    let broker_srv = Arc::new(server::broker::TlsBrokerServer {
-        log: log_fn.clone(),
-    });
-    if let Err(e) = server::broker::start_broker_with(&rt, broker_srv) {
-        log_fn(&format!("[TLS Broker] 启动失败: {e}"));
-    }
     let t_proxy = t0.elapsed();
 
     // 启动打点：区分卡在路由表/CA/系统代理。
@@ -182,7 +175,6 @@ fn run() {
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);
-            server::broker::stop_broker(&rt);
         });
     });
     desktop::run(desktop::DesktopArgs {

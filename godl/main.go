@@ -1,7 +1,7 @@
 // godl：独立多来源下载 CLI（Go 版 gitport 下载器）。
 // 浏览器下载经主程序 --proxy-request <host> <path_and_query> 转交，本侧拼 URL；
-// 经 Named Pipe 向主程序 TLS Broker 申请已握手的明文 h2 通道（选 IP/竞速/无 SNI 与带 SNI 握手全在主程序侧）；
-// 只读 settings.json（镜像源 + 加速片数 + 默认下载目录）；
+// 纯镜像模式：只读 settings.json（镜像源 + 加速片数 + 默认下载目录），
+// CLI 自己用 Go 标准 TLS + ALPN h2 直连镜像域名；
 // 总进度写 .cache/godl_status.json 给主程序 WebUI，明细日志写 .cache/godl.log；
 // 多通道分段并发：探路 → 切片 → ECT 派发 → 加速器切尾 → 对账 → 绝对位置落盘 → 收尾。
 package main
@@ -128,7 +128,6 @@ func reorderArgs(argv []string) []string {
 }
 
 func main() {
-	defer CloseBroker() // CLI 退出即关控制管道，主程序释放全部租约
 	var outDir, settingsPath, uiMode, logPath string
 	var proxyReq bool
 	flag.StringVar(&outDir, "out", "", "保存目录（默认 settings.json 的 downloadPath，空则当前目录）")
@@ -180,8 +179,12 @@ func main() {
 		agg.SetFileLog(func(text string) { fmt.Fprintln(f, text) })
 	}
 
-	// 来源收集：镜像 + 直连（带 token 只走直连）。
+	// 来源收集：纯镜像，无可用镜像直接失败（不静默卡住）。
 	sources := collectSources(url, mirrors)
+	if len(sources) == 0 {
+		fmt.Fprintln(os.Stderr, "❌ 没有可用镜像来源（检查 settings.json 的 workerMirrors）")
+		os.Exit(1)
+	}
 	cs := &cancelState{}
 	cs.aliveWorkers.Store(int64(len(sources)))
 	probe := &probeState{}
@@ -198,7 +201,7 @@ func main() {
 		cs.cancel.Store(true)
 		eng.bellNotify()
 	}
-	agg.Event("下载器", fmt.Sprintf("任务开始: %s → %s (%d 来源, %d 镜像)", url, outDir, len(sources), len(sources)-1))
+	agg.Event("下载器", fmt.Sprintf("任务开始: %s → %s (%d 镜像来源)", url, outDir, len(sources)))
 
 	// Ctrl+C 取消。
 	sigCh := make(chan os.Signal, 1)
