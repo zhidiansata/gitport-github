@@ -130,6 +130,42 @@ func (e *Engine) requeue(sp cache.Span) {
 	e.dsp.pending = append([]cache.Span{sp}, e.dsp.pending...)
 }
 
+// newChanECT：新建通道的 ECT 与扩容资格。
+// 借用同源现存通道中最优的经验分布做基准；同源存在卡死通道、或现有通道尚未攒够样本时禁止扩容，
+// 避免向故障镜像盲目开连接、以及开局瞬间并发爆炸。
+func newChanECT(rep *RobotReport, piece uint64, now time.Time, extraChans int) (float64, bool) {
+	var refMS float64
+	hasRef := false
+	for _, c := range rep.Chans {
+		if c.Trace == nil {
+			continue
+		}
+		if c.State == chanBusy && c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
+			return 0, false // 同源在途通道已卡死：禁扩容
+		}
+		if _, reliable := c.Trace.shape(now); !reliable {
+			return 0, false // 样本未成形或停滞：等现有通道跑出成色再扩容
+		}
+		ms, ok := c.Trace.projectMS(piece, now)
+		if !ok {
+			return 0, false // 同源停滞：禁扩容
+		}
+		if !hasRef || ms < refMS {
+			refMS, hasRef = ms, true
+		}
+	}
+	var base float64
+	switch {
+	case hasRef:
+		base = refMS
+	case len(rep.Chans) == 0:
+		base = float64(piece) / neutralBPerMS // 无同源通道：中性兜底入场
+	default:
+		return 0, false // 有通道但样本未成形：先等它跑出成色
+	}
+	return base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans)+extraChans)*500, true
+}
+
 // dispatchFree：待派队列按通道轨迹投影竞标派给预计最早完工的通道。
 // ECT 不再用瞬时速度：直接把 (时刻, 累计字节) 轨迹按当前形态外推到「片 + 在途」。
 func (e *Engine) dispatchFree() bool {
@@ -203,20 +239,10 @@ func (e *Engine) dispatchFree() bool {
 			}
 		}
 		if !dialing && totalChans < maxK {
-			// 新建通道：取该来源现有通道投影中的最优值（无则用中性兜底），
-			// 加通道数惩罚，避免高速源狂建连接触发 429。
-			base := float64(piece) / neutralBPerMS
-			for _, c := range rep.Chans {
-				if c.Trace == nil {
-					continue
+			if ect, allowed := newChanECT(rep, piece, now, 0); allowed {
+				if best == nil || ect < best.ect {
+					best = &pickT{ect: ect, robot: i, newChan: true}
 				}
-				if ect, ok := c.Trace.projectMS(piece, now); ok && ect < base {
-					base = ect
-				}
-			}
-			ect := base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans))*500
-			if best == nil || ect < best.ect {
-				best = &pickT{ect: ect, robot: i, newChan: true}
 			}
 		}
 	}
@@ -317,27 +343,35 @@ func (e *Engine) accelerator(nMax int) {
 			if c.State != chanBusy || c.Trace == nil || len(c.Spans) == 0 || now.Before(c.Cooldown) {
 				continue
 			}
-			if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
-				continue // 已卡死无需再切尾，交给传输层硬火警收场
-			}
-			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
-			if !ok || remainMS <= cutOverMS || fastest > remainMS {
-				continue
-			}
-			if remainMS-fastest < cutOverMS {
-				continue
-			}
-			keep, ok := c.Trace.capacityIn(keepMS, now)
-			if !ok || keep == 0 {
-				continue
-			}
 			start, end := c.Spans[0].Start, c.Spans[0].End
-			newEnd := cache.TheStore.CoveredRunEnd(start) + keep
-			if newEnd >= end {
-				continue
+			covered := cache.TheStore.CoveredRunEnd(start)
+			stalled := c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall)
+			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
+			if !stalled && ok {
+				// 健康通道：比全场最快晚超 2s 才切尾
+				if remainMS <= cutOverMS || fastest > remainMS || remainMS-fastest < cutOverMS {
+					continue
+				}
 			}
-			minCut, _ := c.Trace.capacityIn(cutMinMS, now)
-			if uint64(end-newEnd) < minCut/2 {
+			var newEnd uint64
+			if stalled || !ok {
+				// 停滞通道：只保留已落盘部分，未落盘尾巴全切重派给快源，不等 2s 硬火警。
+				newEnd = covered
+				if newEnd <= start {
+					newEnd = start + 1 // msgCutTail 要求 newEnd > start
+				}
+			} else {
+				keep, kok := c.Trace.capacityIn(keepMS, now)
+				if !kok || keep == 0 {
+					continue
+				}
+				newEnd = covered + keep
+				minCut, _ := c.Trace.capacityIn(cutMinMS, now)
+				if uint64(end-newEnd) < minCut/2 {
+					continue
+				}
+			}
+			if newEnd >= end {
 				continue
 			}
 			plans = append(plans, cutPlan{robot: i, chanID: c.ID, start: start, newEnd: newEnd})
@@ -446,18 +480,10 @@ func (e *Engine) accelerator(nMax int) {
 				}
 			}
 			if !dialing && totalChans+simNew[i] < maxK {
-				base := float64(length) / neutralBPerMS
-				for _, c := range rep.Chans {
-					if c.Trace == nil {
-						continue
+				if ect, allowed := newChanECT(rep, length, now, simNew[i]); allowed {
+					if best == nil || ect < best.ect {
+						best = &pickT{ect: ect, robot: i, newChan: true}
 					}
-					if ect, ok := c.Trace.projectMS(length, now); ok && ect < base {
-						base = ect
-					}
-				}
-				ect := base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans)+simNew[i])*500
-				if best == nil || ect < best.ect {
-					best = &pickT{ect: ect, robot: i, newChan: true}
 				}
 			}
 		}

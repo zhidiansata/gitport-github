@@ -5,6 +5,7 @@ package engine
 import (
 	"go_downloader/internal/cache"
 	"testing"
+	"time"
 )
 
 func spansEq(a, b []cache.Span) bool {
@@ -139,4 +140,42 @@ func abs(f float64) float64 {
 		return -f
 	}
 	return f
+}
+
+// 新建通道扩容资格：同源停滞/冷启动禁扩容，无同源通道给中性兜底，健康时借用最优 trace。
+func TestNewChanECT(t *testing.T) {
+	base := time.Now().Add(-2 * time.Second)
+	trHealthy := mkTrace(
+		pt(0, 0, base), pt(200, 400, base), pt(400, 800, base),
+		pt(600, 1200, base), pt(800, 1600, base),
+	)
+	trCold := mkTrace(pt(0, 0, base), pt(100, 200, base))
+	trStalled := mkTrace(
+		pt(0, 0, base), pt(200, 400, base), pt(400, 800, base),
+		pt(600, 1200, base), pt(800, 1600, base),
+	)
+	now := base.Add(800 * time.Millisecond)
+	rep := &RobotReport{Label: "src"}
+
+	// 无同源通道：中性兜底允许入场
+	ect, ok := newChanECT(rep, 1<<20, now, 0)
+	if !ok || ect <= 0 {
+		t.Fatalf("无同源通道应给中性兜底: ect=%.1f ok=%v", ect, ok)
+	}
+	// 现有通道样本未成形：禁扩容
+	rep.Chans = []ChanReport{{State: chanIdle, Trace: trCold}}
+	if _, ok := newChanECT(rep, 1<<20, now, 0); ok {
+		t.Fatal("现有通道未攒够样本时不应扩容")
+	}
+	// 健康通道：借用其 trace 并允许扩容
+	rep.Chans = []ChanReport{{State: chanIdle, Trace: trHealthy}}
+	ect, ok = newChanECT(rep, 1<<20, now, 0)
+	if !ok || ect <= 0 {
+		t.Fatalf("健康同源通道应允许扩容: ect=%.1f ok=%v", ect, ok)
+	}
+	// 停滞通道：禁扩容
+	rep.Chans = []ChanReport{{State: chanBusy, Trace: trStalled}}
+	if _, ok := newChanECT(rep, 1<<20, base.Add(2500*time.Millisecond), 0); ok {
+		t.Fatal("同源通道停滞时不应扩容")
+	}
 }
