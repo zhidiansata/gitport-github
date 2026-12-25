@@ -289,13 +289,27 @@ func (e *Engine) dispatchFree(sim map[uint64]uint64, simNew map[int]int) bool {
 	}
 }
 
-// accelerator：周期性全局再平衡（每 1s）——按各通道轨迹投影的预计完工时刻对比，
+// accelerator：起跑后切出 accelBatch 片，切完一批立刻下一批，切满即退场。
 // 慢通道比最快通道晚超 2s 就按快通道节奏水平截断，切下的尾段按投影 ECT 重派。
 // nMax = settings 的在途流上限，未给值时兜底 defaultMaxStreams。
 func (e *Engine) accelerator(nMax int) {
 	if nMax <= 0 {
 		nMax = defaultMaxStreams
 	}
+	cut := 0
+	for cut < accelBatch {
+		if e.cs.cancel.Load() || e.cs.streaming.Load() || cache.TheStore.IsComplete() {
+			return
+		}
+		n := e.accelerateOnce(nMax, accelBatch-cut)
+		if n == 0 {
+			return
+		}
+		cut += n
+	}
+}
+
+func (e *Engine) accelerateOnce(nMax, limit int) int {
 	reports := e.askRobots()
 	now := time.Now()
 	type cutPlan struct {
@@ -305,13 +319,8 @@ func (e *Engine) accelerator(nMax int) {
 	}
 	var plans []cutPlan
 	fastest := float64(1 << 62)
-	type chanKey struct {
-		robot int
-		id    uint64
-	}
-	var fastestChan chanKey
-	// 先找全场最快通道的预计在途完工时刻（最快流不参与切尾，保证总有流跑到终点）。
-	for i, rep := range reports {
+	// 先找全场最快通道的预计在途完工时刻。
+	for _, rep := range reports {
 		if rep == nil || rep.Dying || !rep.Ready {
 			continue
 		}
@@ -324,7 +333,6 @@ func (e *Engine) accelerator(nMax int) {
 			}
 			if ms, ok := c.Trace.projectMS(c.InFlight, now); ok && ms < fastest {
 				fastest = ms
-				fastestChan = chanKey{i, c.ID}
 			}
 		}
 	}
@@ -340,12 +348,8 @@ func (e *Engine) accelerator(nMax int) {
 			covered := cache.TheStore.CoveredRunEnd(start)
 			stalled := c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall)
 			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
-			isFastest := fastestChan == (chanKey{i, c.ID})
 			if !stalled && ok {
-				// 健康通道：新流先跑满最小存活期、最快流不切、比最快晚超 2s 才切尾
-				if now.Sub(c.StartedAt) < minStreamAge || isFastest {
-					continue
-				}
+				// 健康通道：比全场最快晚超 2s 才切尾
 				if remainMS <= cutOverMS || fastest > remainMS || remainMS-fastest < cutOverMS {
 					continue
 				}
@@ -359,8 +363,8 @@ func (e *Engine) accelerator(nMax int) {
 				}
 			} else {
 				keep, kok := c.Trace.capacityIn(keepMS, now)
-				if !kok || keep < minKeepBytes {
-					continue // 留量太小不切，杜绝每秒 1 字节空转
+				if !kok || keep == 0 {
+					continue
 				}
 				newEnd = covered + keep
 				minCut, _ := c.Trace.capacityIn(cutMinMS, now)
@@ -372,10 +376,16 @@ func (e *Engine) accelerator(nMax int) {
 				continue
 			}
 			plans = append(plans, cutPlan{robot: i, chanID: c.ID, start: start, newEnd: newEnd})
+			if len(plans) >= limit {
+				break
+			}
+		}
+		if len(plans) >= limit {
+			break
 		}
 	}
 	if len(plans) == 0 {
-		return
+		return 0
 	}
 	// 统一执行切尾：机器人缩本流终点并把尾段直交回队，ack 仅用于当轮同步重派。
 	acks := make([]chan struct{}, 0, len(plans))
@@ -401,7 +411,7 @@ collected:
 	deadline.Stop()
 	tails := e.takeRequeue() // 未及时处理的尾段仍会由机器人直交，主流程下拍收走，不丢
 	if len(tails) == 0 {
-		return
+		return 0
 	}
 	sort.Slice(tails, func(i, j int) bool { return tails[i].Start < tails[j].Start })
 	reclaimed := uint64(0)
@@ -466,6 +476,7 @@ collected:
 	if leftover > 0 {
 		e.bellNotify()
 	}
+	return len(tails)
 }
 
 // sourceEntry：来源清单一条。
@@ -548,7 +559,6 @@ func (e *Engine) mainLoop() error {
 	defer ticker.Stop()
 	lastDone := uint64(0)
 	lastProgressAt := time.Now()
-	lastAccel := e.startedAt
 	for {
 		select {
 		case <-ticker.C:
@@ -625,9 +635,9 @@ func (e *Engine) mainLoop() error {
 			e.agg.UpsertSource(rep.PanelKey, rep.Label, "", rep.Done, want, 0, chans)
 		}
 
-		// 加速器（周期性）：起跑 3 秒后每 1s 再平衡一次。
-		if !streaming && time.Since(e.startedAt) >= accelTrigger && time.Since(lastAccel) >= accelInterval {
-			lastAccel = time.Now()
+		// 加速器：起跑 1.5s 后连续循环切尾，切完退场。
+		if !streaming && !e.dsp.accelDone && time.Since(e.startedAt) >= accelTrigger {
+			e.dsp.accelDone = true
 			e.accelerator(e.accelThreads)
 		}
 

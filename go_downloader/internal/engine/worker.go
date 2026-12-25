@@ -48,7 +48,6 @@ type ChanStat struct {
 	Cooldown   time.Time     // 切尾后短暂不接新片
 	CurEnd     *atomic.Int64 // 通道自持终点（切尾命令直改，帧循环每帧读）
 	Alive      *atomic.Bool  // 存活旗（旗倒自毁）
-	StartedAt  time.Time     // 建流时刻（切尾最小存活期判定）
 }
 
 // ChanReport：单通道回执快照。
@@ -61,7 +60,6 @@ type ChanReport struct {
 	// Trace：这条通道的终身轨迹（形态分段与投影）。
 	Trace     *trace
 	Cooldown  time.Time
-	StartedAt time.Time
 }
 
 // RobotReport：机器人回执（被问时现查现回）。
@@ -162,7 +160,7 @@ func (s *robotState) report() RobotReport {
 		Cooling:  s.cooling && now.Before(s.coolUntil),
 	}
 	for _, c := range s.chans {
-		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want, Cooldown: c.Cooldown, StartedAt: c.StartedAt}
+		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want, Cooldown: c.Cooldown}
 		cr.Trace = c.Trace
 		rep.Chans = append(rep.Chans, cr)
 	}
@@ -312,7 +310,7 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	tr := newTrace()
 	r.st.chans = append(r.st.chans, &ChanStat{
 		ID: id, State: chanDial, Spans: []cache.Span{{Start: 0, End: transport.ProbeLen}},
-		CurEnd: curEnd, Alive: alive, Trace: tr, StartedAt: time.Now(),
+		CurEnd: curEnd, Alive: alive, Trace: tr,
 	})
 	r.probeStreamID = id
 	h := chanHandle{id: id, jobs: make(chan spanJob, 64), open: true}
@@ -492,7 +490,6 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		r.st.chans = append(r.st.chans, &ChanStat{
 			ID: sid, State: chanBusy, InFlight: length,
 			Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive, Trace: tr,
-			StartedAt: time.Now(),
 		})
 		if !r.sendJob(r.chan0, spanJob{sp: m.sp, id: sid, curEnd: curEnd, alive: alive, trace: tr}) {
 			if c := r.chanByID(sid); c != nil {

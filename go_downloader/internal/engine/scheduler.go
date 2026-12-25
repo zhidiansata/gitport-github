@@ -13,10 +13,8 @@ const (
 	defaultMaxStreams   = 32                      // settings 未给 accelThreads 时的在途流上限兜底
 	maxStreamsPerSource = 12                      // 单来源常驻 h2 上的流上限
 	cool                = 3 * time.Second         // 静默/拨号失败冷却期
-	accelTrigger        = 3 * time.Second         // 加速器起跑触发
-	accelInterval       = 1000 * time.Millisecond // 加速器周期
-	minStreamAge        = 2000 * time.Millisecond // 新流允许被切尾的最小存活期
-	minKeepBytes        = 64 << 10                // 切尾最小留量，杜绝 1 字节空转
+	accelTrigger        = 1500 * time.Millisecond // 加速器起跑触发
+	accelBatch          = 32                      // 单轮切尾片数上限
 	cutOverMS           = 2000.0                  // 切尾门槛：剩余工作量 >2s
 	keepMS              = 900.0                   // 切尾保留 0.9s
 	cutMinMS            = 1100.0                  // 切出量下限 1.1s
@@ -29,6 +27,7 @@ const (
 type DispatchState struct {
 	pending    []cache.Span // 队首 = 下标 0
 	spansReady bool
+	accelDone  bool
 }
 
 // cutSpans：均分切块——[start,end) 切 n 片等大（末片吸收尾差）、首尾相接。
