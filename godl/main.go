@@ -1,7 +1,7 @@
 // godl：独立多来源下载 CLI（Go 版 gitport 下载器）。
 // 浏览器下载经主程序 --proxy-request <host> <path_and_query> 转交，本侧拼 URL；
-// 走主程序 7820 的 DLT1 裸 TCP 隧道（选 IP/竞速全在主程序侧），隧道上跑 utls TLS(ALPN h2) + h2；
-// 只读 settings.json（镜像源 + 加速片数 + 默认下载目录），镜像带 SNI、GitHub 全系无 SNI；
+// 经 Named Pipe 向主程序 TLS Broker 申请已握手的明文 h2 通道（选 IP/竞速/无 SNI 与带 SNI 握手全在主程序侧）；
+// 只读 settings.json（镜像源 + 加速片数 + 默认下载目录）；
 // 总进度写 .cache/godl_status.json 给主程序 WebUI，明细日志写 .cache/godl.log；
 // 多通道分段并发：探路 → 切片 → ECT 派发 → 加速器切尾 → 对账 → 绝对位置落盘 → 收尾。
 package main
@@ -128,11 +128,11 @@ func reorderArgs(argv []string) []string {
 }
 
 func main() {
-	var outDir, settingsPath, uiMode, logPath, proxyAddr string
+	defer CloseBroker() // CLI 退出即关控制管道，主程序释放全部租约
+	var outDir, settingsPath, uiMode, logPath string
 	var proxyReq bool
 	flag.StringVar(&outDir, "out", "", "保存目录（默认 settings.json 的 downloadPath，空则当前目录）")
 	flag.StringVar(&settingsPath, "settings", "", "settings.json 路径（默认 exe 同目录）")
-	flag.StringVar(&proxyAddr, "proxy", "127.0.0.1:7820", "主程序下载通道服务地址（DLT1）")
 	flag.StringVar(&uiMode, "ui", "plain", "输出模式: plain|json")
 	flag.StringVar(&logPath, "log", "", "全量事件日志文件（默认 exe 同目录 .cache/godl.log，追加）")
 	flag.BoolVar(&proxyReq, "proxy-request", false, "代理转交模式：位置参数为 <host> <path_and_query>，由本侧拼 URL")
@@ -153,7 +153,7 @@ func main() {
 		url = flag.Arg(0)
 	}
 	if url == "" {
-		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--proxy 主程序通道地址] [--settings 路径] [--ui plain|json] [--log 文件]")
+		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--settings 路径] [--ui plain|json] [--log 文件]")
 		os.Exit(2)
 	}
 	if settingsPath == "" {
@@ -188,11 +188,11 @@ func main() {
 	bell := make(chan struct{}, 1)
 	eng := &engine{
 		url: url, saveDir: outDir, accelThreads: accel,
-		agg: agg, svcAddr: proxyAddr,
+		agg: agg,
 		cs: cs, probe: probe, bell: bell,
 	}
 	for _, s := range sources {
-		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, outDir, cs, probe, agg, proxyAddr, bell))
+		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, outDir, cs, probe, agg, bell))
 	}
 	cancelFn := func() {
 		cs.cancel.Store(true)

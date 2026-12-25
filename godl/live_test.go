@@ -21,11 +21,11 @@ func TestLiveEngine(t *testing.T) {
 	bell := make(chan struct{}, 1)
 	eng := &engine{
 		url: url, saveDir: t.TempDir(), accelThreads: accel,
-		agg: agg, svcAddr: "127.0.0.1:7820",
+		agg: agg,
 		cs: cs, probe: probe, bell: bell,
 	}
 	for _, s := range sources {
-		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, eng.saveDir, cs, probe, agg, "127.0.0.1:7820", bell))
+		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, eng.saveDir, cs, probe, agg, bell))
 	}
 	coreDone := make(chan error, 1)
 	go func() { coreDone <- eng.run() }()

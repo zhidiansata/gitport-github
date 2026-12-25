@@ -20,7 +20,6 @@ type engine struct {
 	saveDir      string
 	accelThreads int
 	agg          *Agg
-	svcAddr      string
 	cs           *cancelState
 	probe        *probeState
 	bell         chan struct{}
@@ -554,6 +553,7 @@ func (e *engine) mainLoop() error {
 				if streamError != "" {
 					return errors.New(streamError)
 				}
+				e.agg.Progress(totalDone.Load(), e.probeTotal(), 0, 0, time.Since(e.startedAt))
 				e.agg.Finish("")
 				return nil
 			}

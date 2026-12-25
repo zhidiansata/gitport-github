@@ -1,119 +1,133 @@
-// 通道连接：向主程序的下载通道服务（DLT1 行协议）要一条裸 TCP 隧道，再在隧道上跑 utls TLS(ALPN h2) + h2。
-// 上游选 IP/竞速/防干扰拨号全部归主程序（它生产在跑的那套）；CLI 只负责 TLS——
-// 透传看不见 ClientHello，SNI 只按来源决定：Cloudflare 镜像带 SNI=host，GitHub 全系不带 SNI。
-// 协议必须 h2：GitHub 边缘节点对无 SNI 连接只伺候 h2（h1 请求被直接断连，实测；
-// 主程序上游 require_alpn("h2") 同款），这也让跟跳换 host 变成同连接换流。
-// 主程序不在 = 拨隧道失败 = 来源下架，无回退（CLI 是主程序的附属）。
+// 通道连接：通过 Windows Named Pipe 向主程序 TLS Broker 申请一条已完成握手的明文 h2 通道。
+// 控制管道 \\.\pipe\GitPort.Broker 收发 Acquire 请求，主程序按路由表完成 BoringSSL 握手
+// （表内无 SNI+h2、表外带 SNI+h2），返回 \\.\pipe\GitPort.Lease.<id> 数据管道名；
+// CLI 连上数据管道后直接跑 HTTP/2，不做 TLS 握手、不认路由表、不认镜像。
+// 控制管道随 CLI 进程保持打开；关闭即主程序释放该 CLI 名下全部租约。
 package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
+	"github.com/Microsoft/go-winio"
 	"golang.org/x/net/http2"
 )
 
 const (
-	tlsTimeout  = 1500 * time.Millisecond // TLS 握手限时（对齐 config.rs）
-	lineTimeout = 5 * time.Second         // DLT1 回执行限时（主程序侧行读取同限）
+	brokerControlPipe = `\\.\pipe\GitPort.Broker`
+	lineTimeout       = 5 * time.Second
 )
+
+var dialPipeTimeout = 2 * time.Second
 
 // browserUA：恒定浏览器 UA（对齐 upstream.rs BROWSER_UA）。
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-// utlsHandshake：Chrome 指纹握手（sni 传空 = 无 SNI；证书不校验；ALPN 只报 h2——边缘节点对无 SNI 只伺候 h2）。
-func utlsHandshake(raw net.Conn, sni string) (net.Conn, error) {
-	cfg := &utls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
-	}
-	c := utls.UClient(raw, cfg, utls.HelloChrome_120)
-	_ = c.SetDeadline(time.Now().Add(tlsTimeout))
-	if err := c.Handshake(); err != nil {
-		_ = raw.Close()
-		return nil, fmt.Errorf("TLS 握手失败: %w", err)
-	}
-	_ = c.SetDeadline(time.Time{})
-	return c, nil
+type brokerReply struct {
+	OK      bool   `json:"ok"`
+	Pipe    string `json:"pipe"`
+	ALPN    string `json:"alpn"`
+	PeerIP  string `json:"peer_ip"`
+	Error   string `json:"error"`
 }
 
-// dialTunnel：向主程序通道服务要一条到 host:443 的裸 TCP 隧道（DLT1 行协议）。
-// 返回的连接从行尾之后开始——它的第一段字节就是 CLI 的 ClientHello。
-func dialTunnel(svcAddr, host string) (net.Conn, string, error) {
-	c, err := net.DialTimeout("tcp", svcAddr, 2*time.Second)
-	if err != nil {
-		return nil, "", fmt.Errorf("主程序通道服务不可达(%s): %v", svcAddr, err)
-	}
-	_ = c.(*net.TCPConn).SetNoDelay(true)
-	// 回执行限时：失败/超时都直接断开报错（无回退）。
-	_ = c.SetDeadline(time.Now().Add(lineTimeout))
-	if _, err := fmt.Fprintf(c, "DLT1 %s:443\n", host); err != nil {
-		_ = c.Close()
-		return nil, "", fmt.Errorf("隧道请求发送失败: %v", err)
-	}
-	line, err := bufio.NewReader(c).ReadString('\n')
-	// 注：服务端把 "OK ip\n" 单独一写、随后静等隧道字节，行后不可能有数据在途，
-	// bufio 读过界在这里不成立（与 Rust 侧逐字节读等价安全）。
-	if err != nil {
-		_ = c.Close()
-		return nil, "", fmt.Errorf("隧道回执读取失败: %v", err)
-	}
-	_ = c.SetDeadline(time.Time{})
-	line = strings.TrimRight(line, "\r\n")
-	switch {
-	case strings.HasPrefix(line, "OK "):
-		return c, strings.TrimSpace(strings.TrimPrefix(line, "OK ")), nil
-	case strings.HasPrefix(line, "ERR "):
-		_ = c.Close()
-		return nil, "", fmt.Errorf("主程序拒绝隧道(%s): %s", host, strings.TrimPrefix(line, "ERR "))
-	default:
-		_ = c.Close()
-		return nil, "", fmt.Errorf("隧道回执不认识(非 DLT1 服务?): %q", line)
+var (
+	brokerMu   sync.Mutex
+	brokerCtrl net.Conn // 控制管道，CLI 退出时才关
+)
+
+// CloseBroker：CLI 退出时关闭控制管道，主程序据此清理全部租约。
+func CloseBroker() {
+	brokerMu.Lock()
+	defer brokerMu.Unlock()
+	if brokerCtrl != nil {
+		_ = brokerCtrl.Close()
+		brokerCtrl = nil
 	}
 }
 
-// chanConn：通道的 h2 连接（一条隧道一条 TLS，一条 TLS 一条 h2 连接，片请求在其上顺序跑流）。
-// pre 是通道建立时已建好的隧道+TLS 连接：首个请求直接用它（先建后给边界的"建"就是真建连）；
-// 跟跳换 host / 连接死亡时 dialLeg 重拨（新隧道新 h2 连接，旧连接关闭）。
+// dialTunnel：向主程序申请一条到 host:443 的已握手明文 h2 通道，返回数据管道连接与对端 IP。
+func dialTunnel(host string) (net.Conn, string, error) {
+	brokerMu.Lock()
+	if brokerCtrl == nil {
+		c, err := winio.DialPipe(brokerControlPipe, &dialPipeTimeout)
+		if err != nil {
+			brokerMu.Unlock()
+			return nil, "", fmt.Errorf("主程序 TLS Broker 不可达(未启动?): %v", err)
+		}
+		brokerCtrl = c
+	}
+	ctrl := brokerCtrl
+	req, _ := json.Marshal(struct {
+		Op   string `json:"op"`
+		Host string `json:"host"`
+	}{Op: "acquire", Host: host})
+	_ = ctrl.SetDeadline(time.Now().Add(lineTimeout))
+	_, err := fmt.Fprintf(ctrl, "%s\n", req)
+	if err != nil {
+		_ = ctrl.Close()
+		brokerCtrl = nil
+		brokerMu.Unlock()
+		return nil, "", fmt.Errorf("通道请求发送失败: %v", err)
+	}
+	line, err := bufio.NewReader(ctrl).ReadString('\n')
+	if err != nil {
+		_ = ctrl.Close()
+		brokerCtrl = nil
+		brokerMu.Unlock()
+		return nil, "", fmt.Errorf("通道回执读取失败: %v", err)
+	}
+	_ = ctrl.SetDeadline(time.Time{})
+	brokerMu.Unlock()
+
+	var rep brokerReply
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &rep); err != nil {
+		return nil, "", fmt.Errorf("通道回执不认识(非 TLS Broker?): %q", line)
+	}
+	if !rep.OK {
+		return nil, "", fmt.Errorf("主程序拒绝通道(%s): %s", host, rep.Error)
+	}
+	if rep.ALPN != "h2" || rep.Pipe == "" {
+		return nil, "", fmt.Errorf("主程序返回的通道协议不符(alpn=%q)", rep.ALPN)
+	}
+	conn, err := winio.DialPipe(rep.Pipe, &dialPipeTimeout)
+	if err != nil {
+		return nil, "", fmt.Errorf("数据管道连接失败(%s): %v", rep.Pipe, err)
+	}
+	return conn, rep.PeerIP, nil
+}
+
+// chanConn：通道的 h2 连接（一条租约一条明文 h2 连接，片请求在其上顺序跑流）。
+// pre 是通道建立时已建好的明文 h2 流；跟跳换 host / 连接死亡时 dialLeg 重拨新租约。
 type chanConn struct {
 	cc       *http2.ClientConn
-	svcAddr  string
-	mirror   bool
 	endpoint string
 }
 
-func newChanConn(pre net.Conn, svcAddr string, mirror bool) (*chanConn, error) {
+func newChanConn(pre net.Conn) (*chanConn, error) {
 	cc, err := (&http2.Transport{}).NewClientConn(pre)
 	if err != nil {
 		_ = pre.Close()
 		return nil, fmt.Errorf("h2 建连失败: %w", err)
 	}
-	return &chanConn{cc: cc, svcAddr: svcAddr, mirror: mirror}, nil
+	return &chanConn{cc: cc}, nil
 }
 
-// dialLeg：跟跳换 host / 重拨——新隧道 + 新 TLS + 新 h2 连接，旧连接关闭。
+// dialLeg：跟跳换 host / 重拨——新租约 + 新 h2 连接，旧连接关闭。
 func (c *chanConn) dialLeg(host string) error {
 	c.close()
-	conn, endpoint, err := dialTunnel(c.svcAddr, host)
+	conn, endpoint, err := dialTunnel(host)
 	if err != nil {
 		return err
 	}
-	sni := ""
-	if c.mirror {
-		sni = host
-	}
-	tlsC, err := utlsHandshake(conn, sni)
+	cc, err := (&http2.Transport{}).NewClientConn(conn)
 	if err != nil {
-		return err
-	}
-	cc, err := (&http2.Transport{}).NewClientConn(tlsC)
-	if err != nil {
-		_ = tlsC.Close()
+		_ = conn.Close()
 		return err
 	}
 	c.cc, c.endpoint = cc, endpoint

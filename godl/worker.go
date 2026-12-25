@@ -366,8 +366,6 @@ type chanEnv struct {
 	cs        *cancelState
 	probe     *probeState
 	agg       *Agg
-	svcAddr   string              // 主程序下载通道服务（DLT1）
-	mirror    bool              // 是否 Cloudflare 镜像来源（仅镜像带 SNI=host）
 	saveDir   string
 	robotTx   chan<- robotMsg
 }
@@ -396,7 +394,7 @@ var chanSeq atomic.Uint64
 
 // spawnRobot：起一个来源机器人（第 0 通道在此建立，探路片就绪后交付）。
 func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState, probe *probeState,
-	agg *Agg, svcAddr string, bell chan struct{}) *robot {
+	agg *Agg, bell chan struct{}) *robot {
 	r := &robot{
 		label0:  label0,
 		baseURL: kind.initialURL(),
@@ -407,7 +405,7 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 		done:    make(chan struct{}),
 		agg:     agg,
 		env: &chanEnv{
-			cs: cs, probe: probe, agg: agg, svcAddr: svcAddr, mirror: kind.mirror,
+			cs: cs, probe: probe, agg: agg,
 			saveDir: saveDir,
 			robotTx: nil, // 下面补
 		},

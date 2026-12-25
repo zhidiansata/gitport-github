@@ -119,12 +119,12 @@ fn run() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
     }
-    // 下载通道服务：godl CLI 的专用口子（DLT1 行协议，仅绑 127.0.0.1），与代理同生命周期。
-    let dl_srv = Arc::new(server::dltun::DlTunnelServer {
+    // TLS Broker：godl CLI 的 Named Pipe 通道（不监听 TCP 端口），与代理同生命周期。
+    let broker_srv = Arc::new(server::broker::TlsBrokerServer {
         log: log_fn.clone(),
     });
-    if let Err(e) = server::dltun::start_dl_tunnel_with(&rt, dl_srv, config::DL_TUNNEL_PORT) {
-        log_fn(&format!("[DL隧道] 启动失败: {e}"));
+    if let Err(e) = server::broker::start_broker_with(&rt, broker_srv) {
+        log_fn(&format!("[TLS Broker] 启动失败: {e}"));
     }
     let t_proxy = t0.elapsed();
 
@@ -182,7 +182,7 @@ fn run() {
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);
-            server::dltun::stop_dl_tunnel(&rt);
+            server::broker::stop_broker(&rt);
         });
     });
     desktop::run(desktop::DesktopArgs {

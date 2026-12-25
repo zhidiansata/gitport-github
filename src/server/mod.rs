@@ -1,6 +1,6 @@
-//! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发 + 下载通道服务（dltun）。
+//! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发 + TLS Broker（Named Pipe）。
 
-pub mod dltun;
+pub mod broker;
 pub mod mitm;
 pub mod upstream;
 
