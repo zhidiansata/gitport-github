@@ -1,27 +1,31 @@
 ﻿use super::*;
 
-/// 造节点：只装注入的节点（行 = 注入 hosts ∪ content 名单，拨号边测试用）；
-/// 需要种子全集行的测试用 install_seed_routes()。
+/// 造节点：只装注入的节点（行 = 注入 hosts ∪ content 名单）；要种子全集用 install_seed_routes()。
 fn install_nodes(jsons: &[&str]) {
     let nodes: Vec<IpNode> = jsons
         .iter()
         .map(|j| {
             let spec: IpSpec = serde_json::from_str(j).expect("节点应可解析");
-            super::super::build_node(spec).expect("节点应可编译")
+            crate::robot::route_store::build_node(spec).expect("节点应可编译")
         })
         .collect();
-    install(nodes, super::super::seed_db().content);
+    install(nodes, crate::robot::route_store::seed_db().content);
 }
 
 /// 种子 content 名单必须能通过键校验（防手滑写坏种子静默丢行）。
 #[test]
 fn route_table_rows_all_valid() {
-    let keys = super::super::seed_db().content;
+    let keys = crate::robot::route_store::seed_db().content;
     let rows: Vec<RouteRow> = keys.iter().filter_map(|k| RouteRow::new(k, true).ok()).collect();
     assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
     assert_eq!(
         keys,
-        ["*.githubusercontent.com", "githubassets.com", "*.pximg.net"]
+        [
+            "*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
+            "githubassets.com",
+            "*.pximg.net",
+            "codeload.github.com"
+        ]
     );
 }
 
@@ -50,6 +54,7 @@ fn longest_key_wins() {
     );
 }
 
+
 /// `*.x` 与裸 `x` 同 rank：子域必须落到 `*.x`，裸域仍走 `x`。
 #[test]
 fn star_row_wins_subdomains_on_tie() {
@@ -77,7 +82,7 @@ fn key_covers_self_and_subdomains() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(route_for("github.com").is_some(), "裸域");
     assert!(route_for("www.github.com").is_some(), "一级子域");
     assert!(route_for("a.b.github.com").is_some(), "多级子域");
@@ -99,7 +104,7 @@ fn detail_key_beats_parent_wildcard() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(
         !is_content("objects-origin.githubusercontent.com"),
         "资产域明细行压过内容通配"
@@ -113,13 +118,37 @@ fn detail_key_beats_parent_wildcard() {
     assert!(is_managed("avatars.githubusercontent.com"));
 }
 
+/// 括号排除：通配覆盖子域，但括号里点名的子域不算内容域、也不被该通配拨号兜住。
+#[test]
+fn wildcard_exclusion_keeps_detail_rows_session() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(viewscreen,copilot-*)"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["viewscreen.githubusercontent.com"]}"#,
+    ]);
+    // 通配本身仍是内容域，未点名的子域被它覆盖。
+    assert!(is_content("avatars.githubusercontent.com"));
+    // 点名排除的子域：通配不认，落到自己的显式行（会话域）。
+    assert!(!is_content("viewscreen.githubusercontent.com"));
+    assert_eq!(
+        dial_targets("viewscreen.githubusercontent.com").expect("应有显式行")[0].ip,
+        "1.1.1.1"
+    );
+    // `copilot-*` 后缀通配：copilot-proxy 命中排除，落到通配自己的 IP（此处无显式行）。
+    assert!(!is_content("copilot-proxy.githubusercontent.com"));
+    // 未被排除的兄弟子域照旧内容域。
+    assert!(is_content("objects.githubusercontent.com"));
+}
+
 /// 域名与 key 大小写不敏感。
 #[test]
 fn host_and_key_case_insensitive() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(route_for("api.GITHUB.com").is_some());
     assert!(route_for("GitHub.COM").is_some());
 }
@@ -130,22 +159,21 @@ fn classification_is_hardcoded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(is_content("a.githubusercontent.com"));
     assert!(is_content("githubassets.com"));
     assert!(!is_content("docs.github.com"), "docs 家族压过 session 通配");
     assert!(is_managed("docs.github.com"));
 }
 
-/// PAC 名单：全部路由行走代理，直连列表恒空（github 族没有直连行）。
+/// PAC 名单：全部路由行走代理。
 #[test]
 fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
-    let (proxy, direct) = pac_lists();
-    assert!(direct.is_empty(), "直连列表恒空");
+    crate::robot::route_store::install_seed_routes();
+    let proxy = pac_lists();
     assert!(
         proxy.contains(&"githubusercontent.com".to_string()),
         "裸键进代理名单: {proxy:?}"
@@ -159,11 +187,11 @@ fn cursor_keys_follow_routes() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     let keys = cursor_keys();
     assert!(
-        keys.contains(&"codeload.github.com".to_string()),
-        "下载域已并入 session，占游标键（下载门点名 h1.1 与浏览同游标）: {keys:?}"
+        !keys.contains(&"codeload.github.com".to_string()),
+        "codeload 已归入内容域，竞速选路不占游标键: {keys:?}"
     );
     assert!(
         keys.contains(&"docs.github.com".to_string()),
@@ -200,7 +228,7 @@ fn latency_note_and_sink_semantics() {
         )
         .unwrap(),
     )
-    .unwrap()], super::super::seed_db().content);
+    .unwrap()], crate::robot::route_store::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     let lat = |ip: &str| {
@@ -226,9 +254,9 @@ fn build_node_rejects_non_single_ip() {
     assert!(crate::pool::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
 }
 
-/// dial_targets：按路由键汇边、去重、滤黑边。
+/// dial_targets：按路由键汇边、去重。
 #[test]
-fn dial_targets_dedup_and_filter() {
+fn dial_targets_dedup() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -239,41 +267,19 @@ fn dial_targets_dedup_and_filter() {
     ]);
     let t = dial_targets("github.com").expect("应命中");
     assert_eq!(t.len(), 2, "同 IP 去重");
-    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
-    let t2 = dial_targets("github.com").expect("应命中");
-    assert_eq!(t2.len(), 1, "黑边被滤");
-    assert_eq!(t2[0].ip, "2.2.2.2");
-    crate::pool::edges::clear_all();
-    let t3 = dial_targets("github.com").expect("应命中");
-    assert_eq!(t3.len(), 2, "清黑后恢复");
-    crate::pool::edges::clear_all();
+    assert_eq!(t[0].ip, "1.1.1.1");
+    assert_eq!(t[1].ip, "2.2.2.2");
 }
 
-/// 全黑 → Some(空)，调用方走 fallback；表外 → None。
+/// 表外域名 → None（在表内恒有候选，无冷却过滤）。
 #[test]
-fn dial_targets_empty_vs_none() {
+fn dial_targets_none_for_offtable_host() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
-    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
-    let t = dial_targets("github.com").expect("在表内");
-    assert!(t.is_empty(), "全黑 = 空组走 fallback");
+    assert!(dial_targets("github.com").is_some(), "在表内应有候选");
     assert!(dial_targets("other.example").is_none(), "表外 = None");
-    crate::pool::edges::clear_all();
-}
-
-/// 通配键子域：边冷却按路由键记账才能滤到。
-#[test]
-fn wildcard_key_stall_filters_subdomain_dial() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["*.githubusercontent.com"]}"#]);
-    crate::pool::edges::mark_stall("1.1.1.1", "*.githubusercontent.com");
-    let t = dial_targets("raw.githubusercontent.com").expect("通配命中");
-    assert!(t.is_empty(), "按路由键记的冷却必须滤到子域查询");
-    crate::pool::edges::clear_all();
 }
 
 /// 渲染族六域必须拨 k8s 边缘，不得落 Fastly 池。
@@ -282,7 +288,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     const FAMILY: [&str; 6] = [
         "notebooks.githubusercontent.com",
         "render.githubusercontent.com",
@@ -321,7 +327,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
             "{h} 不得混入 k8s 边"
         );
     }
-    // 既有渲染域不回退：viewscreen/objects-origin 仍拨 k8s 边。
+    // viewscreen/objects-origin 仍拨 k8s 边。
     for h in [
         "viewscreen.githubusercontent.com",
         "objects-origin.githubusercontent.com",
@@ -363,7 +369,7 @@ fn ech_flag_flows_to_targets_and_survives_save() {
         "缺 ech 键归 None"
     );
     // 回写：ech 键保留（空值节点不写键）。
-    let saved = super::super::encode_routes();
+    let saved = crate::robot::route_store::encode_routes();
     assert!(saved.contains("\"ech\": \"cloudflare-ech.com\""), "回写应带 ech 键: {saved}");
     assert!(!saved.contains("\"ech\": \"\""), "空 ech 不应写盘: {saved}");
 }

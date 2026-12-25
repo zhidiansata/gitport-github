@@ -1,22 +1,16 @@
-﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则。
+﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算。
 //! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
-use super::protocol::{empty_body, BoxBody};
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
-use crate::robot::hands::{self as hands, Dialed};
+use crate::robot::hands::Dialed;
 use crate::util::{lock, LogFn};
 use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
 use bytes::Bytes;
 use http::{Request, Uri};
 use http_body_util::BodyExt;
 use hyper::Response;
-use hyper_util::client::legacy::Client as LegacyClient;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use hyper_util::rt::TokioIo;
 use std::time::{Duration, Instant};
-use tower_service::Service;
 
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
@@ -142,10 +136,8 @@ pub async fn h2_open_stream(
     // 每次开流刷新连接空闲期。
     {
         let mut g = lock(conn_pool());
-        if let Some(h) = g.get_mut(&up.ip) {
-            if let Some(c) = h.iter_mut().find(|c| c.up.id == up.id) {
-                c.last_used = now_secs();
-            }
+        if let Some(c) = g.get_mut(&up.id) {
+            c.last_used = now_secs();
         }
     }
     let mut send = up.send.clone();
@@ -219,58 +211,69 @@ pub fn h2_spawn_pump(
                 }
             }
         }
-        let _ = send.send_data(Bytes::new(), true); // 干净收尾: EOS
+        let _ = send.send_data(Bytes::new(), true);
         (log)(&format!("[上游] 请求体转发完成: {sent}B"));
     })
 }
-#[derive(Clone)]
-pub struct MirrorConnector {
-    log: LogFn,
-}
-impl Service<Uri> for MirrorConnector {
-    type Response = TokioIo<Dialed>;
-    type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<TokioIo<Dialed>, std::io::Error>> + Send>>;
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let host = uri.host().unwrap_or("").to_lowercase();
-        let log = self.log.clone();
-        Box::pin(async move {
-            let t0 = std::time::Instant::now();
-            let tls = hands::dial_tls_simple(&host).await?;
-            let alpn = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-            (log)(&format!(
-                "[镜像拨号] {host} TLS {}ms alpn={}",
-                t0.elapsed().as_millis(),
-                String::from_utf8_lossy(alpn)
-            ));
-            Ok(TokioIo::new(Dialed::Tls(tls)))
-        })
-    }
-}
-const MIRROR_POOL_MAX_IDLE: usize = 4;
-const MIRROR_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/* ---------- h1 发送原语（镜像试探专用） ---------- */
 
-static MIRROR_CLIENT: std::sync::OnceLock<LegacyClient<MirrorConnector, BoxBody>> =
-    std::sync::OnceLock::new();
-
-/// 镜像腿共享客户端（进程内单例）：ALPN 出 h2 时 legacy 自动切 h2 驱动，连接多路复用。
-pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxBody> {
-    MIRROR_CLIENT.get_or_init(|| {
-        let mut b = LegacyClient::builder(TokioExecutor::new());
-        b.pool_max_idle_per_host(MIRROR_POOL_MAX_IDLE)
-            .pool_idle_timeout(MIRROR_POOL_IDLE)
-            // pool_idle_timeout 须配 pool_timer 才生效。
-            .pool_timer(hyper_util::rt::TokioTimer::new())
-            .retry_canceled_requests(true)
-            // h2 窗口顶到 2^31−1（默认 64KB 太窄）：新流一次灌满，窗口不预分配内存、背压靠 release_capacity。
-            .http2_initial_stream_window_size(i32::MAX as u32)
-            .http2_initial_connection_window_size(i32::MAX as u32);
-        b.build(MirrorConnector { log: log.clone() })
-    })
+/// hyper h1 不自动补 Host，绝对-form 会被服务端路由到默认后端；发送前改 origin-form + 显式补 Host。
+pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {
+    let host = req
+        .uri()
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("h1 请求缺 authority: {}", req.uri()))?
+        .to_string();
+    let origin = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    *req.uri_mut() = origin
+        .parse()
+        .map_err(|e| format!("origin-form 改写失败({origin}): {e}"))?;
+    let value = hyper::header::HeaderValue::from_str(&host)
+        .map_err(|e| format!("host 头构造失败({host}): {e}"))?;
+    req.headers_mut().insert("host", value);
+    Ok(req)
 }
+
+/// h1 发送栈：一条连接一个请求，连接随响应体用完即弃，连接任务读完体自灭。
+pub(crate) async fn h1_send(
+    dialed: Dialed,
+    req: hyper::Request<BoxBody>,
+) -> Result<hyper::Response<BoxBody>, String> {
+    let req = h1_origin_form(req)?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
+        .await
+        .map_err(|e| format!("h1 握手失败: {e}"))?;
+    tokio::spawn(conn);
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("h1 发送: {e}"))?;
+    Ok(resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
+}
+
+/// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
+pub fn get_range(
+    url: &str,
+    first: u64,
+    last: u64,
+    extra: impl IntoIterator<Item = (&'static str, hyper::header::HeaderValue)>,
+) -> Result<hyper::Request<BoxBody>, String> {
+    let mut b = hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(url)
+        .header(http::header::USER_AGENT, BROWSER_UA)
+        .header(http::header::RANGE, format!("bytes={first}-{last}"));
+    for (name, value) in extra {
+        b = b.header(name, value);
+    }
+    b.body(empty_body()).map_err(|e| format!("请求构造失败({e})"))
+}
+
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 
 /// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
@@ -293,21 +296,20 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
             continue;
         };
         if rest.is_empty() {
-            return true; // 裸 token = 默认接受
+            return true;
         }
         let Some(params) = rest.strip_prefix(';') else {
             continue; // 前缀误中（"gzipx" 之于 "gzip"），跳过
         };
         for kv in params.split(';') {
             if let Some(q) = kv.strip_prefix("q=") {
-                // q=0 / 0.0 / 0.000 = 明确拒绝
                 let zero = q == "0"
                     || q.strip_prefix("0.")
                         .is_some_and(|rest| rest.chars().all(|c| c == '0'));
                 return !zero;
             }
         }
-        return true; // 有 token 无 q 参数 = 接受
+        return true;
     }
     false
 }
@@ -320,17 +322,6 @@ pub fn accepts_gzip<B>(req: &hyper::Request<B>) -> bool {
 /// 客户端是否接受 br（Brotli，比 gzip 小约 16%）。
 pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
     accepts_token(req, "br")
-}
-
-/// 编码档：br 优先、gzip 兜底、否则 identity；强制编码与缓存解析同源。
-pub fn encoding_bucket<B>(req: &hyper::Request<B>) -> &'static str {
-    if accepts_brotli(req) {
-        "br"
-    } else if accepts_gzip(req) {
-        "gzip"
-    } else {
-        "identity"
-    }
 }
 
 /// 重写上游请求：绝对 URL 化 + 剥代理头；嗅探型 host 强制压缩协商。
@@ -388,6 +379,23 @@ pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     .chain(tail_stream.map(|r| r.map(hyper::body::Frame::data)));
     BoxBody::new(http_body_util::StreamBody::new(stream))
 }
+
+/* ---------- 服务层共用体类型：体别名与构造器、请求预算 ---------- */
+
+pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+pub type Incoming = hyper::body::Incoming;
+
+/// BoxBody 构造收口：Empty/Full + io 错误映射统一走此。
+pub fn empty_body() -> BoxBody {
+    BoxBody::new(http_body_util::Empty::<Bytes>::new().map_err(std::io::Error::other))
+}
+
+pub fn full_body(b: Bytes) -> BoxBody {
+    BoxBody::new(http_body_util::Full::new(b).map_err(std::io::Error::other))
+}
+
+/// 其他域响应头预算 2s。
+pub const REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 #[path = "../tests/server/upstream.rs"]

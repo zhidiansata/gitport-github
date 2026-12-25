@@ -1,11 +1,9 @@
-//! IP 串发测速：全部节点 IP 串发建通道（TCP+TLS），建连耗时即延迟，逐个掐断。
-//! latency 落盘 routes.json 并清游标；排序由 latency 升序 + 同 IP 互避接管。
+//! IP 串发测速：全部节点 IP 串发建通道，建连耗时即延迟；latency 落盘 routes.json 并清游标。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use super::hands::{self as dial, clear_cursors, clear_dead, note_dead};
-use super::msg_is_tcp_dead;
-use crate::pool::route;
+use super::hands::{self as dial, clear_cursors};
+use crate::robot::route;
 use crate::util::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -43,7 +41,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
         return "路由表未装载，无 IP 可测".into();
     }
     (log)(&format!(
-        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）{}",
+        "[IP 测速] 开始：{} 个 IP{}",
         targets.len(),
         if skipped > 0 {
             format!("，跳过 {skipped} 个 ech 节点(无 SNI 探不通)")
@@ -65,18 +63,12 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                     ));
                 }
                 route::set_latency(&t.ip, ms);
-                // 成功即清死亡退避。
-                clear_dead(&t.ip);
                 ok += 1;
                 rows.push(format!("{} 通，{}ms", t.ip, ms));
                 (log)(&format!("[IP 测速] {} 通，{}ms", t.ip, ms));
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
-                // TCP 失败进死亡退避（60s 起递增）；TLS 失败只把 latency 置 0。
-                if msg_is_tcp_dead(&e) {
-                    note_dead(&t.ip);
-                }
                 fail += 1;
                 rows.push(format!("{} 不通（{e}）", t.ip));
                 (log)(&format!("[IP 测速] {} 不通（{e}）", t.ip));
@@ -95,10 +87,24 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
     )
 }
 
+/// 远程种子重建后的自动测速：走同一套守卫，跑完写报告。
+/// 在 tokio runtime 内 spawn；返回是否真正获得执行权。
+pub fn auto_probe_after_rebuild(log: LogFn) -> bool {
+    if !probe_begin() {
+        return false;
+    }
+    tokio::spawn(async move {
+        let _done = ProbeGuard;
+        let report = probe_serial_domains(&log).await;
+        set_probe_report(Some(report));
+    });
+    true
+}
+
 /// 测速结果落盘：latency 回流 routes.json，游标全清（内存 + settings.json）。
 fn save_results() {
     clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘
-    crate::pool::save_routes_now();
+    crate::robot::route_store::save_routes_now();
     crate::settings::set_last_ips(Vec::new());
 }
 

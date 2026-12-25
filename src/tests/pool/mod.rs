@@ -1,16 +1,15 @@
-// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
+﻿// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-// 全局串行锁在 pool::TEST_LOCK：路由表/串发表/连接池都是进程级全局态。
 
 fn tmpdir() -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("gitport_test_{}_{n}", std::process::id()));
-    // 先删旧目录：防 pid 复用残留 routes/plans.json 干扰测试。
+    // 先删旧目录：防 pid 复用残留 routes.json 干扰测试。
     let _ = std::fs::remove_dir_all(&d);
     if let Err(e) = std::fs::create_dir_all(&d) {
         panic!("测试临时目录创建失败 {d:?}: {e}");
@@ -28,27 +27,9 @@ fn target_ips(host: &str) -> Vec<String> {
 }
 
 #[test]
-fn breakers_open_set_clear_by_host() {
-    // Breaker 行为由 SERIAL_COOL 覆盖验证。
-    let raw = "raw.githubusercontent.com";
-    let camo = "camo.githubusercontent.com";
-    assert!(!crate::robot::SERIAL_COOL.open(raw));
-    crate::robot::SERIAL_COOL.set(raw);
-    assert!(crate::robot::SERIAL_COOL.open(raw));
-    assert!(
-        !crate::robot::SERIAL_COOL.open(camo),
-        "冷却按 host 记账，不得串到同池其他域"
-    );
-    crate::robot::SERIAL_COOL.clear(raw);
-    assert!(!crate::robot::SERIAL_COOL.open(raw));
-}
-
-
-#[test]
 fn bad_route_row_does_not_wipe_table() {
     // 单条写坏只丢那一条，其余节点原样保留；原文件先备份。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     std::fs::write(
@@ -94,7 +75,6 @@ fn bad_route_row_does_not_wipe_table() {
 #[test]
 fn old_format_routes_rebuild_from_seeds() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     std::fs::write(
@@ -132,9 +112,8 @@ fn old_format_routes_rebuild_from_seeds() {
 
 #[test]
 fn former_direct_domains_now_pooled() {
-    // 原 direct 4 域已进池，hosts 行保留 pac 但不再直连。
+    // 原直连域进池：受管且有路由 IP 边，不再直连。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
@@ -154,7 +133,6 @@ fn former_direct_domains_now_pooled() {
 fn healthy_start_reads_disk_only() {
     // 读得到就只用磁盘表：内置表不补 IP/边，文件一个字节不动。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     let raw = r#"{
@@ -188,7 +166,6 @@ fn healthy_start_reads_disk_only() {
 fn unreadable_routes_triggers_rebuild_and_write() {
     // 读不到（文件缺失 / 内容写坏）→ 用内置表重建并写盘，坏文件留 .bak。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
@@ -213,7 +190,6 @@ fn unreadable_routes_triggers_rebuild_and_write() {
 #[test]
 fn encode_routes_roundtrip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let nodes: Vec<route::IpNode> = [
         r#"{"ip":"1.2.3.4","sni":"baidu.com","hosts":["github.com"]}"#,
         r#"{"ip":"5.6.7.8","sni":"baidu.com","hosts":["github.com"]}"#,
@@ -269,7 +245,7 @@ fn encode_routes_roundtrip() {
     let ips = back["ips"].as_array().expect("ips 应是数组");
     assert_eq!(ips.len(), 3);
     assert_eq!(ips[1]["ip"], "5.6.7.8");
-    // sni/verify 键已彻底删除：节点只剩 ip/hosts/latency。
+    // 节点只剩 ip/hosts/latency 键。
     assert!(ips[0].get("sni").is_none() && ips[0].get("verify").is_none(), "{b}");
     // routes 段只记 content 名单：查到 = 内容域，查不到 = 会话域（行由 ips 段派生）。
     let routes = back["routes"].as_object().expect("routes 段应是对象");
@@ -279,8 +255,10 @@ fn encode_routes_roundtrip() {
         .and_then(|v| v.as_array())
         .expect("content 名单应是域名数组");
     assert!(
-        content.iter().any(|x| x == "*.githubusercontent.com"),
-        "content 名单应含内容通配: {routes:?}"
+        content
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.starts_with("*.githubusercontent.com"))),
+        "content 名单应原样保留内容通配规则(含括号排除): {routes:?}"
     );
     assert!(
         !b.contains("\"key\""),
@@ -308,7 +286,6 @@ fn encode_routes_roundtrip() {
 fn legacy_routes_array_still_readable() {
     // 旧数组格式照读，且健康启动不改写文件（老用户手改表不遭重建）。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
@@ -326,16 +303,14 @@ fn legacy_routes_array_still_readable() {
 }
 
 #[test]
-fn grouped_routes_format_readable_and_download_classed() {
-    // 新分组格式 {"session": [...]} 照读；download 分组落成下载域。
+fn grouped_routes_format_readable_and_content_classed() {
+    // content 名单标注内容域走竞速；未标注的会话域走串发。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     let raw = r#"{
-  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com"]}],
+  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com", "codeload.github.com"]}],
   "routes": {
-    "session": ["github.com"],
-    "download": ["codeload.github.com"]
+    "content": ["codeload.github.com"]
   }
 }"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
@@ -347,20 +322,19 @@ fn grouped_routes_format_readable_and_download_classed() {
     );
     assert_eq!(
         crate::robot::host_class("codeload.github.com"),
-        crate::robot::HostClass::Download,
-        "download 分组应落成下载域"
+        crate::robot::HostClass::Race,
+        "content 名单应落成竞速域"
     );
     assert_eq!(
         crate::robot::host_class("api.github.com"),
         crate::robot::HostClass::Session,
-        "session 分组落成会话域"
+        "未标注的落成会话域"
     );
 }
 
 #[test]
 fn cursor_park_is_memory_only_and_freezes_order() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
@@ -388,9 +362,8 @@ fn cursor_park_is_memory_only_and_freezes_order() {
 }
 
 #[test]
-fn cursor_advance_on_failure_then_park_on_success() {
+fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
@@ -401,13 +374,29 @@ fn cursor_advance_on_failure_then_park_on_success() {
     let head = base[0].clone();
     let next = base[1].clone();
 
-    // 失败:记号前移到圈中下一候选
+    // 先驻留 head、并给它一条非零延迟，才能看出失败时是否被清 0。
+    cursor_note("github.com", &head, true);
+    route::set_latency(&head, 500);
+    assert_eq!(
+        crate::robot::hands::cursor_of(&key).as_deref(),
+        Some(head.as_str()),
+        "前提: 游标驻留 head"
+    );
+
+    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选。
     cursor_note("github.com", &head, false);
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(next.as_str()),
-        "失败后记号应前移到下一候选"
+        Some(""),
+        "失败后游标应清空(空串), 下次按延迟重选"
     );
+    let latency = route::dial_targets("github.com")
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ip == head)
+        .unwrap()
+        .latency;
+    assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
 
     // 成功:记号驻留;表序全程未变
     cursor_note("github.com", &next, true);
@@ -419,26 +408,10 @@ fn cursor_advance_on_failure_then_park_on_success() {
     );
 }
 
-/// 成功清黑：421 拉黑的边被一次成功拨号/请求洗白。
+/// 内容域竞速选路，游标无人读：成功不落游标。
 #[test]
-fn success_clears_bad_edge() {
+fn content_host_success_never_parks_cursor() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
-    let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
-    serial_load(&dir, Vec::new(), None);
-    let ip = target_ips("github.com")[0].clone();
-    edges::mark_reject(&ip, "github.com");
-    assert!(edges::is_bad(&ip, "github.com"));
-    cursor_note("github.com", &ip, true);
-    assert!(!edges::is_bad(&ip, "github.com"), "成功必须清黑");
-}
-
-/// 内容域竞速选路，游标无人读：成功不落游标；但清边冷却的兼职保留（421 洗白）。
-#[test]
-fn content_host_success_never_parks_cursor_but_clears_edges() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
@@ -448,44 +421,19 @@ fn content_host_success_never_parks_cursor_but_clears_edges() {
         .expect("内容域应有路由")
         .key
         .clone();
-    edges::mark_reject(&ip, &key);
     cursor_note(host, &ip, true);
     assert_eq!(
         crate::robot::hands::cursor_of(&key),
         None,
         "内容域成功不该落游标(竞速选路无人读)"
     );
-    assert!(!edges::is_bad(&ip, &key), "内容域成功仍要洗白 421 短冷却");
 }
 
-/// 风控冷却免疫成功回写（block 页也算成功 HTTP 交换）。
-#[test]
-fn risk_cooldown_survives_success_note() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
-    let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
-    serial_load(&dir, Vec::new(), None);
-    let ip = target_ips("github.com")[0].clone();
-    edges::mark_risk(&ip, "github.com");
-    assert!(edges::is_bad(&ip, "github.com"));
-    cursor_note("github.com", &ip, true);
-    assert!(
-        edges::is_bad(&ip, "github.com"),
-        "风控冷却不得被成功回写清掉"
-    );
-    // 活着的风控冷却也不被短冷却降级成"可清"
-    edges::mark_stall(&ip, "github.com");
-    cursor_note("github.com", &ip, true);
-    assert!(edges::is_bad(&ip, "github.com"), "短冷却不得降级活着的风控");
-}
-
-/// 串发重试：TCP 拒→沿圈到活条→驻留+死亡退避。
+/// 串发重试：TCP 拒→沿圈到活条→驻留。
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     // 只有 127.0.0.2 在监听；127.0.0.1 的同端口连接会被立刻拒绝。
     let Ok(ln) = tokio::net::TcpListener::bind("127.0.0.2:0").await else {
         eprintln!("跳过: 本机绑不了 127.0.0.2(回环 /8 行为不同), 串发实测留给真机");
@@ -512,7 +460,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            skip_ips: &[],
         },
         None,
     )
@@ -525,17 +472,12 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         Some("127.0.0.2"),
         "成功必须驻留记号(下次从它起步)"
     );
-    assert!(
-        crate::robot::hands::dial_cooling("127.0.0.1"),
-        "TCP 层失败应进死亡退避表"
-    );
 
     // 第二次：从驻留记号起步，直接拿 127.0.0.2（不再先撞被拒的那条）。
     let (conn, ip) = crate::robot::serial_dial_skip(
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            skip_ips: &[],
         },
         None,
     )
@@ -593,7 +535,7 @@ fn codeload_route_isolated_to_verified_ips() {
     assert_eq!(declared.len(), 2, "codeload 只该挂两个实测可用的 IP");
     assert!(verified.iter().all(|ip| declared.contains(ip)));
 
-    // 生产加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；空目录=全新安装吃种子，dist 目录=现有用户表。
+    // 加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；空目录与 dist 现有表都验。
     let mut dirs = vec![tmpdir()];
     if let Ok(raw) = std::fs::read_to_string("dist/routes.json") {
         let d = tmpdir();
@@ -616,7 +558,7 @@ fn codeload_route_isolated_to_verified_ips() {
     }
 }
 
-/// 镜像链不落盘回写：旧 mirrors* 段停读后落盘只有 ips + routes。全程纯函数不碰磁盘真网。
+/// 镜像链不落盘回写：落盘只有 ips + routes；全程纯函数不碰磁盘。
 #[test]
 fn mirror_chains_no_disk_write() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

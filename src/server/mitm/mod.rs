@@ -1,6 +1,5 @@
 //! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发与黑洞看门狗；分诊见 switchboard 总机。
-use super::protocol::{self, BoxBody, Incoming};
-use super::upstream;
+use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::config;
 use crate::pool;
@@ -12,15 +11,12 @@ use hyper_util::rt::TokioExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod cache;
  mod defuse;
-mod shard_fetch;
 pub(crate) mod download;
-mod entry;
-mod mirror_discover;
- mod page_cache;
+ mod mirror_discover;
  mod switchboard;
 pub(crate) mod quiet;
-mod redirect_memo;
 
 // 平铺导出：镜像注册的用法试探入口。
 pub(crate) use mirror_discover::discover_template;
@@ -30,7 +26,7 @@ pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
     if authority.is_none() || !crate::settings::mitm() {
         return false;
     }
-    crate::pool::route::is_managed(host)
+    crate::robot::route::is_managed(host)
 }
 pub async fn handle_connect_mitm<S>(
     srv: &crate::server::ProxyServer,
@@ -73,8 +69,8 @@ pub async fn handle_connect_mitm<S>(
     let result = if alpn == b"h2" {
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             // h2 窗口顶到 2^31−1（默认 64KB 会把上百流压成按 RTT 串行）；背压靠 release_capacity。
-            .initial_stream_window_size(i32::MAX as u32) // 流级顶格
-            .initial_connection_window_size(i32::MAX as u32) // 连接级顶格（所有流共享）
+            .initial_stream_window_size(i32::MAX as u32)
+            .initial_connection_window_size(i32::MAX as u32)
             .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
             .await
     } else {
@@ -107,13 +103,16 @@ fn client_gone_text(msg: &str) -> bool {
         || msg.contains("connection reset")
         || msg.contains("connection closed")
 }
-/// 实际命中的上游 IP（回填 X-GitPort-Upstream）；单写者，收尾读一次。
-pub(super) type UpstreamInfo = Arc<Mutex<String>>;
+/// 实际命中的上游（IP 回填 X-GitPort-Upstream，编号供风控重试精确摘通道）；单写者，收尾读一次。
+/// (ip, id)：ip 空 = 无效；id 为该通道在池中的唯一编号。
+pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
-/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；
-/// 分诊（缓存/302/分片/下载门/直连）全在 switchboard 总机，这里不含任何"归谁"判断。
+/// 库存承接标记：总机缓存门判定此响应有库存兜底时打上，出口据此决定 no-store（浏览器缓存让位库存）。
+#[derive(Clone)]
+pub(super) struct InventoryBacked;
+/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；分诊全在 switchboard 总机，这里不含任何"归谁"判断。
 async fn proxy_http(
     log: LogFn,
     mut req: hyper::Request<Incoming>,
@@ -132,7 +131,7 @@ async fn proxy_http(
         }
     };
     // 隧道内 host 自报：不复核可换 Host 探内网/泄露会话头。
-    if !crate::pool::route::is_managed(&host) {
+    if !crate::robot::route::is_managed(&host) {
         (log)(&format!("[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"));
         return plain_502();
     }
@@ -144,13 +143,12 @@ async fn proxy_http(
         }
     }
     let info = UpstreamInfo::default();
-    // 页面缓存/302 记忆/分片/下载门/直连的分诊全在 switchboard 总机。
     let Ok(out) = upstream::upstream_request(&req, &host) else {
         return mitm_unavailable(&req, &host, "上游请求构造失败, 代理正在按表自动重试。");
     };
 
     let path = path_of(req.uri());
-    // git 智能协议 POST 与声明超限转流式（缓冲 >1MB 必 502）。
+    // git 智能协议 POST 与声明超限转流式。
     let mut streaming_reason = stream_decision(req.method(), &path, declared_content_len(&req));
     let mut overflow_prefix: Option<Vec<u8>> = None;
     let mut replay: Option<Bytes> = None;
@@ -187,11 +185,11 @@ async fn proxy_http(
         return stream_passthrough(&log, &out, &host, &info, body, reason).await;
     }
     let out_body = match &replay {
-        Some(b) => out.map(|_| protocol::full_body(b.clone())),
+        Some(b) => out.map(|_| upstream::full_body(b.clone())),
         None => out,
     };
-    // 分诊全在 switchboard（政策单点）；路由名随响应返回，统一包一次诊断头。
-    let (resp, route) =
+    // 路由名随响应返回，统一包一次诊断头。
+    let (mut resp, route) =
         match switchboard::dispatch(&log, &req, &out_body, &host, &path, &info, &replay).await {
             Ok(v) => v,
             Err(bail) => {
@@ -202,18 +200,6 @@ async fn proxy_http(
                 return bail;
             }
         };
-    // 写操作成功后缓存失效：内存同步清，磁盘交管家线程。
-    if host == "github.com"
-        && matches!(
-            req.method(),
-            &Method::POST | &Method::PUT | &Method::DELETE | &Method::PATCH
-        )
-        && (resp.status().is_success() || resp.status().is_redirection())
-    {
-        page_cache::invalidate_after_write(&log, &host, req.uri().path());
-    }
-    // 存路由由 page_cache 内部判定。
-    let mut resp = page_cache::cache_put(&log, &req, &host, resp).await;
     // codeload 3xx 一律禁缓存（no-store）。
     if host == "codeload.github.com" && resp.status().is_redirection() {
         resp.headers_mut().insert(
@@ -223,15 +209,14 @@ async fn proxy_http(
     }
     write_upstream(&log, resp, route, &info, &host, &path)
 }
-/// codeload 规范路径 /owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在；出现在主站一律 404。
-fn is_codeload_alias_path(path: &str) -> bool {
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    segs.len() >= 4 && matches!(segs[2], "zip" | "tar.gz") && segs[3] == "refs"
-}
-
-/// 只在 github.com 认这条死路径。
+/// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在，甩给 codeload 应答）。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
-    (host == "github.com" && is_codeload_alias_path(path)).then_some("codeload.github.com")
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (host == "github.com"
+        && segs.len() >= 4
+        && matches!(segs[2], "zip" | "tar.gz")
+        && segs[3] == "refs")
+    .then_some("codeload.github.com")
 }
 
 fn stream_decision(method: &Method, path: &str, declared_len: Option<u64>) -> Option<&'static str> {
@@ -260,10 +245,25 @@ fn incoming_to_body(body: Incoming) -> BoxBody {
 fn plain_502() -> axum::response::Response<BoxBody> {
     axum::response::Response::builder()
         .status(StatusCode::BAD_GATEWAY)
-        .body(protocol::full_body(Bytes::from_static(
+        .body(upstream::full_body(Bytes::from_static(
             b"upstream unavailable",
         )))
         .unwrap()
+}
+/// HeaderMap → `[[名, 值]]` 快照：set-cookie 恒剔除（缓存元数据不带会话凭据），extra 追加剔除。
+pub(super) fn snapshot_headers(
+    map: &hyper::HeaderMap,
+    extra_exclude: &[&str],
+) -> Vec<Vec<String>> {
+    map.iter()
+        .filter(|(k, _)| {
+            !k.as_str().eq_ignore_ascii_case("set-cookie")
+                && !extra_exclude
+                    .iter()
+                    .any(|x| k.as_str().eq_ignore_ascii_case(x))
+        })
+        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
+        .collect()
 }
 /// 流式直通：边收边泵，响应头即交付；泵失败不覆盖已交付响应。
 async fn stream_passthrough(
@@ -277,18 +277,13 @@ async fn stream_passthrough(
     let path = path_of(out.uri());
     let t0 = Instant::now();
     let mut body = Some(body);
-    let ips = pool::route::dial_targets(host)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| t.ip)
-        .collect::<Vec<_>>();
     let (fut, send, guard, up) = 'conn: {
-        let cached = crate::pool::ledger::cached_h2_in(&ips);
+        let cached = crate::pool::ledger::cached_for_host(host);
         if let Some(up) = cached {
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
+                    pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
@@ -298,7 +293,7 @@ async fn stream_passthrough(
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
+                    pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },
@@ -317,12 +312,13 @@ async fn stream_passthrough(
     .await;
     match timed {
         Ok(Ok(resp)) => {
-            *info.lock().unwrap() = up.ip.clone();
+            *info.lock().unwrap() = (up.ip.clone(), up.id);
             pool::cursor_note(host, &up.ip, true);
             (log)(&format!(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
                 t0.elapsed().as_millis()
             ));
+            // git 智能协议 POST：请求侧流式，不在掐断诊断范围。
             write_upstream(&log, resp, "stream", info, host, &path)
         }
         Ok(Err(e)) => {
@@ -357,6 +353,15 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），
+/// 代理原样交回、浏览器自己跟跳，真图片那一跳走图库缓存。这条引路 302 零信息量却每次刷屏，静音其日志。
+/// 只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
+fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
+    host == "github.com"
+        && status.is_redirection()
+        && path.split('?').next().unwrap_or("").contains("/raw/")
+}
+
 fn write_upstream(
     log: &LogFn,
     resp: hyper::Response<BoxBody>,
@@ -365,16 +370,28 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 每请求一行日志（host+路径+状态+路由）。
-    (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
+    // 遥测是本地吞掉的 204 黑洞、store 是库存命中的常态成功响应、raw 引路 302 是浏览器自己跟跳的噪音；零信息量不上日志。
+    if route != "telemetry"
+        && route != "store"
+        && !is_raw_redirect(host, resp.status(), path)
+    {
+        (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
+    }
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
+    // no-store 只给打了库存承接标记的响应（浏览器缓存让位库存）；标记由总机缓存门在控制流上盖，
+    // 而非此处按 host/path 重算——判据与缓存门是同一个事实，杜绝规则漂移（新加缓存行不必改这里）。
+    if parts.extensions.remove::<InventoryBacked>().is_some() {
+        parts
+            .headers
+            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     // 调用点恒传非空路由名，直写头。
     parts
         .headers
         .insert("x-gitport-route", HeaderValue::from_str(route).unwrap());
-    let ip = info.lock().unwrap().clone();
+    let ip = info.lock().unwrap().0.clone();
     if !ip.is_empty() {
         parts
             .headers
@@ -392,6 +409,7 @@ fn write_upstream(
     };
     axum::response::Response::from_parts(parts, out_body)
 }
+
 fn mitm_unavailable(
     req: &hyper::Request<Incoming>,
     host: &str,
@@ -423,7 +441,7 @@ code{{font-family:Consolas,monospace;color:#3fb950}}a{{color:#3fb950;text-decora
         .status(StatusCode::BAD_GATEWAY)
         .header("content-type", "text/html; charset=utf-8")
         .header("retry-after", "8")
-        .body(protocol::full_body(Bytes::from(html)))
+        .body(upstream::full_body(Bytes::from(html)))
         .unwrap()
 }
 #[cfg(test)]

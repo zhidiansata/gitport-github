@@ -1,14 +1,13 @@
-//! 唤醒泵：建连、发请求、读帧三件事都是 future，全部塞主循环的同一个池。
-//! 帧到达 → 同步写盘 + 账本推进 + 记账，三者紧挨着，无消息、无 await 间隙。
+//! 唤醒泵：建连、发请求、读帧都是 future，全塞主循环同一个池；帧到达 → 同步写盘+账本推进+记账，无 await 间隙。
 
 use super::HEAD_BUDGET;
 use super::TOTAL_DONE;
 use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
-use crate::robot::h1_channel::H1Channel;
-use crate::server::protocol::BoxBody;
-use crate::server::upstream::BROWSER_UA;
+use crate::pool::ledger::H2Upstream;
+use crate::server::upstream::BoxBody;
+use crate::server::upstream::{self};
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
@@ -26,72 +25,65 @@ pub(crate) const MAX_FAILURES: u32 = 5;
 
 /// 主循环的异步唤醒。
 pub(crate) enum Wake {
-    /// 建连结果（通道 id, 代次, 连接）。
-    Conn(u32, u64, Result<H1Channel, String>),
-    /// 发请求结果（通道 id, 代次, 响应头；响应体随带回）。
-    Sent(u32, u64, Result<(H1Channel, hyper::Response<hyper::body::Incoming>), String>),
+    /// 取通道结果（通道 id, 代次, 池通道）。
+    Conn(u32, u64, Result<H2Upstream, String>),
+    /// 发请求结果（通道 id, 代次, 响应）。
+    Sent(u32, u64, Result<hyper::Response<BoxBody>, String>),
     /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
-    Frame(u32, u64, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
+    Frame(u32, u64, BoxBody, Option<Result<Bytes, std::io::Error>>),
+    /// 一条流的测速定时器到点（流 id, 代次）；主循环只算这一条、算完续挂下一拍。
+    Sample(u32, u64),
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 确保通道有段可跑：需要连接就建连，有连接就发 Range 请求。
+/// 把 dial_host 交给池子取连接（现成复用，没有才建）；连接不挂流上，别的流出错不摘它。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
-    ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
-    let (id, gen, has_conn, dial_host) = {
+    let (id, gen, dial_host) = {
         let g = arc.lock().unwrap();
-        (g.id, g.gen, g.conn.is_some(), g.dial_host.clone())
+        (g.id, g.gen, g.dial_host.clone())
     };
-    if !has_conn {
-        let log2 = log.clone();
-        wakes.push(Box::pin(async move {
-            let r = super::probe::open_source(&dial_host, &log2).await;
-            Wake::Conn(id, gen, r)
-        }));
-    } else {
-        send_span(arc, ledger, wakes);
-    }
+    let log2 = log.clone();
+    wakes.push(Box::pin(async move {
+        let r = super::probe::open_source(&dial_host, &log2).await;
+        Wake::Conn(id, gen, r)
+    }));
 }
 
-/// 用现有连接发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
+/// 用现取的池连接发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
 pub(crate) fn send_span(
     arc: &Arc<Mutex<ChanRec>>,
     ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
+    up: H2Upstream,
 ) {
-    let (id, gen, conn, req);
+    let (id, gen, req);
     {
-        let mut g = arc.lock().unwrap();
-        let Some(c) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
+        let g = arc.lock().unwrap();
         let Some((_start, end, cursor)) = ledger.holder_span(g.id) else {
-            g.conn = Some(c);
             return;
         };
         if cursor >= end {
-            g.conn = Some(c);
             return;
         }
-        match range_req(&g.dial_host, &g.url, cursor, end) {
+        match super::range_req(&g.url, cursor, end) {
             Ok(r) => {
                 id = g.id;
                 gen = g.gen;
-                conn = c;
                 req = r;
             }
-            Err(_) => {
-                g.conn = Some(c);
-                return;
-            }
+            Err(_) => return,
         }
     }
     wakes.push(Box::pin(async move {
-        // send 借走 &mut conn；返回后把 conn 与响应体一起带回。
-        let mut conn = conn;
-        let result = conn.send(req, HEAD_BUDGET).await.map(|resp| (conn, resp));
+        let result = async {
+            let (resp, _ms) = upstream::stream_on(&up, &req, &None, HEAD_BUDGET).await?;
+            Ok(resp)
+        }
+        .await;
         Wake::Sent(id, gen, result)
     }));
 }
@@ -128,8 +120,8 @@ pub(crate) fn on_frame(
     wakes: &mut FuturesUnordered<WakeFuture>,
     id: u32,
     gen: u64,
-    body: hyper::body::Incoming,
-    frame: Option<Result<Bytes, hyper::Error>>,
+    body: BoxBody,
+    frame: Option<Result<Bytes, std::io::Error>>,
     log: &LogFn,
 ) {
     let Some(arc) = reg.find(id) else { return };
@@ -159,8 +151,13 @@ pub(crate) fn on_frame(
             g.failures = 0;
             if g.ttfb_ms.is_none() {
                 if let Some(given) = g.given_at {
-                    g.ttfb_ms = Some(given.elapsed().as_millis() as u64);
+                    let t = given.elapsed().as_millis() as u64;
+                    g.ttfb_ms = Some(t);
                     g.ever_out = true;
+                    // 首帧实测回写源级爬坡：切尾/扩容/派发的爬坡项从此是真实值。
+                    reg.sources[g.src].ramp_ms = t;
+                    // 有进展即清零：恢复"连续失败才封印"的本意，源吐了字节就恢复参选资格。
+                    reg.sources[g.src].fail_count = 0;
                 }
             }
             drop(g);
@@ -169,19 +166,14 @@ pub(crate) fn on_frame(
             TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             if cursor + n as u64 >= end {
                 ledger.complete_span(id);
-                arc.lock().unwrap().file = None;
-                let g = arc.lock().unwrap();
-                (log)(&format!("[下载器] {} 段完成 [{start}, {end})", g.label));
+                super::channel::retire_chan(reg, id);
             } else {
                 register_frame(&arc, wakes);
             }
         }
         Some(Err(e)) => {
-            let label = {
-                let mut g = arc.lock().unwrap();
-                g.conn = None;
-                g.label.clone()
-            };
+            let label = arc.lock().unwrap().label.clone();
+            // 只弃这条流、不摘池连接：同连接其他流照用；真断开由 ConnDriver 自摘，下轮重建。
             (log)(&format!("[下载器] {label} 流错误: {e}"));
             retry_span(ledger, reg, &arc, wakes, id, log);
         }
@@ -189,7 +181,7 @@ pub(crate) fn on_frame(
             let Some((_start, end, cursor)) = ledger.holder_span(id) else { return };
             if cursor >= end {
                 ledger.complete_span(id);
-                arc.lock().unwrap().file = None;
+                super::channel::retire_chan(reg, id);
             } else {
                 retry_span(ledger, reg, &arc, wakes, id, log);
             }
@@ -224,11 +216,11 @@ pub(crate) fn retry_span(
     }
     if cursor >= end {
         ledger.complete_span(id);
-        arc.lock().unwrap().file = None;
+        super::channel::retire_chan(reg, id);
         return;
     }
     arc.lock().unwrap().body = None;
-    pump_span(arc, ledger, wakes, log);
+    pump_span(arc, wakes, log);
 }
 
 /// 段失败：分片兜底截到账本游标（正常时两者本就相等），余量交回账本，通道移除。
@@ -247,19 +239,5 @@ pub(crate) fn fail_span(
         reg.sources[si].fail_count += 1;
         (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));
     }
-    reg.kill(id);
-}
-
-/// 构造一个 Range 请求（origin-form + Host + UA + Range）。
-fn range_req(dial_host: &str, url: &str, from: u64, to: u64) -> Result<hyper::Request<BoxBody>, String> {
-    let uri: http::Uri = url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
-    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(pq)
-        .header(http::header::HOST, dial_host)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
-        .body(crate::server::protocol::empty_body())
-        .map_err(|e| e.to_string())
+    super::channel::retire_chan(reg, id);
 }

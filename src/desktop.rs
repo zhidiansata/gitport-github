@@ -9,7 +9,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::{Window, WindowBuilder};
 
-/// 写系统剪贴板（JS 剪贴板 API 兜底）；失败时句柄仍归调用方，须自行释放。
+/// 写系统剪贴板（JS 剪贴板 API 兜底）。
 #[cfg(target_os = "windows")]
 fn write_clipboard(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
@@ -46,6 +46,10 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
+    /// 浏览器下载转交的弹窗：开窗并让页面切到下载页。
+    ShowDownload,
+    /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
+    HideWindow,
     RequestQuit,
 }
 
@@ -77,41 +81,6 @@ static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 fn tray_send(ev: AppEvent) {
     if let Some(p) = TRAY_PROXY.lock().unwrap().as_ref() {
         let _ = p.send_event(ev);
-    }
-}
-
-/// 当前进程完整性级别；低于 shell 时 Shell_NotifyIcon 会被 UIPI 拒（err=5）。
-unsafe fn current_il() -> u32 {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{
-        GetSidSubAuthority, GetTokenInformation, TokenIntegrityLevel, SID_AND_ATTRIBUTES,
-        TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut tok = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
-            return 0;
-        }
-        let mut need = 0u32;
-        let _ = GetTokenInformation(tok, TokenIntegrityLevel, None, 0, &mut need);
-        if need == 0 {
-            return 0;
-        }
-        let mut buf = vec![0u8; need as usize];
-        if GetTokenInformation(
-            tok,
-            TokenIntegrityLevel,
-            Some(buf.as_mut_ptr() as *mut _),
-            need,
-            &mut need,
-        )
-        .is_err()
-        {
-            return 0;
-        }
-        let sa = &*(buf.as_ptr() as *const SID_AND_ATTRIBUTES);
-        *GetSidSubAuthority(sa.Sid, 0)
     }
 }
 
@@ -157,18 +126,16 @@ fn tray_self_check(
     hwnd: windows::Win32::Foundation::HWND,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
 ) -> Option<String> {
-    let probe = tray_rect(hwnd);
-    if !probe.starts_with("GetRect 失败") {
+    if tray_rect(hwnd).is_ok() {
         return None;
     }
     tray_delete(hwnd);
     let (ok, err) = unsafe { tray_add(hwnd, hicon) };
     if ok {
-        let again = tray_rect(hwnd);
-        if !again.starts_with("GetRect 失败") {
-            return None;
+        match tray_rect(hwnd) {
+            Ok(_) => return None,
+            Err(e) => return Some(format!("重加后仍查不到: {e}")),
         }
-        return Some(format!("重加后仍查不到: {again}"));
     }
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     let _ = unsafe { SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None) };
@@ -176,7 +143,9 @@ fn tray_self_check(
 }
 
 /// 问系统要图标矩形：拿到才算真进了通知区。
-fn tray_rect(hwnd: windows::Win32::Foundation::HWND) -> String {
+fn tray_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Result<(i32, i32), String> {
     use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
     let id = NOTIFYICONIDENTIFIER {
         cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -185,8 +154,8 @@ fn tray_rect(hwnd: windows::Win32::Foundation::HWND) -> String {
         guidItem: Default::default(),
     };
     match unsafe { Shell_NotifyIconGetRect(&id) } {
-        Ok(r) => format!("已入通知区 ({}, {})", r.left, r.top),
-        Err(e) => format!("GetRect 失败 {e}"),
+        Ok(r) => Ok((r.left, r.top)),
+        Err(e) => Err(format!("GetRect 失败 {e}")),
     }
 }
 
@@ -388,7 +357,13 @@ fn spawn_tray(
                     // 等 200ms 再反查真实位置。
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     match tray_self_check(hwnd, hicon) {
-                        None => note(format!("[启动] 托盘: {}", tray_rect(hwnd))),
+                        None => {
+                            let msg = match tray_rect(hwnd) {
+                                Ok((x, y)) => format!("已入通知区 ({x}, {y})"),
+                                Err(e) => e,
+                            };
+                            note(format!("[启动] 托盘: {msg}"));
+                        }
                         Some(why) => {
                             note(format!("[启动] 托盘: 自检未通过 —— {why}, 后台重试中"));
                             SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None);
@@ -396,11 +371,9 @@ fn spawn_tray(
                     }
                 } else {
                     note(format!(
-                        "[启动] 托盘: 注册失败 err={err} (进程完整性 {}), 后台重试中{}",
-                        current_il(),
+                        "[启动] 托盘: 注册失败 err={err}, 后台重试中{}",
                         if err == 5 { "；若 WebView2 也报拒绝访问, 检查 exe 目录是否被设了完整性标签(icacls 看 Mandatory Label)" } else { "" }
                     ));
-                    // shell 未就绪交定时器每 2s 重挂。
                     SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None);
                 }
                 TASKBAR_CREATED.store(
@@ -416,7 +389,7 @@ fn spawn_tray(
         });
     if let Err(e) = spawned {
         let line = format!("[启动] 托盘: 线程起不来 {e}");
-        log(&line); // logger 统一落盘
+        log(&line);
     }
     rx
 }
@@ -436,11 +409,26 @@ static SINGLE_MUTEX: Mutex<Option<SingleMutexHandle>> = Mutex::new(None);
 static EVENT_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<AppEvent>> =
     std::sync::OnceLock::new();
 
-pub fn show_via_proxy() -> bool {
+/// 向主事件循环投递事件；事件循环未起（false）调用方自行兜底。
+fn proxy_send(ev: AppEvent) -> bool {
     EVENT_PROXY
         .get()
-        .map(|p| p.send_event(AppEvent::ShowWindow).is_ok())
+        .map(|p| p.send_event(ev).is_ok())
         .unwrap_or(false)
+}
+
+pub fn show_via_proxy() -> bool {
+    proxy_send(AppEvent::ShowWindow)
+}
+
+/// 浏览器下载转交的弹窗：开托盘里的 GitPort 窗口并让页面切到下载页。
+pub fn show_download_via_proxy() -> bool {
+    proxy_send(AppEvent::ShowDownload)
+}
+
+/// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
+pub fn hide_via_proxy() -> bool {
+    proxy_send(AppEvent::HideWindow)
 }
 
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
@@ -449,9 +437,7 @@ pub fn ui_dead() -> bool {
 }
 
 pub fn quit_via_proxy() {
-    if let Some(p) = EVENT_PROXY.get() {
-        let _ = p.send_event(AppEvent::RequestQuit);
-    }
+    let _ = proxy_send(AppEvent::RequestQuit);
 }
 
 pub fn already_running() -> bool {
@@ -644,7 +630,6 @@ fn create_window(
             true
         }
         Err(e) => {
-            // 留住窗口并置 WV_FAILED。
             WV_FAILED.store(true, Ordering::SeqCst);
             window.set_title("GitPort — WebView2 不可用，请安装或修复 WebView2 Runtime");
             g.win = Some(window);
@@ -686,10 +671,19 @@ fn show_or_open(
     url: &str,
     log: &LogFn,
 ) {
-    // 建窗失败不拉系统浏览器，只在窗口标题写明原因。
     if !create_window(slot, elwt, url, log) {
         (log)("WebView2 不可用, 未自动打开浏览器(原因见上一行)");
     }
+}
+
+/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
+fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
+    save_window_rect(slot);
+    tray_hidden.store(true, Ordering::SeqCst);
+    let mut g = slot.lock().unwrap();
+    g.wv = None;
+    g.win = None;
+    WIN_ALIVE.store(false, Ordering::SeqCst);
 }
 
 pub struct DesktopArgs {
@@ -755,6 +749,21 @@ pub fn run(args: DesktopArgs) -> ! {
                     show_or_open(&slot, elwt, &url, &log);
                 }
             }
+            Event::UserEvent(AppEvent::ShowDownload) => {
+                // 重开时带 #download 出生（无竞态）；已有窗口就地切 hash 并显式刷一次（上一帧可能是失败终态）。
+                let dl_url = format!("{url}#download");
+                if !show_window(&slot) {
+                    show_or_open(&slot, elwt, &dl_url, &log);
+                }
+                if let Some(wv) = slot.lock().unwrap().wv.as_ref() {
+                    let _ = wv.evaluate_script(
+                        "(function wait(){ if (window.route) { location.hash='#download'; refreshDownload(); } else { setTimeout(wait,100); } })()",
+                    );
+                }
+            }
+            Event::UserEvent(AppEvent::HideWindow) => {
+                hide_to_tray(&slot, &tray_hidden);
+            }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
             Event::LoopDestroyed => {
                 // 系统关机/注销：还原系统代理防残留（tao 仅 wParam=TRUE 时发）。
@@ -768,14 +777,7 @@ pub fn run(args: DesktopArgs) -> ! {
                 ..
             } => {
                 if settings::close_to_tray() {
-                    // 托盘化彻底释放 WebView2，Destroyed 由 tray_hidden 拦截不自愈。
-                    save_window_rect(&slot);
-                    tray_hidden.store(true, Ordering::SeqCst);
-                    let mut g = slot.lock().unwrap();
-                    g.wv = None;
-                    g.win = None;
-                    WIN_ALIVE.store(false, Ordering::SeqCst);
-                    drop(g);
+                    hide_to_tray(&slot, &tray_hidden);
                 } else {
                     do_quit(control_flow);
                 }

@@ -1,21 +1,18 @@
-//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`，页面缓存专用。
-//! 断电安全与容量治理在调用方，这里只管单条目字节进出。
+//! 磁盘条目编解码：`[4B 头长][json 头元数据][体]`，缓存层专用；断电安全与容量治理在调用方。
 
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 
-/// 解码后的条目：状态码 + 规范化响应头 + 体。
-pub(super) struct DiskEntry {
-    pub status: u16,
+/// 解码后的条目：规范化响应头 + 体（只收 200——写入侧恒 200，状态码不落盘）。
+pub(in crate::server::mitm) struct DiskEntry {
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
 }
 
 /// 编码单条目；headers 与盘上 json 数组一一对应。
-pub(super) fn encode(key: &str, status: u16, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
+pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
     let header = serde_json::json!({
         "key": key,
-        "status": status,
         "headers": headers,
     });
     let hbytes = serde_json::to_vec(&header).expect("JSON 序列化不会失败");
@@ -26,8 +23,11 @@ pub(super) fn encode(key: &str, status: u16, headers: &[Vec<String>], body: &[u8
     buf
 }
 
-/// 解码单条目：校验长度/截断/元数据/键/状态。
-pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static str> {
+/// 解码单条目：校验长度/截断/元数据/键。
+pub(in crate::server::mitm) fn decode(
+    raw: &[u8],
+    want_key: &str,
+) -> Result<DiskEntry, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
     }
@@ -39,13 +39,6 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
     let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).map_err(|_| "元数据损坏")?;
     if header.get("key").and_then(|k| k.as_str()) != Some(want_key) {
         return Err("哈希碰撞"); // 不服务错页
-    }
-    let Some(st) = header.get("status").and_then(|v| v.as_u64()) else {
-        return Err("状态码损坏");
-    };
-    let status = u16::try_from(st).map_err(|_| "状态码损坏")?;
-    if status != 200 {
-        return Err("条目非 200"); // 拦截页/304：当 miss
     }
     let Some(arr) = header.get("headers").and_then(|v| v.as_array()) else {
         return Err("头部字段损坏");
@@ -66,7 +59,6 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
         }
     }
     Ok(DiskEntry {
-        status,
         headers,
         body: Bytes::copy_from_slice(&raw[end..]),
     })

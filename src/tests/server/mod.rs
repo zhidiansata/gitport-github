@@ -37,7 +37,7 @@ async fn plain_http_post_body_forwarded_intact() {
         r#"{"ips":[{"ip":"127.0.0.1","hosts":["github.com"]}], "routes":[{"key":"github.com","kind":"session"}]}"#,
     )
     .unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
     // 假上游：读满 头 + Content-Length 体，校验体原样、头无混入，然后回 200。
     let up_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = up_ln.local_addr().unwrap().port();
@@ -245,13 +245,13 @@ fn bogon_filter_blocks_loopback_and_private_ranges() {
         "fd00::9",
         "ff02::1",
     ] {
-        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
+        assert!(crate::robot::resolve::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
     }
     // v4-mapped 内网地址折回 v4 判，不因 v6 形状漏过。
-    assert!(crate::robot::hands::bogon_addr(p("::ffff:127.0.0.1")));
-    assert!(crate::robot::hands::bogon_addr(p("::ffff:10.0.0.5")));
+    assert!(crate::robot::resolve::bogon_addr(p("::ffff:127.0.0.1")));
+    assert!(crate::robot::resolve::bogon_addr(p("::ffff:10.0.0.5")));
     for ok in ["140.82.121.3", "185.199.110.133", "2606:50c0:8000::153"] {
-        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
+        assert!(!crate::robot::resolve::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
     }
 }
 
@@ -274,7 +274,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "2002:0a00:0001::1",           // 6to4 内嵌 10.0.0.1
         "2001:0:808:808:0:0:80ff:fffe", // Teredo 客户端内嵌 127.0.0.1
     ] {
-        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
+        assert!(crate::robot::resolve::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
     }
     for ok in [
         "8.8.8.8",
@@ -282,7 +282,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "185.199.110.133",
         "2606:50c0:8000::153",
     ] {
-        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法公网地址");
+        assert!(!crate::robot::resolve::bogon_addr(p(ok)), "{ok} 是合法公网地址");
     }
 }
 
@@ -387,7 +387,7 @@ fn chunked_request_body_is_refused() {
     assert!(!headers_have_chunked(b""));
 }
 
-/// 分片门槛：TLS 握手(0x16)且够长才拆；SSH/HTTP/过短流不拆。拆分形态：2~3 段、无缝覆盖全量、首刀 1..=16。
+/// 分片门槛：TLS 握手(0x16)且够长才拆，SSH/HTTP/过短流不拆；拆分形态 2~3 段无缝覆盖。
 #[test]
 fn hello_split_ranges_gate() {
     let tls_long: Vec<u8> = std::iter::once(0x16u8)

@@ -101,7 +101,6 @@ impl Logger {
 
 /// 启动打点/托盘失败共用落点：只落本地文件，不占 WebUI 日志流。
 pub(crate) fn tray_log(line: &str) {
-    use std::io::Write;
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -144,7 +143,7 @@ pub fn install_panic_hook() {
 }
 
 /// 长驻任务护栏：panic 只断该任务并取证，进程必须活着。
-pub fn guard(name: &'static str, f: impl FnOnce()) {
+fn guard(name: &'static str, f: impl FnOnce()) {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
         crash(&format!("[panic] {name} 护栏捕获(进程不受影响)"));
     });

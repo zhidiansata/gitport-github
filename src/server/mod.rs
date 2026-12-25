@@ -1,8 +1,6 @@
 //! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发。
 
 pub mod mitm;
-pub mod protocol;
-pub mod status;
 pub mod upstream;
 
 use crate::certgen::Authority;
@@ -10,57 +8,11 @@ use crate::config::{self, HEAD_TIMEOUT_SECS};
 use crate::pool;
 use crate::robot::hands::Dialed;
 use crate::util::LogFn;
-use std::pin::Pin;
+use std::io::Cursor;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
-
-/// 读头一次读 8192B；多读的体首段存 prefix，先于 socket 交付，避免握手首段丢失。
-struct Prefixed<S> {
-    prefix: Vec<u8>,
-    at: usize,
-    inner: S,
-}
-
-impl<S> Prefixed<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
-        Self { prefix, at: 0, inner }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.at < self.prefix.len() {
-            let n = buf.remaining().min(self.prefix.len() - self.at);
-            buf.put_slice(&self.prefix[self.at..self.at + n]);
-            self.at += n;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
 
 pub struct ProxyServer {
     pub log: LogFn,
@@ -115,13 +67,17 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
 pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToken) {
     // 启动成功不出声（地址在概览页）。
     set_running(true);
+    // 退出统一收口：留痕 + 摘运行标志。
+    let stop = |srv: &Arc<ProxyServer>| {
+        (srv.log)("代理已停止");
+        set_running(false);
+    };
     // 每连接占一个许可，防狂开 CONNECT 堆死常驻进程。
     let gate = Arc::new(tokio::sync::Semaphore::new(config::PROXY_MAX_CONNS));
     loop {
         let permit = tokio::select! {
             _ = ctx.cancelled() => {
-                (srv.log)("代理已停止");
-                set_running(false);
+                stop(&srv);
                 return;
             }
             p = gate.clone().acquire_owned() => match p {
@@ -131,16 +87,14 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
         };
         let (conn, _) = tokio::select! {
             _ = ctx.cancelled() => {
-                (srv.log)("代理已停止");
-                set_running(false);
+                stop(&srv);
                 return;
             }
             r = ln.accept() => match r {
                 Ok(c) => c,
                 Err(_) => {
                     if ctx.is_cancelled() {
-                        (srv.log)("代理已停止");
-                        set_running(false);
+                        stop(&srv);
                         return;
                     }
                     // 持续性错误小睡 100ms 再试，防全速空转烧核。
@@ -196,10 +150,12 @@ impl ProxyServer {
         cancel: CancellationToken,
         body_prefix: Vec<u8>,
     ) {
-        let mut client = Prefixed::new(body_prefix, client);
+        // 读头多读的体首段先交付，避免握手首段丢失。
+        let (rd, wr) = client.into_split();
+        let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
-        // 开放代理闸：受管域名加速，其他域名仅放 443 透明隧道；非 443 一律 502，bogon 过滤。
-        if !pool::route::is_managed(&host) && port != 443 {
+        // 开放代理闸：非受管域名仅放 443 透明隧道，非 443 一律 502。
+        if !crate::robot::route::is_managed(&host) && port != 443 {
             (self.log)(&format!(
                 "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
             ));
@@ -246,18 +202,18 @@ impl ProxyServer {
             (self.log)(&format!("[隧道] {host} via {ip}: ↑{sent} ↓{recv}B"));
         }
 
-        if pool::route::is_managed(&host) && ip != "system-dns" {
-            match (sent, recv) {
-                (s, r) if s > 0 && r > 0 => pool::cursor_note(&host, &ip, true),
-                (s, r) if s > 0 && r == 0 => {
-                    pool::cursor_note(&host, &ip, false);
-                    (self.log)(&format!(
-                        "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
-                    ));
-                }
-                _ => {}
+        if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
+            if recv > 0 {
+                pool::cursor_note(&host, &ip, true);
+            } else {
+                pool::note_failure(&host, &ip, None).await;
             }
-            // 透传看不见状态码，不猜风控响应。
+            if recv == 0 {
+                // 透传看不见状态码，不猜风控响应。
+                (self.log)(&format!(
+                    "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
+                ));
+            }
         }
     }
 
@@ -288,7 +244,7 @@ impl ProxyServer {
             return;
         }
         // 开放代理闸：非受管目标一律 502。
-        if !pool::route::is_managed(&host) {
+        if !crate::robot::route::is_managed(&host) {
             (self.log)(&format!(
                 "[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"
             ));
@@ -330,10 +286,9 @@ impl ProxyServer {
             req.push_str(l);
             req.push_str("\r\n");
         }
-        // 一次交换一条连接：第二个请求会被灌给第一个上游（错 Host），强制关闭。
+        // 一次交换一条连接：第二个请求会被灌给第一个上游（错 Host）。
         req.push_str("Connection: close\r\n");
         req.push_str("\r\n");
-        // 先写重拼头，再补体首段，交双向泵。
         let mut head_sent = upstream.write_all(req.as_bytes()).await.is_ok();
         if head_sent && !body_prefix.is_empty() {
             head_sent = upstream.write_all(body_prefix).await.is_ok();
@@ -345,8 +300,12 @@ impl ProxyServer {
         } else {
             0
         };
-        if pool::route::is_managed(&host) && ip != "system-dns" {
-            pool::cursor_note(&host, &ip, recv > 0);
+        if crate::robot::route::is_managed(&host) && ip != "system-dns" {
+            if recv > 0 {
+                pool::cursor_note(&host, &ip, true);
+            } else {
+                pool::note_failure(&host, &ip, None).await;
+            }
         }
     }
 }
@@ -438,35 +397,26 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
     (target.to_lowercase(), def)
 }
 
-/// 上游唯一入口：受管域走池（表内来源），池全灭直接失败——系统 DNS 解析
-/// 出来的还是同一批边缘 IP，没新信息不白等。表外/非 443 走系统 DNS（正常来源）。
+/// 上游唯一入口：受管域走池，表内全灭直接失败（系统 DNS 解不出新信息）；表外/非 443 走系统 DNS。
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
-    if port == 443 && pool::route::is_managed(host) {
-        // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。
-        return match if matches!(
-            crate::robot::host_class(host),
-            crate::robot::HostClass::Content
-                | crate::robot::HostClass::Download
-        ) {
+    if port == 443 && crate::robot::route::is_managed(host) {
+        // 按类分流：竞速域 TCP 竞速，会话域串发+游标。
+        return if crate::robot::host_class(host) == crate::robot::HostClass::Race {
             crate::robot::tcp_race_connect(host).await
         } else {
             crate::robot::serial_dial_skip(
                 crate::robot::DialSkip {
                     host,
                     tls_handshake: false,
-                    skip_ips: &[],
                 },
                 None,
             )
             .await
-        } {
-            Ok((conn, ip)) => Ok((conn, ip)),
-            Err(e) => Err(e), // 表内全灭：不落系统 DNS
         };
     }
     // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。
-    let addrs = crate::robot::hands::resolve(host, port)
+    let addrs = crate::robot::resolve::system(host, port)
         .await
         .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(
@@ -550,7 +500,6 @@ fn hello_split_ranges(first_read: &[u8]) -> Option<Vec<std::ops::Range<usize>>> 
     }
     let n = first_read.len();
     let r = fresh_rand();
-    // 首刀 1..=16 字节。
     let c1 = 1 + (r % config::HELLO_SPLIT_FIRST_MAX as u64) as usize;
     // 约 2/3 概率三段，二刀落在 n 的 1/3~2/3。
     let three = !(r >> 8).is_multiple_of(3);

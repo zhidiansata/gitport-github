@@ -2,7 +2,7 @@
 use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
-use crate::server::protocol::BoxBody;
+use crate::server::upstream::BoxBody;
 use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -122,8 +122,8 @@ pub(super) async fn gh_defuse(
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
         }
-        let ip = info.lock().unwrap().clone();
-        if !pool::route::is_managed(host) {
+        let (ip, id) = info.lock().unwrap().clone();
+        if !crate::robot::route::is_managed(host) {
             return Ok(resp); // 非受管域名：无表可换，透传
         }
         if ip.is_empty() {
@@ -137,11 +137,7 @@ pub(super) async fn gh_defuse(
             };
             continue;
         }
-        pool::cursor_note(host, &ip, false); // 数据层失败：前移游标，重试跳过该 IP
-        if let Some(row) = pool::route::route_for(host) {
-            pool::edges::mark_risk(&ip, &row.key);
-        }
-        crate::pool::ledger::drop_h2(&ip);
+        pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;
         seen.push(ip.to_string());
         if !defuse_retry(false, empty_ip_retries, tried) {
@@ -157,7 +153,7 @@ pub(super) async fn gh_defuse(
         // 静默重试（物理换 IP 有拨号日志）。
         resp = match get_direct(log, out, host, info, body).await {
             Ok(r) => r,
-            Err(e) => return Err(e), // 重试全灭：交回错误
+            Err(e) => return Err(e),
         };
     }
 }

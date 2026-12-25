@@ -6,10 +6,8 @@
 <title>GitPort GitHub 工作台</title>
 <link rel="stylesheet" href="/style.css">
 <script>
-// 渲染自愈看门狗（治"整块内容消失"）：
-// ① DOM 截断——WebView2 网络栈随系统代理刷新重启时可能拦腰截断页面，断处 DOM 整块丢失且 body 尾的 app.js 不执行 → 看门狗放 head，哨兵缺失即整页重载；
-// ② 合成器停帧（2026-10-10 CDP 实锤）——托盘恢复后合成器卡旧画面，DOM 完整但下半截不重绘 → 轻推 zoom(1.0001 再复原) 强制全量重绘。
-// 加载/恢复可见/获得焦点各查一次，60s 内最多重载 3 次。
+// 渲染自愈看门狗（治"整块内容消失"）：哨兵缺失 = DOM 被拦腰截断（看门狗放 head，body 尾 app.js 可能没执行）→ 整页重载；
+// DOM 完整但合成器停帧 → 轻推 zoom 强制重绘。加载/恢复可见/获得焦点各查一次，60s 内最多重载 3 次。
 (function () {
   var KEY = "fp_dom_heal", N = 3, WIN = 60000;
   function nudgePaint() {
@@ -30,7 +28,7 @@
     }
   }
   document.addEventListener("DOMContentLoaded", function () {
-    // 滚动确定性: 页面每次加载一律从顶部开始(会话恢复曾把位置带回半中央)。
+    // 滚动确定性: 页面每次加载一律从顶部开始。
     try { history.scrollRestoration = "manual"; } catch (e) {}
     requestAnimationFrame(function () { scrollTo(0, 0); });
     setTimeout(heal, 800);
@@ -109,21 +107,26 @@
       <section id="view-download" class="view">
         <div class="panel">
           <h2>下载文件</h2>
-          <p class="hint">填写原始地址与本地保存文件夹，文件按原名存入该文件夹。程序按镜像和直连均分并行下载，随后持续按实测速度重新分配（慢的少拿、快的多拿），并按线程数补满并发通道。</p>
           <div class="field">
             <label for="dlUrl">下载 URL</label>
-            <input id="dlUrl" class="text-input" type="text" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
+            <div class="url-wrap">
+              <input id="dlUrl" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
+              <button class="url-clear" id="dlUrlClear" type="button" title="清空" aria-label="清空 URL">&times;</button>
+            </div>
           </div>
           <div class="dl-row">
             <label for="dlPath" class="dl-label">保存到</label>
-            <input id="dlPath" class="text-input dl-dir" type="text" placeholder="D:\下载" />
-            <button class="btn" id="dlPick" type="button">选择…</button>
+            <input id="dlPath" class="text-input dl-dir" type="text" autocomplete="off" spellcheck="false" placeholder="D:\下载" />
+            <button class="btn" id="dlPick" type="button">选择</button>
             <label for="dlThreads" class="dl-label">线程</label>
-            <input id="dlThreads" class="text-input dl-threads" type="number" min="1" max="32"
-                   placeholder="自动" title="并发通道上限，留空 = 自动，最大 32" />
+            <select id="dlThreads" class="text-input dl-threads" title="并发通道上限，最大 32"></select>
           </div>
-          <button class="btn primary" id="dlStart" style="margin-top:12px">开始下载</button>
-          <span id="dlMsg" class="hint" style="margin-left:12px"></span>
+          <div class="dl-start-row">
+            <button class="btn primary" id="dlStart">开始下载</button>
+            <span id="dlMsg" class="hint"></span>
+            <label class="check dl-checks" style="white-space:nowrap"><input type="checkbox" id="swDlPopup" checked> 浏览器下载弹出进度页</label>
+            <label class="check" style="white-space:nowrap" title="浏览器转交的下载完成后窗口自动缩回托盘（代理继续运行）；UI 手输的下载不受影响"><input type="checkbox" id="swDlHide"> 下载完自动退出(缩回托盘)</label>
+          </div>
 
           <div id="dlProgress" style="margin-top:20px; display:none">
             <div class="addr-row"><div class="bar"><div class="bar-fill" id="dlBar"></div></div><span id="dlPercent" class="meta">0%</span></div>
@@ -197,17 +200,6 @@
     }
     return upstream;
   }
-}
-
-// 单区间 Range 解析：bytes=start-end / bytes=start-；多区间、后缀式、非 bytes 单位 → null（按直通回源走，不入缓存）。
-function parseRange(hdr) {
-  if (!hdr) return null;
-  const m = /^bytes=(\d+)-(\d*)$/.exec(hdr.trim());
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = m[2] === "" ? null : Number(m[2]);
-  if (end !== null && end &lt; start) return null;
-  return { start, end };
 }
 
 // 从【完整文件】流里跳到 start、吐到 end（闭区间），输出 206 流。跳过用流式丢弃，内存恒定；到末端即 cancel 上游，不再白拉。
@@ -319,7 +311,7 @@ function sliceResponse(full, range, headOnly) {
             <p class="hint" style="margin-top:5px">串发建通道实测全部 IP 延迟，写入排序基线并清空游标，结果见日志</p>
             <pre id="probeResult"></pre>
           </div>
-          <div class="cal-actions">
+          <div>
             <button class="btn primary" id="probeBtn">测速</button>
           </div>
         </div>
@@ -328,7 +320,7 @@ function sliceResponse(full, range, headOnly) {
 
       <!-- 运行日志 -->
       <section id="view-logs" class="view">
-        <!-- 2026-10-18 去掉外层 panel：页面标题已有“运行日志”，再套就是三层框套框；工具栏单列一行，日志框直接填满。 -->
+        <!-- 不套外层 panel：页面标题已有“运行日志”，工具栏单列一行，日志框直接填满。 -->
         <div class="view-toolbar">
           <label class="check"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
           <div class="row head-row">

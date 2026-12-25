@@ -1,20 +1,8 @@
-//! 段账本 + 调度公式（纯逻辑，不碰网不碰盘，可单测）。
-//! 三步模型：起步均分 → 修正切尾（水位填充）→ 扩容到 K；切下的尾巴经队列交接。
-//!
-//! 单写者原则：一段任一时刻只有一个通道在写。切尾 = 主循环把该通道的 end
-//! 原子量下调，通道每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
-//! `[新end, 旧end)` 入队归别的通道——从构造上不存在并发写，也不需要认领协议。
+//! 调度公式（纯逻辑，不碰网不碰盘）：派发、修正、扩容共用 ect=(在途+待派)÷速度+爬坡；
+//! 单写者：切尾只下调 end，流到新 end 自停，尾巴入队——构造上无并发写。
 
-/// 一段连续区间 [start, end)，队列交接单位。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// 起步均分：剩余 [head, total) 切成 n 段等长（末段带零头吃到 total）。
-/// 剩余不足 n 段时退化为一段。
-pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<Span> {
+/// 剩余 [head,total) 切成 n 段等长，末段吃零头；不足 n 段则为一段。返回 (start,end) 对。
+pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<(u64, u64)> {
     let n = n.max(1) as u64;
     let remaining = total.saturating_sub(head);
     if remaining == 0 {
@@ -26,113 +14,88 @@ pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<Span> {
     for i in 0..n {
         let end = if i + 1 == n { total } else { start + s };
         if end > start {
-            out.push(Span { start, end });
+            out.push((start, end));
         }
         start = end;
     }
     out
 }
 
-/// 修正候选：通道的调度快照。
-pub struct ChanView {
-    pub id: u32,
-    /// 窗口实际产出速率（字节/秒）。
-    pub speed: f64,
-    /// 持有段剩余。
-    pub remain: u64,
-    /// 游标（切点基准）。
-    pub pos: u64,
+/// 统一 ect（秒）：(在途+待派)÷速度+爬坡；在途=0 即开新流，>0 即排队等它跑完。
+/// 速度无样本（<=0）不参与——不用假速度，由调用方过滤。
+pub fn ect(in_flight: u64, piece: u64, speed: f64, ramp_ms: u64) -> f64 {
+    (in_flight as f64 + piece as f64) / speed + ramp_ms as f64 / 1000.0
 }
 
-/// 修正切尾（水位模型）：全体通道 ect = 在途÷速度，归一到同一完工时刻
-/// `水位 = 总剩余 ÷ 总速度`。某通道 ect > 水位×滞回 → 切到 `pos + 水位×速度`，
-/// 只留自己水位那一份，尾巴交出去。慢通道按速度占比自然缩到极小份——
-/// 任何大小照切，不存在字节下限：字节数全部由 (启动延迟)×速度 推导。
-/// 滞回由调用方按进度给：起跑 1.0 狠修盲派账，收尾 1.5 放过贴水位的。
-/// 返回 (通道 id, 新 end)。total_remaining = 无主尾巴 + Σ(各通道 end−pos)。
-pub fn plan_cuts(cands: &[ChanView], total_remaining: u64, hysteresis: f64) -> Vec<(u32, u64)> {
-    let sum_v: f64 = cands.iter().map(|c| c.speed).filter(|v| *v > 0.0).sum();
-    if sum_v <= 0.0 {
+/// 修正候选：一条流的调度快照。
+pub struct ChanView {
+    pub id: u32,
+    /// 产出速率（字节/秒）。
+    pub speed: f64,
+    /// 持有段剩余字节。
+    pub remain: u64,
+    /// 切点基准游标。
+    pub pos: u64,
+    /// 该流爬坡毫秒（ect 的爬坡项）。
+    pub ramp_ms: u64,
+}
+
+/// 修正切尾：全场最小 ect 为对齐线，超线者切到 pos+(对齐线−爬坡)×速度交出尾巴，全场对齐最快完工时刻；
+/// 锚定实测最小值、不碰总剩余（会被无主尾巴撑大），自身最小即恒豁免。返回 (流 id, 新 end)。
+pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
+    let min_ect = cands
+        .iter()
+        .filter(|c| c.speed > 0.0)
+        .map(|c| ect(c.remain, 0, c.speed, c.ramp_ms))
+        .fold(f64::INFINITY, f64::min);
+    if !min_ect.is_finite() {
         return Vec::new();
     }
-    let waterline = total_remaining as f64 / sum_v;
     cands
         .iter()
         .filter(|c| c.speed > 0.0)
         .filter_map(|c| {
-            let ect = c.remain as f64 / c.speed;
-            if ect > waterline * hysteresis {
-                Some((c.id, c.pos + (waterline * c.speed) as u64))
-            } else {
-                None
+            let e = ect(c.remain, 0, c.speed, c.ramp_ms);
+            if e <= min_ect {
+                return None;
             }
+            // 切点是产出时间×速度，爬坡不是产出，先从对齐线里扣掉。
+            let produce_secs = (min_ect - c.ramp_ms as f64 / 1000.0).max(0.0);
+            Some((c.id, c.pos + (produce_secs * c.speed) as u64))
         })
         .collect()
 }
 
-/// 派发裁决：一块活给谁。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Assignee {
-    /// 交给这条空闲通道。
-    Chan(u32),
-    /// 在这个源上新建通道来接。
-    Build(usize),
-    /// 没有值得动手的候选：留给忙碌通道跑完自然接（隐式排队）。
-    Queue,
-}
-
-/// 派发公式：空闲通道、建连候选、忙碌通道（排队）三方比 ect，最小者胜；
-/// 空闲/建连赢了就当场指派/建新通道；忙碌赢了不产生动作——尾巴留在账本，
-/// 等它跑完的同一唤醒里自然接走（隐式排队），期间有更优候选出现可改派。
-/// ect = 块÷速度 + 爬坡；建连候选再加拨号；忙碌通道已在途、爬坡记 0，
-/// ect = (块+在途)÷速度。无速度样本的候选不参与（不用假速度）；全无样本返回 None。
-///
-/// `idle`: (通道 id, 该通道 ewma 速度, 其源 ramp_ms)
-/// `build`: (源下标, 该源估速, 其源 ramp_ms, 其源 dial_ms)
-/// `busy`: (通道 id, 该通道 ewma 速度, 其在途剩余)
+/// 派发比 ect 最小者胜：Some(源下标)=开新流（待派÷人均速度+爬坡），None=排队赢（尾巴留账本隐式排队）；
+/// queue=(速度,在途剩余,爬坡ms)；build=(源下标,源估速,爬坡ms)；无速度样本不参选。
 pub fn plan_dispatch(
     piece: u64,
-    idle: &[(u32, f64, u64)],
-    build: &[(usize, f64, u64, u64)],
-    busy: &[(u32, f64, u64)],
-) -> Option<Assignee> {
-    let p = piece as f64;
-    let mut best: Option<(Assignee, f64)> = None;
-    for &(id, v, ramp) in idle {
+    queue: &[(f64, u64, u64)],
+    build: &[(usize, f64, u64)],
+) -> Option<usize> {
+    // 排队一路取最小 ect（尾巴留账本 = 不动作）；开新流一路依次挑战，更小者胜（同 ect 先到优先）。
+    let mut best = queue
+        .iter()
+        .filter(|&&(v, ..)| v > 0.0)
+        .map(|&(v, in_flight, ramp)| ect(in_flight, piece, v, ramp))
+        .fold(f64::INFINITY, f64::min);
+    let mut winner = None;
+    for &(si, v, ramp) in build {
         if v <= 0.0 {
             continue;
         }
-        let ect = p / v + ramp as f64 / 1000.0;
-        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
-            best = Some((Assignee::Chan(id), ect));
+        let e = ect(0, piece, v, ramp);
+        if e < best {
+            best = e;
+            winner = Some(si);
         }
     }
-    for &(si, v, ramp, dial) in build {
-        if v <= 0.0 {
-            continue;
-        }
-        let ect = p / v + (ramp + dial) as f64 / 1000.0;
-        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
-            best = Some((Assignee::Build(si), ect));
-        }
-    }
-    for &(_id, v, remain) in busy {
-        if v <= 0.0 {
-            continue;
-        }
-        let ect = (p + remain as f64) / v;
-        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
-            best = Some((Assignee::Queue, ect));
-        }
-    }
-    best.map(|(a, _)| a)
+    winner
 }
 
-/// 扩容地板：尾巴至少要值一个新连接的启动成本——(拨号+爬坡)×速度。
-/// 拨号/爬坡是毫秒，先折成秒再乘速度。低于这个数的活，
-/// 新连接还没产出就吃完了，不值一次握手。
-pub fn expand_min_remain(dial_ms: u64, ramp_ms: u64, speed: f64) -> u64 {
-    ((dial_ms + ramp_ms) as f64 / 1000.0 * speed) as u64
+/// 扩容地板：尾巴须够付新流爬坡成本=爬坡(折秒)×速度，低于此数新流还没产出就吃完。
+pub fn expand_min_remain(ramp_ms: u64, speed: f64) -> u64 {
+    (ramp_ms as f64 / 1000.0 * speed) as u64
 }
 
 #[cfg(test)]

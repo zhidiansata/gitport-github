@@ -1,5 +1,44 @@
 use super::*;
 
+/// 库存承接标记能穿透响应组装到出口：缓存门盖了章的响应读得到标记，直连腿响应读不到。
+/// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
+#[test]
+fn inventory_mark_survives_into_no_store_decision() {
+    let mut resp = crate::server::mitm::cache::store::response_from_strings(
+        200,
+        &[],
+        bytes::Bytes::new(),
+        None,
+    );
+    resp.extensions_mut().insert(InventoryBacked);
+    let (parts, _) = resp.into_parts();
+    assert!(parts.extensions.get::<InventoryBacked>().is_some());
+
+    let plain =
+        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new(), None);
+    let (parts, _) = plain.into_parts();
+    assert!(parts.extensions.get::<InventoryBacked>().is_none());
+}
+
+/// raw 引路 302 静音的边界：只认 github.com + 3xx + /raw/ 路径段；其余跳转/域/路径都要留日志。
+#[test]
+fn raw_redirect_log_suppression_boundaries() {
+    use http::StatusCode;
+    let raw = "/ziyuanhuishequ/release-downloader/raw/main/screenshots/routes.png";
+    assert!(is_raw_redirect("github.com", StatusCode::FOUND, raw));
+    assert!(is_raw_redirect("github.com", StatusCode::MOVED_PERMANENTLY, raw));
+    assert!(is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/raw/main/x.png?v=1"));
+    // 非 3xx 不动。
+    assert!(!is_raw_redirect("github.com", StatusCode::OK, raw));
+    assert!(!is_raw_redirect("github.com", StatusCode::NOT_FOUND, raw));
+    // 非 github 域不动（raw.githubusercontent.com 的图片本体照常记日志）。
+    assert!(!is_raw_redirect("raw.githubusercontent.com", StatusCode::FOUND, raw));
+    // 非 raw 路径段不动（登录跳转、普通路径、含 raw 字样都不误伤）。
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/login?return_to=/x"));
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/blob/main/raw-data.png"));
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/raw"));
+}
+
 #[test]
 fn telemetry_paths_intercepted_only() {
     use crate::server::mitm::switchboard::is_telemetry;
@@ -84,16 +123,20 @@ fn client_gone_log_is_first_per_host() {
 /// 被 301 踢回主站的死路径要认得出，正常的 archive 下载和别的主站路径不许误伤。
 #[test]
 fn codeload_alias_path_only_matches_kicked_back_zip() {
-    assert!(is_codeload_alias_path(
+    assert!(codeload_alias_host(
+        "github.com",
         "/zhidian-cmd/gitport-github/zip/refs/heads/main"
-    ));
-    assert!(is_codeload_alias_path("/o/r/tar.gz/refs/tags/v1"));
-    assert!(!is_codeload_alias_path(
+    )
+    .is_some());
+    assert!(codeload_alias_host("github.com", "/o/r/tar.gz/refs/tags/v1").is_some());
+    assert!(codeload_alias_host(
+        "github.com",
         "/zhidian-cmd/gitport-github/archive/refs/heads/main.zip"
-    ));
-    assert!(!is_codeload_alias_path("/o/r/zipball/main"));
-    assert!(!is_codeload_alias_path("/o/r/zip"));
-    assert!(!is_codeload_alias_path("/"));
+    )
+    .is_none());
+    assert!(codeload_alias_host("github.com", "/o/r/zipball/main").is_none());
+    assert!(codeload_alias_host("github.com", "/o/r/zip").is_none());
+    assert!(codeload_alias_host("github.com", "/").is_none());
 }
 
 /// 死路径只在 github.com 上认；改 host 后路径一字不改发往 codeload，且不再回 3xx。
@@ -123,7 +166,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
 
     let req = hyper::Request::builder()
         .uri("https://github.com/zhidian-cmd/gitport-github/zip/refs/heads/main")
-        .body(protocol::empty_body())
+        .body(upstream::empty_body())
         .unwrap();
     let alias = codeload_alias_host("github.com", req.uri().path()).unwrap();
     let out = upstream::upstream_request(&req, alias).unwrap();
@@ -145,5 +188,42 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     assert_eq!(
         reuse_failure_text("h2 发送: connection closed", Duration::from_secs(8)),
         "连接已断(h2 发送: connection closed)"
+    );
+}
+
+/// no-store 只认库存承接标记（浏览器缓存让位库存），与 host 无关：无标记一律透传上游缓存策略。
+#[test]
+fn write_upstream_no_store_follows_inventory_mark() {
+    let log: LogFn = std::sync::Arc::new(|_| {});
+    let info = UpstreamInfo::default();
+    let mk = |cc: &str| {
+        hyper::Response::builder()
+            .status(200)
+            .header("cache-control", cc)
+            .body(upstream::full_body(Bytes::from_static(b"js")))
+            .unwrap()
+    };
+    // 有库存承接标记：覆写 no-store，哪怕 host 根本不在库存表里——判据只看标记。
+    let mut marked = mk("public, max-age=31536000, immutable");
+    marked.extensions_mut().insert(InventoryBacked);
+    let resp = write_upstream(&log, marked, "store", &info, "www.pixiv.net", "/a.js");
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "no-store",
+        "有库存承接标记必须覆写为 no-store"
+    );
+    // 无标记：上游缓存头原样透传，哪怕 host 是库存域——不再按域一刀切。
+    let resp = write_upstream(
+        &log,
+        mk("public, max-age=31536000"),
+        "direct",
+        &info,
+        "github.githubassets.com",
+        "/assets/a.js",
+    );
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "public, max-age=31536000",
+        "无库存承接标记不写 no-store"
     );
 }

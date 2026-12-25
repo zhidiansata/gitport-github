@@ -1,5 +1,4 @@
-//! 下载缓存纯逻辑单测：片文件名、断点追加、合并拼装。不碰真实网络。
-//! 缓存目录是进程级全局（exe 同目录），并行测试会互踩，全部串行。
+//! 下载缓存纯逻辑单测，不碰真实网络；缓存目录进程级全局（exe 同目录），并行互踩故全部串行。
 
 use super::*;
 
@@ -27,7 +26,7 @@ fn merge_concats_parts_in_start_order() {
     std::fs::write(part_path(0), b"AAAA").unwrap();
     std::fs::write(part_path(4), b"BB").unwrap();
     let target = cache_dir().join("merged.bin");
-    let n = merge(&target).expect("合并");
+    let n = merge(&target, 6).expect("合并");
     assert_eq!(n, 6);
     assert_eq!(std::fs::read(&target).unwrap(), b"AAAABB");
     let _ = std::fs::remove_dir_all(cache_dir());

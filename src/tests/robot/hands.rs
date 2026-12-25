@@ -56,7 +56,7 @@ fn acceptor_for(chain_pem: &str, key_pem: &str) -> SslAcceptor {
     b.set_certificate_chain_file(&chain_path).unwrap();
     b.set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
         .unwrap();
-    b.set_alpn_select_callback(|_, _| Ok(b"h2")); // 就地修改，返回 ()
+    b.set_alpn_select_callback(|_, _| Ok(b"h2"));
     b.build()
 }
 
@@ -119,13 +119,13 @@ async fn handshake_probe(
         .map_err(|e| {
             let detail = format!("客户端握手失败: {e}");
             eprintln!("{detail}");
-            io_err(detail)
+            std::io::Error::other(detail)
         })?;
     let mut out = [0u8; 4];
     tls.read_exact(&mut out).await?;
     assert_eq!(&out, b"pong");
-    let obs = server.await.map_err(|e| io_err(e.to_string()))??;
-    obs.ok_or_else(|| io_err("服务端握手失败".into()))
+    let obs = server.await.map_err(|e| std::io::Error::other(e.to_string()))??;
+    obs.ok_or_else(|| std::io::Error::other("服务端握手失败"))
 }
 
 #[tokio::test]
@@ -186,7 +186,7 @@ async fn session_resumed_on_second_dial() {
     let second = {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut ssl = client_ssl().unwrap();
-        ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
+        ssl.set_hostname(sni).unwrap();
         apply_cached_session(&mut ssl, sni);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
             .connect()

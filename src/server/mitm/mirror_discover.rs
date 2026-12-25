@@ -1,7 +1,5 @@
-//! 镜像用法探测：webui 添加镜像时试探已知用法模板，首个命中存档。
-//! 只依赖镜像客户端与 URL 模板拼装，不碰下载门/通道架。
+//! 镜像用法探测：webui 添加镜像时试探已知用法模板，首个命中存档；不碰下载门/通道架。
 
-use crate::server::protocol;
 use crate::server::upstream::{self, BROWSER_UA as MIRROR_UA};
 use crate::util::LogFn;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -12,8 +10,7 @@ const UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// 填模板：把原链接拆段（scheme://host/seg0/seg1/seg2/rest…）逐占位符替换。
-/// 下载器也用这份（含 {url_enc}），与用法探测同一实现，避免两处漂移。
+/// 填模板：原链接拆段逐占位符替换（含 {url_enc}）；下载器共用这份实现，避免两处漂移。
 pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     let after_scheme = orig_url
         .split_once("://")
@@ -67,15 +64,21 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
             .method(http::Method::GET)
             .uri(&url)
             .header(http::header::USER_AGENT, MIRROR_UA)
-            .body(protocol::empty_body())
+            .body(upstream::empty_body())
         {
             Err(e) => verdict = format!("请求构造失败: {e}"),
             Ok(req) => {
-                let client = upstream::mirror_client(log);
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
-                    client.request(req),
-                )
+                match tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    let host = req
+                        .uri()
+                        .host()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let tls = crate::robot::hands::dial_host_h1(&host)
+                        .await
+                        .map_err(|e| format!("镜像拨号失败: {e}"))?;
+                    upstream::h1_send(crate::robot::hands::Dialed::Tls(tls), req).await
+                })
                 .await
                 {
                     Err(_) => verdict = "响应头预算超时".to_string(),

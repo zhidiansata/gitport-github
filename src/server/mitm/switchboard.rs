@@ -1,9 +1,7 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/直连。
-use super::super::protocol::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
+//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
+use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
-use super::{
-    gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
-};
+use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -16,35 +14,47 @@ fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
 
-/// 遥测名单：命中不转发，本地直接 204。
+/// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。仅测试钉子用；生产分诊直接查表。
+#[cfg(test)]
 pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
-    host == "collector.github.com"
-        || host == "alive.github.com"
-        || host == "ads.pixiv.net"
-        || (host == "api.github.com" && path.starts_with("/_private/browser/"))
+    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Intercept)
 }
 
-/// 分片名单：三域全域接管。
-const SHARD_HOSTS: &[&str] = &[
-    "github.githubassets.com",
-    "camo.githubusercontent.com",
-    "viewscreen.githubusercontent.com",
-];
+/// 缓存门的行限定：查表命中"缓存"键即归缓存机构。仅测试钉子用；生产分诊直接查表。
+#[cfg(test)]
+fn cache_row_open(host: &str, path: &str) -> bool {
+    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
+}
 
-/// 媒体扩展名：任何域的路径以此结尾就进分片（覆盖 raw 图片、user-images 视频等）。
-const MEDIA_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
-];
+/// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
+enum Route {
+    Telemetry,
+    DlHandoff,
+    Cache,
+    Direct,
+}
 
-/// 分片资格：域级全域 + 任何域媒体扩展名路径（query 不算）。
-pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if SHARD_HOSTS.contains(&h.as_str()) {
-        return true;
+/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
+/// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
+fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
+    use crate::intent::{intent_of, Intent};
+    match intent_of(host, path) {
+        Some(Intent::Intercept) => Route::Telemetry,
+        Some(Intent::Download)
+            if req.method() == Method::GET
+                && !req.headers().contains_key("range")
+                && !crate::settings::download_path().is_empty() =>
+        {
+            Route::DlHandoff
+        }
+        Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
+        _ => Route::Direct,
     }
-    let path = path_with_query.split('?').next().unwrap_or("");
-    let lower = path.to_ascii_lowercase();
-    MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
+}
+
+/// 盖库存承接标记：查表命中缓存键的响应，出口据此写 no-store（浏览器缓存让位库存）。
+fn backed(resp: &mut axum::response::Response<BoxBody>) {
+    resp.extensions_mut().insert(super::InventoryBacked);
 }
 
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
@@ -60,40 +70,83 @@ pub(super) async fn dispatch(
     (axum::response::Response<BoxBody>, &'static str),
     axum::response::Response<BoxBody>,
 > {
-    // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
-    if is_telemetry(host, path) {
-        let resp = hyper::Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(empty_body())
-            .unwrap();
-        return Ok((resp, "telemetry"));
-    }
-    // 近路一：页面缓存秒答（仅 github.com GET）。
-    if let Some(cached) = page_cache::cache_take(log, req, host) {
-        return Ok((cached, "cache"));
-    }
-    // 近路二：头像 302 记忆秒答（能到这里体已被缓冲读干，无需排干）。
-    if req.method() == Method::GET {
-        if let Some(loc) =
-            redirect_memo::cached_location(host, req.uri().path(), req.uri().query())
-        {
+    match route_of(req, host, path) {
+        // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
+        Route::Telemetry => {
             let resp = hyper::Response::builder()
-                .status(StatusCode::FOUND)
-                .header("location", loc)
-                .header("cache-control", "no-cache")
-                .body(full_body(Bytes::new()))
+                .status(StatusCode::NO_CONTENT)
+                .body(empty_body())
                 .unwrap();
-            return Ok((resp, "302memo"));
+            Ok((resp, "telemetry"))
+        }
+        // 命中下载机构即由它负责到底：转交失败不落回缓存/直连。
+        Route::DlHandoff => {
+            let url = format!(
+                "https://{}{}",
+                host,
+                req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
+            );
+            let save_dir = crate::settings::download_path();
+            match crate::server::mitm::download::start(url.clone(), save_dir, log.clone(), true) {
+                Ok(()) => {
+                    (log)(&format!("[下载器] 浏览器下载转交: {url}"));
+                    if crate::settings::download_popup() {
+                        // 弹窗=唤起托盘里的 GitPort 窗口并切到下载页；浏览器侧保持静默(204)。
+                        crate::desktop::show_download_via_proxy();
+                    }
+                    let resp = hyper::Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(empty_body())
+                        .unwrap();
+                    Ok((resp, "dlhandoff"))
+                }
+                Err(e) => {
+                    (log)(&format!("[下载器] 转交失败({e}): {url}"));
+                    Err(mitm_unavailable(req, host, "下载器转交失败, 请重试。"))
+                }
+            }
+        }
+        // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
+        Route::Cache => {
+            match cache::take::get(log, req, out_body, host, path, info, replay).await {
+                Some(Ok((mut resp, route))) => {
+                    backed(&mut resp);
+                    Ok((resp, route))
+                }
+                Some(Err(bail)) => Err(bail),
+                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走。
+                // 查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
+                None => {
+                    let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+                    resp.map(|mut r| {
+                        backed(&mut r);
+                        (r, "direct")
+                    })
+                }
+            }
+        }
+        // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
+        Route::Direct => {
+            let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+            resp.map(|r| (r, "direct"))
         }
     }
-    // 分片：GET 且无 Range 且（资产三域 / 媒体后缀）→ 分片拉取器。
-    if req.method() == Method::GET
-        && !req.headers().contains_key("range")
-        && takes(host, path)
-    {
-        let resp = shard_fetch::serve(log, req, host).await;
-        return Ok((resp, "shard"));
-    }
+}
+
+/// 直连腿全套：get_direct + 风控页 gh_defuse 重试 + 兜底页；与缓存门随请求行共用同一条腿。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn direct_full(
+    log: &LogFn,
+    req: &hyper::Request<hyper::body::Incoming>,
+    out_body: &hyper::Request<BoxBody>,
+    host: &str,
+    path: &str,
+    info: &UpstreamInfo,
+    replay: &Option<Bytes>,
+) -> Result<
+    axum::response::Response<BoxBody>,
+    axum::response::Response<BoxBody>,
+> {
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
         Err(e) => {
@@ -123,12 +176,12 @@ pub(super) async fn dispatch(
             }
         }
     }
-    Ok((resp, "direct"))
+    Ok(resp)
 }
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
 
-/// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 2.5s。
+/// 响应头预算按 host 分类：静态/其他 2s，会话域 2.5s。
 fn request_budget(host: &str) -> Duration {
     if crate::robot::host_class(host) == crate::robot::HostClass::Session {
         SESSION_REQUEST_BUDGET
@@ -197,8 +250,7 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     }
 }
 
-/// 直连腿：发请求与记账。重试名额按通道算：复用失败给一次重试，新通道首流失败
-/// 再给一次（失败 IP 已被记账暂缓，串发自动换下一个候选）；三个通道都败才认输。
+/// 直连腿：发请求与记账；复用失败与新通道首流失败各给一次重试（失败 IP 记账暂缓），全败才认输。
 pub(super) async fn get_direct(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -216,15 +268,10 @@ pub(super) async fn get_direct(
             Ok((resp, ms)) => {
                 let id = up.id;
                 let ip = up.ip.clone();
-                // 421：边级长冷却换下一条；边状态按路由键记（子域 host ≠ 路由键）。
+                // 421：该 IP 不服务此域名，拆通道 + 作废游标 + 延迟沉底，换下一条。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    if let Some(row) = pool::route::route_for(host) {
-                        pool::edges::mark_reject(&ip, &row.key);
-                    }
-                    crate::pool::ledger::drop_h2_id(&ip, id);
-                    (log)(&format!(
-                        "[MITM] {host} <- {ip} 被拒(421), 该 IP 冷却 4 小时, 换下一个"
-                    ));
+                    pool::note_failure(host, &ip, Some(id)).await;
+                    (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
                         return Err("421 边缘连续拒绝".to_string());
                     }
@@ -232,11 +279,9 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
-                *info.lock().unwrap() = ip.clone();
+                *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。
                 pool::cursor_note(host, &ip, true);
-                // 302 顺手记入 redirect_memo。
-                redirect_memo::observe_response(host, out.uri(), resp.status(), resp.headers());
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
                 } else {
@@ -245,8 +290,8 @@ pub(super) async fn get_direct(
                 return Ok(meter_body(log, host, &ip, resp));
             }
             Err(e) => {
-                // 通道失败：摘通道+记账（新通道失败顺带暂缓该 IP，游标前移）。
-                pool::report_failure(&up, host, fresh);
+                // 通道失败：统一三清（摘通道 + 清游标 + 延迟沉底），复用/新拨一致。
+                pool::note_failure(host, &up.ip, Some(up.id)).await;
                 if fresh {
                     (log)(&format!(
                         "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",
@@ -293,15 +338,11 @@ fn meter_body(
         log: LogFn,
         host: String,
         ip: String,
-        bytes: std::sync::atomic::AtomicU64,
         /// 数据窗起点 = 第一个数据字节到达时刻。
         first_frame: std::sync::Mutex<Option<std::time::Instant>>,
     }
     impl WatchInner {
-        fn on_frame(&self, n: usize) {
-            let n = n as u64;
-            self.bytes
-                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        fn on_frame(&self, _n: usize) {
             let mut g = self.first_frame.lock().unwrap();
             if g.is_none() {
                 *g = Some(std::time::Instant::now());
@@ -314,7 +355,6 @@ fn meter_body(
         log: log.clone(),
         host: host.to_string(),
         ip: ip.to_string(),
-        bytes: std::sync::atomic::AtomicU64::new(0),
         first_frame: std::sync::Mutex::new(None),
     });
     // 持 Weak，体结束静默退出。
@@ -332,9 +372,8 @@ fn meter_body(
             if w.first_frame.lock().unwrap().is_some() {
                 return; // 数据来了，非黑洞。
             }
-            let bytes = w.bytes.load(std::sync::atomic::Ordering::Relaxed);
             (w.log)(&format!(
-                "[黑洞] {} {} 响应头后 {}ms 零数据({bytes}B)",
+                "[黑洞] {} {} 响应头后 {}ms 零数据",
                 w.host,
                 w.ip,
                 crate::config::BLACKHOLE_FIRST_BYTE_MS
@@ -350,3 +389,7 @@ fn meter_body(
     });
     hyper::Response::from_parts(parts, BoxBody::new(body))
 }
+
+#[cfg(test)]
+#[path = "../../tests/server/mitm/switchboard.rs"]
+mod switchboard_tests;

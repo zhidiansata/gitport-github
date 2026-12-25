@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "gitport-github"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "axum",
  "boring",
@@ -1031,7 +1031,6 @@ dependencies = [
  "futures-util",
  "h2",
  "http",
- "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1047,7 +1046,6 @@ dependencies = [
  "tokio-boring",
  "tokio-rustls",
  "tokio-util",
- "tower-service",
  "windows",
  "winreg",
  "wry",
@@ -1290,18 +1288,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
  "bytes",
- "futures-channel",
- "futures-util",
  "http",
  "http-body",
- "httparse",
  "hyper",
- "libc",
  "pin-project-lite",
- "socket2",
  "tokio",
  "tower-service",
- "tracing",
 ]
 
 [[package]]

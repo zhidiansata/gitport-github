@@ -2,7 +2,7 @@
 use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
-use crate::{pool, robot, settings};
+use crate::settings;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -103,6 +103,18 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_close_to_tray),
         )
         .route(
+            "/api/settings/downloadPopup",
+            axum::routing::post(api_download_popup),
+        )
+        .route(
+            "/api/settings/downloadDoneHide",
+            axum::routing::post(api_download_done_hide),
+        )
+        .route(
+            "/api/settings/downloadThreads",
+            axum::routing::post(api_download_threads),
+        )
+        .route(
             "/api/settings/workerMirrors",
             axum::routing::post(api_worker_mirrors),
         )
@@ -116,6 +128,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_pick_folder),
         )
         .route("/api/download", axum::routing::post(api_download).get(api_download_status))
+        .route(
+            "/api/download/cancel",
+            axum::routing::post(api_download_cancel),
+        )
         .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
@@ -140,6 +156,15 @@ fn write_json<T: Serialize>(v: &T) -> Response {
     let mut resp = axum::Json(v).into_response();
     no_store(resp.headers_mut());
     resp
+}
+
+/// API 应答样板收口：ok 空载荷 / err 带原因；带额外字段的仍手写 json!。
+fn ok_json() -> Response {
+    write_json(&serde_json::json!({"ok": true}))
+}
+
+fn err_json(e: impl Serialize) -> Response {
+    write_json(&serde_json::json!({"ok": false, "error": e}))
 }
 
 async fn index() -> Response {
@@ -177,11 +202,6 @@ async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
 }
 
-/// 教程截图响应（WebP，编译期内嵌）。
-async fn img_webp(bytes: &'static [u8]) -> Response {
-    static_asset(bytes, "image/webp")
-}
-
 /// /guide/stepN.webp → GUIDE_IMAGES[n-1]；其余 404。
 async fn guide_img(Path(file): Path<String>) -> Response {
     let n = file
@@ -190,7 +210,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=GUIDE_IMAGES.len()).contains(n));
     match n {
-        Some(n) => img_webp(GUIDE_IMAGES[n - 1]).await,
+        Some(n) => static_asset(GUIDE_IMAGES[n - 1], "image/webp"),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
@@ -198,7 +218,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 fn pac_script() -> String {
-    let (proxy_hosts, direct_hosts) = crate::pool::route::pac_lists();
+    let proxy_hosts = crate::robot::route::pac_lists();
     let domains = if settings::github_pac() {
         proxy_hosts
     } else {
@@ -206,11 +226,6 @@ fn pac_script() -> String {
     };
     let proxy = format!("PROXY 127.0.0.1:{}", config::proxy_port());
     let list = domains
-        .iter()
-        .map(|d| format!("'{d}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let direct_list = direct_hosts
         .iter()
         .map(|d| format!("'{d}'"))
         .collect::<Vec<_>>()
@@ -224,8 +239,6 @@ fn pac_script() -> String {
         "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
 function FindProxyForURL(url, host) {{\n\
   var h = (host + '').toLowerCase();\n\
-  var dl = [{direct_list}];\n\
-  for (var i = 0; i < dl.length; i++) {{ if (h === dl[i]) return 'DIRECT'; }}\n\
   var bl = [{block_list}];\n\
   for (var i = 0; i < bl.length; i++) {{\n\
     var d = bl[i];\n\
@@ -271,8 +284,8 @@ struct StatusResp {
 }
 
 async fn api_status(State(st): State<Arc<App>>) -> Response {
-    let domain_count = pool::route::route_count();
-    let pool_total: usize = pool::route::ip_count();
+    let domain_count = crate::robot::route::route_count();
+    let pool_total: usize = crate::robot::route::ip_count();
     write_json(&StatusResp {
         version: st.version.to_string(),
         running: crate::server::running(),
@@ -285,14 +298,14 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
 
 async fn api_probe_status() -> Response {
     write_json(&serde_json::json!({
-        "running": robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
-        "report": robot::probe::probe_report(),
+        "running": crate::robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
+        "report": crate::robot::probe::probe_report(),
     }))
 }
 
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
     let log = st.log_fn();
-    if !robot::probe::probe_begin() {
+    if !crate::robot::probe::probe_begin() {
         return (
             [
                 ("content-type", "text/plain; charset=utf-8"),
@@ -304,9 +317,9 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
     }
     tokio::spawn(async move {
         // 护栏：panic/提前返回也复位"进行中"标志。
-        let _done = robot::probe::ProbeGuard;
-        let report = robot::probe::probe_serial_domains(&log).await;
-        robot::probe::set_probe_report(Some(report));
+        let _done = crate::robot::probe::ProbeGuard;
+        let report = crate::robot::probe::probe_serial_domains(&log).await;
+        crate::robot::probe::set_probe_report(Some(report));
     });
     (
         [
@@ -367,25 +380,31 @@ async fn api_download(
     let url = body.url.trim().to_string();
     let path = body.path.trim().to_string();
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return write_json(&serde_json::json!({"ok": false, "error": "URL 须以 http(s):// 开头"}));
+        return err_json("URL 须以 http(s):// 开头");
     }
     if path.is_empty() {
-        return write_json(&serde_json::json!({"ok": false, "error": "请填写保存路径"}));
+        return err_json("请填写保存路径");
     }
     if let Some(t) = body.threads {
         let t = t.min(crate::server::mitm::download::MAX_K as u32);
         if let Err(e) = settings::set_download_threads(t) {
-            return write_json(&serde_json::json!({"ok": false, "error": format!("线程数保存失败: {e}")}));
+            return err_json(format!("线程数保存失败: {e}"));
         }
     }
     // 路径记忆：下次打开页面回填。
     if let Err(e) = settings::set_download_path(path.clone()) {
-        return write_json(&serde_json::json!({"ok": false, "error": format!("保存路径记忆失败: {e}")}));
+        return err_json(format!("保存路径记忆失败: {e}"));
     }
-    match crate::server::mitm::download::start(url, path, st.log_fn()) {
-        Ok(()) => write_json(&serde_json::json!({"ok": true})),
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+    match crate::server::mitm::download::start(url, path, st.log_fn(), false) {
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
     }
+}
+
+/// 中途取消当前下载。
+async fn api_download_cancel() -> Response {
+    crate::server::mitm::download::cancel();
+    ok_json()
 }
 
 /// 查下载进度。
@@ -430,7 +449,7 @@ async fn api_worker_mirrors(
                 &serde_json::json!({"ok": true, "workerMirrors": settings::worker_mirrors()}),
             )
         }
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        Err(e) => err_json(e),
     }
 }
 
@@ -441,14 +460,14 @@ mod tests;
 async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBody>) -> Response {
     if body.on {
         if st.ca.is_none() {
-            return write_json(&serde_json::json!({"ok": false, "error": "CA 未初始化"}));
+            return err_json("CA 未初始化");
         }
         if let Err(e) = crate::certgen::install_ca(&st.dir) {
-            return write_json(&serde_json::json!({"ok": false, "error": e}));
+            return err_json(e);
         }
     }
     if let Err(e) = settings::set_mitm(body.on) {
-        return write_json(&serde_json::json!({"ok": false, "error": e}));
+        return err_json(e);
     }
     st.logs.log(&format!(
         "MITM 解密纠错已{}",
@@ -458,7 +477,7 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
             "关闭"
         }
     ));
-    write_json(&serde_json::json!({"ok": true}))
+    ok_json()
 }
 
 #[derive(Serialize)]
@@ -471,6 +490,8 @@ struct SettingsResp {
     github_pac: bool,
     download_threads: u32,
     download_path: String,
+    download_popup: bool,
+    download_done_hide_window: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -481,6 +502,8 @@ async fn api_settings() -> Response {
         github_pac: settings::github_pac(),
         download_threads: settings::download_threads(),
         download_path: settings::download_path(),
+        download_popup: settings::download_popup(),
+        download_done_hide_window: settings::download_done_hide_window(),
         worker_mirrors: settings::worker_mirrors(),
     })
 }
@@ -495,7 +518,7 @@ async fn api_pick_folder() -> Response {
     match picked {
         Some(path) => match settings::set_download_path(path.clone()) {
             Ok(()) => write_json(&serde_json::json!({"ok": true, "path": path})),
-            Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+            Err(e) => err_json(e),
         },
         None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
     }
@@ -533,19 +556,19 @@ async fn api_show() -> Response {
     // 界面已死的旧实例让位：回 ok:false 自退，新实例等锁接管。
     if crate::desktop::ui_dead() {
         crate::desktop::quit_via_proxy();
-        write_json(&serde_json::json!({"ok": false, "error": "界面不可用, 旧实例退出中"}))
+        err_json("界面不可用, 旧实例退出中")
     } else if crate::desktop::show_via_proxy() {
-        write_json(&serde_json::json!({"ok": true}))
+        ok_json()
     } else {
-        write_json(&serde_json::json!({"ok": false, "error": "无窗口(headless 或事件循环未就绪)"}))
+        err_json("无窗口(headless 或事件循环未就绪)")
     }
 }
 
 /// 开关类设置的统一应答。
 fn on_flag_response(r: Result<(), String>) -> Response {
     match r {
-        Ok(_) => write_json(&serde_json::json!({"ok": true})),
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        Ok(_) => ok_json(),
+        Err(e) => err_json(e),
     }
 }
 
@@ -557,12 +580,33 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_close_to_tray(body.on))
 }
 
+async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_popup(body.on))
+}
+
+/// 浏览器转交的下载完成后自动收窗（缩回托盘）。
+async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_done_hide_window(body.on))
+}
+
+#[derive(Deserialize)]
+struct ThreadsBody {
+    /// 0 = 自动。
+    threads: u32,
+}
+
+/// 下载线程数（下拉选中即存，不必等开始下载）。
+async fn api_download_threads(axum::Json(body): axum::Json<ThreadsBody>) -> Response {
+    let t = body.threads.min(crate::server::mitm::download::MAX_K as u32);
+    on_flag_response(settings::set_download_threads(t))
+}
+
 async fn api_github_pac(
     State(st): State<Arc<App>>,
     axum::Json(body): axum::Json<OnBody>,
 ) -> Response {
     if let Err(e) = settings::set_github_pac(body.on) {
-        return write_json(&serde_json::json!({"ok": false, "error": e}));
+        return err_json(e);
     }
     if crate::server::running() {
         match settings::ensure_system_proxy() {
@@ -581,5 +625,5 @@ async fn api_github_pac(
             "代理未运行, 未接管"
         }
     ));
-    write_json(&serde_json::json!({"ok": true}))
+    ok_json()
 }

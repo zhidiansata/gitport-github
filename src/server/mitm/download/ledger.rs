@@ -1,13 +1,5 @@
-//! 段账本：唯一的调度真值。主循环独占，worker 只上报事件、只接收指令。
-//! 派发/切尾公式在 schedule.rs（纯函数），吃的是本账本推导出的数。
-//!
-//! 不变量（由本类型保证，测试钉死）：
-//! ① 段表按起点升序、首尾相接、精确覆盖 [head, total)；
-//! ② 任一时刻，每个未下字节恰好在「无主段」或「某持有者的 [cursor, end)」里——
-//!    派发即登记（assign），失败即收回（release），不存在账本外的第三栖息地；
-//! ③ 每个字节至多被写一次：游标只进不退，完成段不再派发。
-//!
-//! 进度、剩余、完成判定全部从账本推导，没有可漂移的影子状态。
+//! 段账本：唯一调度真值（主循环独占，worker 只报事件）。不变量（测试钉死）：段表首尾相接覆盖 [head,total)，
+//! 每字节至多写一次（游标只进不退）；进度/剩余/完成全从账本推导，无影子状态。
 
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download_ledger.rs"]
@@ -78,17 +70,11 @@ impl Ledger {
         self.spans.iter().map(|s| s.cursor - s.start).sum::<u64>() + self.head
     }
 
-    /// 未交字节 = total − done。
-    pub fn remaining(&self) -> u64 {
-        self.total - self.done()
-    }
-
     pub fn is_complete(&self) -> bool {
-        self.remaining() == 0
+        self.done() == self.total
     }
 
-    /// 起步均分注入：把无主段整体替换为给定分段（首尾相接覆盖同区间）。
-    /// 只允许在无人持有时调用（起步态）。
+    /// 起步均分注入：无主段整体替换为给定分段；只允许在无人持有时调用（起步态）。
     pub fn seed(&mut self, spans: Vec<(u64, u64)>) {
         debug_assert!(self.spans.iter().all(|s| s.holder.is_none()));
         self.spans = spans
@@ -107,8 +93,7 @@ impl Ledger {
             .map(|s| (s.start, s.end, s.cursor))
     }
 
-    /// 派发登记：无主段 [start, …) 交给 holder。不存在/已有主/已完 → false。
-    /// 这是不变量②的落点：assign 即入账，不存在账本外状态。
+    /// 派发登记：无主段交给 holder，不存在/已有主/已完 → false；assign 即入账，无账本外状态。
     pub fn assign(&mut self, start: u64, holder: u32) -> bool {
         let Some(s) = self.spans.iter_mut().find(|s| s.start == start) else {
             return false;
@@ -120,16 +105,12 @@ impl Ledger {
         true
     }
 
-    /// 把切尾产物插回账本为无主段（按起点有序）。
-    /// 不变量①要求段首尾相接不重叠：起点相同或区间与任何现有段相交都拒绝，
-    /// 返回 false。调用方必须据此停止派发，绝不让重叠段进账本——
-    /// 重叠段会让两条 worker 写同一字节区间，合并时出现重叠分片。
+    /// 切尾产物插回为无主段；起点相同或区间相交即拒绝（重叠=两条流写同一区间），调用方须停派发。
     pub fn insert_unowned(&mut self, start: u64, end: u64) -> bool {
         if end <= start {
             return false;
         }
         if self.spans.iter().any(|s| {
-            // 起点重复，或区间 [start,end) 与 [s.start,s.end) 相交（半开区间）。
             s.start == start || (start < s.end && s.start < end)
         }) {
             return false;
@@ -140,13 +121,10 @@ impl Ledger {
         true
     }
 
-    /// 持有者续传：把段游标直接对齐到文件已有长度（start + have）。
-    /// 文件长度是唯一真相——Written 事件可能滞后/丢失，重派时以磁盘为准重新对齐，
-    /// 保证账本游标 == 分片文件已覆盖字节，杜绝账本说完成而文件有洞。
+    /// 游标对齐到文件已有长度：以磁盘为准，杜绝账本说完成而文件有洞。
     pub fn resume(&mut self, holder: u32, start: u64, have: u64) -> bool {
         if let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder) && s.start == start) {
-            // 游标只进不退：文件长度比账本多就追上（纠正 Written 丢失），
-            // 比账本少就保留（切尾已钳过的游标不许回退）。
+            // 游标只进不退：磁盘多则追上（纠 Written 丢失），磁盘少则保留（已钳游标不回退）。
             let disk = (start + have).clamp(s.start, s.end);
             s.cursor = s.cursor.max(disk);
             true
@@ -155,9 +133,7 @@ impl Ledger {
         }
     }
 
-    /// 持有者上报写入 n 字节：按 (holder, 段起点) 精确匹配，游标推进（截到段终点）。
-    /// 带段起点是为了防错投：一条通道先后持两段时，迟到的旧段事件不能推新段的游标。
-    /// 匹配不到（段已被切走/重派）即作废，不影响任何段。
+    /// 上报写入 n 字节：按 (holder, 段起点) 精确匹配推进游标，防迟到旧段事件错投新段。
     pub fn written(&mut self, holder: u32, start: u64, n: u64) {
         if let Some(s) = self.spans.iter_mut()
             .find(|s| s.holder == Some(holder) && s.start == start)
@@ -181,8 +157,7 @@ impl Ledger {
         }
     }
 
-    /// 切尾：持有者段终点缩到 new_end（不小于游标——已写的字节不回吐），
-    /// 余量 [new_end, 旧end) 作为 Tail 返回（可能长度 0 = 没得切）。
+    /// 切尾：段终点缩到 new_end（不小于游标，已写不回吐）；余量作为 Tail 返回（0 = 没得切）。
     pub fn shrink(&mut self, holder: u32, new_end: u64) -> Tail {
         let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder)) else {
             return Tail { start: 0, end: 0 };

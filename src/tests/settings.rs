@@ -1,3 +1,40 @@
+/// 保存目录清洗：统一反斜杠、折叠连续分隔符、去尾（根除外）；UNC 开头保留。
+#[test]
+fn normalize_dir_collapses_separators() {
+    assert_eq!(normalize_dir("D:////下载////Programs"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:/下载/Programs/"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:\\"), "D:\\");
+    assert_eq!(normalize_dir("\\\\server\\share\\"), "\\\\server\\share");
+    assert_eq!(normalize_dir("  "), "");
+}
+
+/// 旧档 parse 往返不得丢 downloadThreads 与 workerMirrors。
+#[test]
+fn parse_keeps_download_threads_and_mirrors() {
+    let raw = r#"{
+  "closeToTray": true,
+  "mitm": true,
+  "winRect": [523, 388, 1784, 1271],
+  "githubPAC": true,
+  "downloadThreads": 32,
+  "downloadPath": "D:\\下载\\Programs",
+  "downloadPopup": true,
+  "downloadDoneHideWindow": true,
+  "proxyBackup": "",
+  "gitProxyBackup": "",
+  "lastPac": "http://127.0.0.1:7811/proxy.pac",
+  "lastIp": {"github.com": "20.205.243.166"},
+  "workerMirrors": [
+    {"url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false},
+    {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": false}
+  ]
+}"#;
+    let f = parse(raw);
+    assert_eq!(f.download_threads, 32, "线程数不得在解析中丢失");
+    assert_eq!(f.worker_mirrors.len(), 2, "镜像条目不得丢失");
+    assert!(f.worker_mirrors.iter().any(|m| m.url.contains("187920")));
+}
+
 /// 备份判定：别家同形态 PAC 要备份，last_pac 与正要写的不算。
 #[test]
 fn should_backup_foreign_pac_shapes() {
@@ -73,13 +110,6 @@ fn restore_keeps_foreign_same_shape_backup() {
     assert!(!pac_is_ours("http://corp.example/pac.js", ""));
 }
 
-/// 自愈门：开关关 + 无备份 = 从没摸过系统 PAC。
-#[test]
-fn heal_gate_spares_foreign_pac() {
-    assert!(!heal_should_touch(false, ""));
-    assert!(heal_should_touch(true, ""));
-    assert!(heal_should_touch(false, "http://127.0.0.1:8080/proxy.pac"));
-}
 use super::*;
 
 #[test]
@@ -113,10 +143,6 @@ fn is_our_pac_port_agnostic() {
     assert!(!is_our_pac("http://127.0.0.1:7811/proxy.pac?x=1"));
 }
 
-fn keys(pairs: &[(String, String)]) -> Vec<&str> {
-    pairs.iter().map(|(k, _)| k.as_str()).collect()
-}
-
 /// 路由表未装载时游标原样保留。
 #[test]
 fn last_ip_preserved_before_routes_load() {
@@ -124,7 +150,7 @@ fn last_ip_preserved_before_routes_load() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 装空表 = 路由还没装载。
-    crate::pool::route::install_test(Vec::new(), Vec::new());
+    crate::robot::route::install_test(Vec::new(), Vec::new());
     let v = parse(
         r#"{"closeToTray":true,"mitm":true,"winRect":[0,0,800,600],"githubPAC":true,
                 "lastIp":{"edge/content":"185.199.110.133","core/all":"20.27.177.114"}}"#,
@@ -142,10 +168,7 @@ fn last_ip_preserved_before_routes_load() {
         "路由表未装载时应原样保留"
     );
 
-    // 数组形态同样保留；整段缺失 = 空表。
-    let arr = parse(r#"{"lastIp":[["edge/io","1.2.3.4"]]}"#);
-    assert_eq!(keys(arr.last_ip.marks()), ["edge/io"]);
-    assert_eq!(arr.last_ip.marks()[0].1, "1.2.3.4");
+    // 整段缺失 = 空表。
     let none = parse(r#"{"mitm":true}"#);
     assert!(none.mitm);
     assert!(none.last_ip.marks().is_empty());
@@ -157,10 +180,10 @@ fn last_ip_canonicalizes_once_routes_are_loaded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     let v = parse(r#"{"lastIp":{"core/all":"1.1.1.1","stale/key":"9.9.9.9"}}"#);
     let marks = v.last_ip.marks().to_vec();
-    let expect = crate::pool::route::cursor_keys();
+    let expect = crate::robot::route::cursor_keys();
     assert_eq!(marks.len(), expect.len(), "应铺满路由键位");
     assert_eq!(marks[0].0, expect[0]);
     assert!(
@@ -180,8 +203,8 @@ fn save_emits_full_schema_in_canonical_order() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
-    let keys = crate::pool::route::cursor_keys();
+    crate::robot::route_store::install_seed_routes();
+    let keys = crate::robot::route::cursor_keys();
     let first = keys[0].clone();
     let f = SettingsFile {
         close_to_tray: true,
@@ -190,6 +213,8 @@ fn save_emits_full_schema_in_canonical_order() {
         github_pac: false,
         download_threads: 0,
         download_path: String::new(),
+        download_popup: true,
+        download_done_hide_window: false,
         proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),
@@ -223,7 +248,7 @@ fn single_bad_field_does_not_wipe_file() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::route::install_test(Vec::new(), Vec::new());
+    crate::robot::route::install_test(Vec::new(), Vec::new());
     // winRect 写坏：只回退该字段，开关与游标照读。
     let v = parse(
         r#"{"closeToTray":true,"mitm":true,"winRect":"oops","lastIp":{"edge/io":"1.1.1.1"}}"#,
@@ -261,7 +286,7 @@ fn worker_mirrors_roundtrip() {
     assert!(v3.mitm);
 }
 
-/// 手写注册表要认：只写 URL、snake_case 键名、省略 on、无数组括号。
+/// 手写注册表要认：数组里只写 URL、省略 on；裸值/类型错只丢该段。
 #[test]
 fn worker_mirrors_accepts_handwritten_forms() {
     let v = parse(r#"{"workerMirrors":["https://only-url.example"]}"#);
@@ -269,18 +294,11 @@ fn worker_mirrors_accepts_handwritten_forms() {
     assert_eq!(v.worker_mirrors[0].url, "https://only-url.example");
     assert!(v.worker_mirrors[0].on, "只写 URL 应默认启用");
 
-    let v = parse(r#"{"worker_mirrors":["https://snake.example"]}"#);
-    assert_eq!(
-        v.worker_mirrors.first().map(|m| m.url.as_str()),
-        Some("https://snake.example"),
-        "snake_case 键名也要认"
-    );
-
     let v = parse(r#"{"workerMirrors":[{"url":"https://no-on.example"}]}"#);
     assert!(v.worker_mirrors[0].on, "手写省略 on 应默认启用");
 
     let v = parse(r#"{"workerMirrors":"https://one.example"}"#);
-    assert_eq!(v.worker_mirrors.len(), 1, "单条忘了数组括号也收");
+    assert!(v.worker_mirrors.is_empty(), "裸字符串不成数组不认");
 
     let v = parse(r#"{"workerMirrors":123,"mitm":true}"#);
     assert!(v.worker_mirrors.is_empty(), "类型不对只丢这一段");
@@ -300,12 +318,6 @@ fn salvage_recovers_git_proxy_backup_from_broken_json() {
         super::salvage_str_field(&raw, "gitProxyBackup").as_deref(),
         Some(backup.as_str()),
         "键序在后/转义分隔符都要能捞"
-    );
-    assert_eq!(
-        super::salvage_str_field(r#"{"git_proxy_backup":"http://snake:1"}"#, "git_proxy_backup")
-            .as_deref(),
-        Some("http://snake:1"),
-        "snake_case 兼容写法也认"
     );
 }
 

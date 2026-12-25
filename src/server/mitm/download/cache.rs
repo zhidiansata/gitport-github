@@ -1,7 +1,4 @@
-//! 下载缓存：exe 同目录 `.cache/tmp`，每片一个 `{起点}.part`，边下边追加。
-//! 断点 = 该文件当前长度；掐通道后文件留着，续传从「起点 + 长度」接着要。
-//! 注意：续传只在**单次任务内**成立；`reset()` 会在新任务开始时清空整个 tmp 目录，
-//! 跨任务不接着上次的进度。全部片到齐后按起点排序拼成目标文件。
+//! 分片缓存：.cache/tmp 每片 {起点}.part 追加写，断点=文件长度；续传只在单次任务内成立（reset 清空 tmp）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -24,8 +21,7 @@ pub fn part_path(start: u64) -> PathBuf {
     cache_dir().join(format!("{start}.part"))
 }
 
-/// 打开某片的缓存并定位到已有长度（断点续写）。
-/// 返回 (文件, 已下字节数)；调用方从「片起点 + 已下」续传。
+/// 打开某片缓存并定位到已有长度；返回 (文件, 已下字节)，调用方从片起点+已下续传。
 pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     let p = part_path(start);
     let mut f = OpenOptions::new()
@@ -44,8 +40,7 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     Ok((f, have))
 }
 
-/// 把某片截断到指定长度（主流程切尾/冻结后按账本边界兜底截断；文件不存在则忽略）。
-/// 幂等：长度不小于当前值时不动作。
+/// 截断某片到指定长度（文件不存在则忽略）；幂等：长度不小于当前值不动作。
 pub fn truncate_part(start: u64, len: u64) -> Result<(), String> {
     let p = part_path(start);
     let Ok(f) = OpenOptions::new().write(true).open(&p) else {
@@ -79,26 +74,30 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
     out
 }
 
-/// 连续性检查（预检与合并共用）：分片必须从 0 起首尾相接；返回拼接总长。
+/// 起点推进校验：start 必须恰等于期望游标（缺口/重叠即 Err）。cache 与 shard_fetch 拼装共用。
+pub(crate) fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
+    if start != expect {
+        return Err(format!(
+            "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {}, 重叠 {})",
+            start.saturating_sub(expect),
+            expect.saturating_sub(start)
+        ));
+    }
+    Ok(())
+}
+
+/// 连续性检查（合并自检用）：分片必须从 0 起首尾相接；返回拼接总长。
 fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
     let mut expect = 0u64;
     for (start, len) in parts {
-        if *start != expect {
-            let detail = if *start > expect {
-                format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
-            } else {
-                format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
-            };
-            return Err(format!("期望起点 {expect}, 实得 {start} ({detail})"));
-        }
+        check_sequential(*start, expect)?;
         expect += len;
     }
     Ok(expect)
 }
 
-/// 合并前自检：分片首尾相接、且总长恰为 total。
-/// 在动目标文件之前把缺口/重叠精确报出来，不写半个坏文件。
-pub fn verify_parts(total: u64) -> Result<(), String> {
+/// 按起点排序拼进目标文件。动文件前先自检首尾相接+总长吻合，不符即报错，不写半个坏文件。
+pub fn merge(target: &Path, total: u64) -> Result<u64, String> {
     let parts = existing_parts();
     if parts.is_empty() {
         return Err("没有可合并的分片".to_string());
@@ -110,17 +109,6 @@ pub fn verify_parts(total: u64) -> Result<(), String> {
             total.abs_diff(got)
         ));
     }
-    Ok(())
-}
-
-/// 合并：所有片按起点排序拼进目标文件，返回最终大小。
-/// 分片必须从 0 起首尾相接，有缺口/重叠直接报错，不静默拼出坏文件。
-pub fn merge(target: &Path) -> Result<u64, String> {
-    let parts = existing_parts();
-    if parts.is_empty() {
-        return Err("没有可合并的分片".to_string());
-    }
-    contiguous_len(&parts).map_err(|e| format!("分片不连续: {e}"))?;
     let mut out = File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
     let mut written = 0u64;
     for (start, _len) in parts {

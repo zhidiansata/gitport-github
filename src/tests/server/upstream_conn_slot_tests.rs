@@ -1,10 +1,9 @@
-use super::*;
+﻿use super::*;
 use crate::pool::ledger::{
-    cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
+    cached_for_host, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
 };
-use crate::pool::ledger::now_secs;
-use crate::server::protocol::empty_body;
+use crate::server::upstream::empty_body;
 use crate::server::upstream::h2_send;
 use crate::util::lock;
 use std::sync::atomic::AtomicU32;
@@ -22,10 +21,8 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        owner: None,
-        max_streams: 100,
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
     }
@@ -61,142 +58,48 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        owner: None,
-        max_streams: 100,
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
     }
 }
 
-/// 会话域硬约束：同一 IP 只留一条通道。后到的当场作废、返回池里已有的那条。
+/// 池按 id 存：一条通道一个坑，同 IP 两条也各占一坑、互不覆盖。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn one_ip_one_channel() {
+async fn one_channel_one_slot_by_id() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.9.1";
-    let mut first = mk_up(ip).await;
-    first.owner = Some("github.com".to_string()); // 会话域 → cap 1
+    let first = mk_up(ip).await;
     let first_id = first.id;
-    assert_eq!(store_h2(ip, first).id, first_id, "第一条应入库");
+    assert_eq!(store_h2(first.clone()).id, first_id, "第一条应入库");
 
-    let mut second = mk_up(ip).await;
-    second.owner = Some("github.com".to_string());
+    let second = mk_up(ip).await;
     let second_id = second.id;
-    let kept = store_h2(ip, second);
-    assert_eq!(kept.id, first_id, "会话域同 IP 的第二条必须作废, 返回已有连接");
-    assert_ne!(kept.id, second_id);
+    assert_eq!(store_h2(second.clone()).id, second_id, "同 IP 第二条按 id 另占一坑");
     {
         let g = lock(conn_pool());
-        assert_eq!(g.get(ip).unwrap().len(), 1, "会话域池里该 IP 只能有一条");
+        assert!(g.get(&first_id).is_some(), "第一条应还在池");
+        assert!(g.get(&second_id).is_some(), "第二条也应入池");
+        assert_eq!(g.len(), 2, "两条通道应各占一坑");
     }
 
     for _ in 0..4 {
-        let up = cached_h2_in(&[ip.to_string()]).expect("通道应在池");
-        assert_eq!(up.id, first_id, "重复取应始终是池里那条,轮转计数不动");
+        let up = cached_for_host(ip).expect("通道应在池");
+        assert!(
+            up.id == first_id || up.id == second_id,
+            "重复取应是池里两条之一"
+        );
     }
-    drop_h2_id(ip, first_id);
+    drop_h2_id(first_id);
+    drop_h2_id(second_id);
     assert!(
-        cached_h2_in(&[ip.to_string()]).is_none(),
-        "通道被摘后应回 None 走重建, 同 IP 不该还留着第二条"
+        cached_for_host(ip).is_none(),
+        "两条都摘后应回 None 走重建"
     );
-    let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 内容域同 IP 只准一条：第二条当场作废、返回池里现成那条；要多通道换 IP 另起。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn content_ip_keeps_single_channel() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let ip = "9.9.9.2";
-    let mut a = mk_up(ip).await;
-    a.owner = Some("raw.githubusercontent.com".to_string());
-    let a_id = a.id;
-    assert_eq!(store_h2(ip, a).id, a_id, "第一条应入库");
-
-    let mut b = mk_up(ip).await;
-    b.owner = Some("raw.githubusercontent.com".to_string());
-    let b_id = b.id;
-    let kept = store_h2(ip, b);
-    assert_ne!(kept.id, b_id, "同 IP 第二条必须作废");
-    assert_eq!(kept.id, a_id, "作废时返回池里现成的那条");
-    {
-        let g = lock(conn_pool());
-        assert_eq!(g.get(ip).unwrap().len(), 1, "同 IP 上限 1 条");
-    }
-    let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 池里只剩溢出时不外发溢出句柄。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn overflow_only_pool_never_hands_out_overflow_handle() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let ip = "9.9.9.7";
-    let mut lone = mk_up(ip).await;
-    lone.overflow = true;
-    let lone_id = lone.id;
-    {
-        let mut g = lock(conn_pool());
-        let h = g.entry(ip.to_string()).or_default();
-        h.push(ConnSlot {
-            up: lone,
-            last_used: now_secs(),
-        });
-    }
-    let mut incoming = mk_up(ip).await;
-    incoming.overflow = true;
-    let incoming_id = incoming.id;
-    let kept = store_h2(ip, incoming);
-    assert!(
-        !kept.overflow,
-        "交出去的必须是正编, 不能是溢出临时工: id={}",
-        kept.id
-    );
-    assert_ne!(kept.id, lone_id, "旧溢出不能作为返回值");
-    assert_eq!(kept.id, incoming_id, "新连接应被扶正入库");
-    {
-        let g = lock(conn_pool());
-        let h = g.get(ip).unwrap();
-        assert_eq!(h.len(), 1, "旧溢出应被清掉, 不留两条");
-        assert!(!h[0].up.overflow, "池里那条应是正编");
-    }
-    let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 选路看空闲：一条顶到并发上限，请求该落到另一条闲着的，哪怕它慢一点。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn pool_prefers_idle_channel_over_full_one() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let full_ip = "9.9.4.1";
-    let idle_ip = "9.9.4.2";
-    let mut full = mk_up(full_ip).await;
-    full.max_streams = 4;
-    full.inflight
-        .store(4, std::sync::atomic::Ordering::Relaxed);
-    let _full_id = full.id;
-    store_h2(full_ip, full);
-    let mut idle = mk_up(idle_ip).await;
-    idle.max_streams = 4;
-    let idle_id = idle.id;
-    store_h2(idle_ip, idle);
-    let ips = vec![full_ip.to_string(), idle_ip.to_string()];
-    let up = cached_h2_in(&ips).expect("应有一条可用");
-    assert_eq!(up.id, idle_id, "满了的通道不该再接新流");
-    let _ = lock(conn_pool()).remove(full_ip);
-    let _ = lock(conn_pool()).remove(idle_ip);
-
 }
 
 /// 在途计数跟着响应体走：body 没消费完算占用，丢弃后必须归还，不能留幽灵占位。
@@ -226,8 +129,9 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.6.1";
     let donor = live_conn(ip).await;
-    store_h2(ip, donor);
-    // 同一 IP 先后服务两个不同的目标 host——v1 要借道，v2 是常态路径。
+    let donor_id = donor.id;
+    store_h2(donor);
+    // 同一 IP 先后服务两个不同的目标 host。
     for target in [
         "avatars.test-authority.githubusercontent.com",
         "raw.test-authority.githubusercontent.com",
@@ -237,7 +141,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
             .uri(format!("https://{target}/u/1?s=40"))
             .body(empty_body())
             .unwrap();
-        let resp = h2_send(&cached_h2_in(&[ip.to_string()]).unwrap(), &out, &None)
+        let resp = h2_send(&cached_for_host(ip).unwrap(), &out, &None)
             .await
             .expect("共享连接请求应成功");
         assert_eq!(resp.status(), 200);
@@ -249,7 +153,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
             "共享连接上 :authority 必须仍是目标 host"
         );
     }
-    let _ = lock(conn_pool()).remove(ip);
+    let _ = lock(conn_pool()).remove(&donor_id);
 }
 
 /// 一次性探针（手动跑真网）：每个边缘 IP 对每个内容域名建 h2 发 HEAD 看状态码；cargo test probe_content_edges -- --ignored --nocapture
@@ -257,7 +161,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 #[ignore]
 async fn probe_content_edges() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -336,7 +240,7 @@ async fn probe_content_edges() {
 #[ignore]
 async fn probe_new_hosts() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -412,7 +316,7 @@ async fn probe_new_hosts() {
 #[ignore]
 async fn probe_cross_sni_reuse() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -451,7 +355,7 @@ async fn probe_cross_sni_reuse() {
 #[ignore]
 async fn probe_baseline_actions() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -523,14 +427,12 @@ async fn conn_end_removes_itself_from_pool() {
     let up = H2Upstream {
         ip: ip.to_string(),
         id,
-        owner: None,
-        max_streams: 100,
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send: send.clone(),
     };
-    assert_eq!(store_h2(ip, up).id, id, "第一条应入库");
+    assert_eq!(store_h2(up).id, id, "第一条应入库");
 
     spawn_conn_driver(ConnDriver {
         ip: ip.to_string(),
@@ -547,7 +449,7 @@ async fn conn_end_removes_itself_from_pool() {
     // 轮询到驱动任务把自己从池里摘走。
     let mut gone = false;
     for _ in 0..100 {
-        if lock(conn_pool()).get(ip).is_none() {
+        if lock(conn_pool()).get(&id).is_none() {
             gone = true;
             break;
         }
@@ -555,56 +457,11 @@ async fn conn_end_removes_itself_from_pool() {
     }
     assert!(gone, "连接结束后应把自己从池里摘除，该 IP 才能重新拨号");
     assert!(
-        cached_h2_in(&[ip.to_string()]).is_none(),
+        cached_for_host(ip).is_none(),
         "死连接不该还留在池里被复用"
     );
-    assert!(lock(conn_pool()).get(ip).is_none(), "池里不该留这条僵尸");
-    let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 溢出临时通道：拥挤时正编+一条溢出并存，pick 与通道清单不外发溢出句柄，第二条溢出拒收（递回正编），在途归零即焚。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn overflow_channel_handle_is_never_handed_out_again() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let ip_normal = "9.9.2.1";
-    let mut normal = mk_up(ip_normal).await;
-    normal.owner = Some("raw.githubusercontent.com".to_string());
-    let normal_id = normal.id;
-    store_h2(ip_normal, normal);
-    // 溢出通道：与正编同 IP，标 overflow。
-    let mut temp = mk_up(ip_normal).await;
-    temp.owner = Some("raw.githubusercontent.com".to_string());
-    temp.overflow = true;
-    let temp_id = temp.id;
-    store_h2(ip_normal, temp);
-    // 第二条溢出拒收：每 IP 至多一条溢出，关掉新的、递回正编。
-    let mut temp2 = mk_up(ip_normal).await;
-    temp2.owner = Some("raw.githubusercontent.com".to_string());
-    temp2.overflow = true;
-    let temp2_id = temp2.id;
-    let back = store_h2(ip_normal, temp2);
-    assert_ne!(back.id, temp2_id, "第二条溢出必须拒收");
-    assert_eq!(back.id, normal_id, "拒收时递回正编通道");
-
-    let ips = vec![ip_normal.to_string()];
-    // pick 只给正常通道，不外发溢出句柄。
-    for _ in 0..3 {
-        assert_eq!(
-            cached_h2_in(&ips).expect("正常通道应在池").id,
-            normal_id,
-            "pick 不得外发溢出通道句柄"
-        );
-    }
-    // 驱动看到的标记就位：在途流归零时清扫拍会焚毁它。
-    let (_, inflight, overflow) = conn_probe_state(ip_normal, temp_id);
-    assert!(overflow, "溢出标记应跟着句柄进池");
-    assert_eq!(inflight, 0, "无在途流 = 下一个清扫拍回收");
-    // 正常通道不带标记。
-    assert!(!conn_probe_state(ip_normal, normal_id).2);
-    let _ = lock(conn_pool()).remove(ip_normal);
+    assert!(lock(conn_pool()).get(&id).is_none(), "池里不该留这条僵尸");
+    let _ = lock(conn_pool()).remove(&id);
 }
 
 /// get_or_build：池里有闲通道直接骑（fresh=false），不拨号。
@@ -614,29 +471,61 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     // IP 须在路由表候选里，pick 才看得见。
-    let ip = crate::pool::route::dial_targets("github.com")
+    let ip = crate::robot::route::dial_targets("github.com")
         .expect("种子表必有 github.com 行")[0]
         .ip
         .clone();
     let mut up = mk_up(&ip).await;
-    up.owner = Some("github.com".to_string());
+    up.hosts = vec!["github.com".to_string()];
     let id = up.id;
-    store_h2(&ip, up);
+    store_h2(up);
     let log: LogFn = Arc::new(|_| {});
     let (got, fresh) = crate::pool::get_or_build("github.com", &log)
         .await
         .expect("池里有通道应直接返回");
     assert_eq!(got.id, id, "应骑池里现成的那条");
     assert!(!fresh, "骑池不算新拨，失败记账走不罚分支");
-    let _ = lock(conn_pool()).remove(&ip);
+    let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 失败记账：report_failure 必须先挪游标再拉黑。
+/// 带括号排除的使用说明按完整规则匹配：未被排除的子域命中复用，被排除的子域不复用（排除项真正生效）。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn report_failure_moves_cursor_before_blacklisting() {
+async fn cached_for_host_matches_bracketed_host_rule() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // 清场：只留本次这条，避免前序用例残留通道干扰断言。
+    lock(conn_pool()).clear();
+    crate::robot::route_store::install_seed_routes();
+    let raw = crate::robot::route_store::seed_db()
+        .content
+        .into_iter()
+        .find(|k| k.contains('('))
+        .expect("种子 content 应有带括号排除的通配规则");
+    let mut up = mk_up("8.8.4.4").await;
+    up.hosts = vec![raw];
+    let id = up.id;
+    store_h2(up);
+
+    // 未被排除的子域：复用这条通道。
+    let got = cached_for_host("avatars.githubusercontent.com")
+        .expect("未被排除的子域应按完整规则命中");
+    assert_eq!(got.id, id, "应取到池里那条通道");
+
+    // 被括号排除的子域：不能复用（否则排除项白写，请求会被送给不服务它的通道）。
+    let blocked = cached_for_host("camo.githubusercontent.com");
+    assert!(blocked.is_none(), "camo 在括号排除名单里，不应命中这条通道");
+
+    let _ = lock(conn_pool()).remove(&id);
+}
+
+/// 失败记账：note_failure 一律清空游标 + 该 IP 延迟沉底（复用/新拨同等待遇）。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn note_failure_clears_cursor_and_sinks_ip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -644,31 +533,34 @@ async fn report_failure_moves_cursor_before_blacklisting() {
     let dir = std::env::temp_dir().join("gitport_cursor_order_seed");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
-    crate::pool::serial_load(&dir, Vec::new(), None);
-    crate::pool::edges::clear_all();
-    crate::pool::install_seed_routes();
-    let targets = crate::pool::route::dial_targets("github.com").expect("种子表必有 github.com");
+    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::install_seed_routes();
+    let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
-    let next = targets[1].ip.clone();
-    let key = crate::pool::route::route_for("github.com")
+    let key = crate::robot::route::route_for("github.com")
         .expect("路由行存在")
         .key
         .clone();
+    // 前提：先驻留 head 且给它非零延迟，才能验证失败后是被清空而非填下一个。
+    crate::pool::cursor_note("github.com", &head, true);
+    crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
-    crate::pool::report_failure(&up, "github.com", true);
+    // 复用腿的失败也必须作废——这是本次改动的核心。
+    crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(next.as_str()),
-        "失败后游标应挪到下一候选（顺序反了会停在原候选）"
+        Some(""),
+        "失败后游标应清空（空串），下次按延迟重选"
     );
-    // 拉黑：dial_targets 滤掉 is_bad 的 IP，表首变原第二候选。
-    assert_eq!(
-        crate::pool::route::dial_targets("github.com").unwrap()[0].ip,
-        next,
-        "刚失败的 IP 必须进边冷却"
-    );
-    let _ = lock(conn_pool()).remove(&head);
+    let latency = crate::robot::route::dial_targets("github.com")
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ip == head)
+        .unwrap()
+        .latency;
+    assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
+    let _ = lock(conn_pool()).remove(&up.id);
 }
 
-// 看护任务不再保活/补拨，连接死亡由请求结果发现。
+// 无看护保活任务：连接死亡由请求结果发现。

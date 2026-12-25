@@ -5,6 +5,7 @@ mod certgen;
 mod config;
 mod desktop;
 mod fsx;
+mod intent;
 mod logger;
 mod pool;
 mod robot;
@@ -89,7 +90,7 @@ fn run() {
         let l = logs.clone();
         Arc::new(move |msg: &str| l.log(msg))
     };
-    pool::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
+    crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
         Ok(c) => Some(c),
@@ -107,23 +108,29 @@ fn run() {
             .expect("tokio runtime 创建失败"),
     );
 
-    server::status::start_ticker(log_fn.clone());
-
     let srv = Arc::new(server::ProxyServer {
         log: log_fn.clone(),
         authority: ca.clone(),
     });
+    // 缓存实例：无任何启动期 spawn（过期处理与清扫都在请求路径按需唤起）。
+    server::mitm::cache::init(cache_dir.clone(), log_fn.clone());
     if let Err(e) = server::start_proxy_with(&rt, srv, config::proxy_port()) {
         log_fn(&format!("代理启动失败: {e}"));
     } else if no_pac {
         log_fn(&format!("[启动] -nopac: 不接管系统代理"));
     } else {
-        // 系统代理接管失败才留痕。
         if let Err(e) = settings::ensure_system_proxy() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
     }
     let t_proxy = t0.elapsed();
+
+    // 远程种子重建（磁盘表缺失/坏损且拉取成功）→ 后台自动跑一次 IP 测速，
+    // 把 fresh 拓扑配上本机实测延迟；已有磁盘表则完全不动。
+    if crate::robot::route_store::REMOTE_SEED_REBUILT.load(std::sync::atomic::Ordering::SeqCst) {
+        crate::robot::probe::auto_probe_after_rebuild(log_fn.clone());
+    }
+
     // 启动打点：区分卡在路由表/CA/系统代理。
     log_fn(&format!(
         "[启动] 核心 {}ms（配置 {} / 路由表 {} / CA {} / 代理 {}）",
@@ -135,7 +142,6 @@ fn run() {
     ));
     let me = settings::exe_name();
     match settings::autostart_state() {
-        // 开机自启指向别处才留痕。
         Ok(v) if !v.is_empty() && (me.is_empty() || !v.contains(me.as_str())) => {
             log_fn(&format!("[启动] 开机自启: 指向别处 —— {v}"))
         }
@@ -154,7 +160,6 @@ fn run() {
         let rt = rt.clone();
         let logs = logs.clone();
         logger::spawn("webui", move || {
-            // 绑定失败必须留痕（否则页面打不开却不知原因）。
             if let Err(e) = rt.block_on(webui::serve(app)) {
                 logs.log(&format!("管理界面未启动: {e}"));
             }
@@ -169,7 +174,7 @@ fn run() {
 
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // 路由表平时只在内存，退出时立即落盘。
-        pool::save_routes_now();
+        crate::robot::route_store::save_routes_now();
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let note = settings::remove_system_proxy();
         if note.contains("失败") {
