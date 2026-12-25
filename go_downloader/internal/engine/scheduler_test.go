@@ -92,49 +92,6 @@ func TestSplitSpanCapsPieceSize(t *testing.T) {
 	}
 }
 
-// splitSpansEven：q=S/n 整除，每片 q 或 q+1，总量守恒。
-func TestSplitSpansEvenUniformFormula(t *testing.T) {
-	tails := []cache.Span{{Start: 100, End: 1100}} // 1000B 拆 4 片 → 250×4
-	got := splitSpansEven(tails, 4)
-	if len(got) != 4 {
-		t.Fatalf("应拆 4 片: %+v", got)
-	}
-	for _, s := range got {
-		if s.End-s.Start != 250 {
-			t.Fatalf("均匀拆分每片应 250: %+v", got)
-		}
-	}
-	if got[0].Start != 100 || got[3].End != 1100 {
-		t.Fatalf("片应落在原区间内: %+v", got)
-	}
-	// 两段尾巴不跨界。
-	tails2 := []cache.Span{{Start: 0, End: 300}, {Start: 1000, End: 1300}}
-	got2 := splitSpansEven(tails2, 2)
-	for _, s := range got2 {
-		if s.Start >= 300 && s.Start < 1000 {
-			t.Fatalf("片不得跨原区间缺口: %+v", got2)
-		}
-	}
-	total := uint64(0)
-	for _, s := range got2 {
-		total += s.End - s.Start
-	}
-	if total != 600 {
-		t.Fatalf("总量守恒: %d", total)
-	}
-}
-
-// unowned：从缺口里扣掉有人管的区间。
-func TestUnownedKeepsOnlyNobodyOwns(t *testing.T) {
-	gaps := []cache.Span{{Start: 0, End: 1000}}
-	owned := []cache.Span{{Start: 200, End: 400}, {Start: 600, End: 700}}
-	got := unowned(gaps, owned)
-	want := []cache.Span{{Start: 0, End: 200}, {Start: 400, End: 600}, {Start: 700, End: 1000}}
-	if !spansEq(got, want) {
-		t.Fatalf("unowned 错: got %+v want %+v", got, want)
-	}
-}
-
 func abs(f float64) float64 {
 	if f < 0 {
 		return -f
@@ -143,7 +100,7 @@ func abs(f float64) float64 {
 }
 
 // 新建通道扩容资格：同源停滞/冷启动禁扩容，无同源通道给中性兜底，健康时借用最优 trace。
-func TestNewChanECT(t *testing.T) {
+func TestNewStreamECT(t *testing.T) {
 	base := time.Now().Add(-2 * time.Second)
 	trHealthy := mkTrace(
 		pt(0, 0, base), pt(200, 400, base), pt(400, 800, base),
@@ -155,27 +112,53 @@ func TestNewChanECT(t *testing.T) {
 		pt(600, 1200, base), pt(800, 1600, base),
 	)
 	now := base.Add(800 * time.Millisecond)
-	rep := &RobotReport{Label: "src"}
+	rep := &RobotReport{Label: "src", Ready: true}
 
 	// 无同源通道：中性兜底允许入场
-	ect, ok := newChanECT(rep, 1<<20, now, 0)
+	ect, ok := newStreamECT(rep, 1<<20, now, 0)
 	if !ok || ect <= 0 {
 		t.Fatalf("无同源通道应给中性兜底: ect=%.1f ok=%v", ect, ok)
 	}
-	// 现有通道样本未成形：禁扩容
+	// 现有样本未成形：h2 开新流成本极低，给中性兜底允许入场
 	rep.Chans = []ChanReport{{State: chanIdle, Trace: trCold}}
-	if _, ok := newChanECT(rep, 1<<20, now, 0); ok {
-		t.Fatal("现有通道未攒够样本时不应扩容")
+	if _, ok := newStreamECT(rep, 1<<20, now, 0); !ok {
+		t.Fatal("样本未成形时应给中性兜底允许开新流")
 	}
 	// 健康通道：借用其 trace 并允许扩容
 	rep.Chans = []ChanReport{{State: chanIdle, Trace: trHealthy}}
-	ect, ok = newChanECT(rep, 1<<20, now, 0)
+	ect, ok = newStreamECT(rep, 1<<20, now, 0)
 	if !ok || ect <= 0 {
 		t.Fatalf("健康同源通道应允许扩容: ect=%.1f ok=%v", ect, ok)
 	}
 	// 停滞通道：禁扩容
 	rep.Chans = []ChanReport{{State: chanBusy, Trace: trStalled}}
-	if _, ok := newChanECT(rep, 1<<20, base.Add(2500*time.Millisecond), 0); ok {
+	if _, ok := newStreamECT(rep, 1<<20, base.Add(2500*time.Millisecond), 0); ok {
 		t.Fatal("同源通道停滞时不应扩容")
+	}
+}
+
+// 上限只数在途流，且由 settings 的 accelThreads 决定；待机流不占槽。
+func TestPickDispatchTargetInFlightCap(t *testing.T) {
+	now := time.Now()
+	rep := &RobotReport{
+		Label: "src", Ready: true,
+		Chans: []ChanReport{{State: chanBusy}, {State: chanBusy}},
+	}
+	reports := []*RobotReport{rep}
+	// 在途 2 条，上限 2：禁止开新流
+	if got := pickDispatchTarget(reports, now, 1<<20, 2, nil, nil); got != nil {
+		t.Fatalf("在途已达上限时不应开新流: %+v", got)
+	}
+	// 上限 3：允许开新流
+	got := pickDispatchTarget(reports, now, 1<<20, 3, nil, nil)
+	if got == nil || !got.newChan {
+		t.Fatalf("上限有余量时应开新流: %+v", got)
+	}
+	// 追加 5 条待机流：待机可直接接片，不计入全局在途上限，仍允许开新流
+	for i := 0; i < 5; i++ {
+		rep.Chans = append(rep.Chans, ChanReport{State: chanIdle})
+	}
+	if got := pickDispatchTarget(reports, now, 1<<20, 3, nil, nil); got == nil || !got.newChan {
+		t.Fatalf("待机流不应占在途槽位: %+v", got)
 	}
 }

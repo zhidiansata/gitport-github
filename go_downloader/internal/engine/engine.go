@@ -43,6 +43,9 @@ func New(url, saveDir, exeDir string, accel int, mirrors []Mirror, agg *status.A
 	if len(sources) == 0 {
 		return nil
 	}
+	if accel <= 0 {
+		accel = defaultMaxStreams
+	}
 	cs := &cancelState{}
 	cs.aliveWorkers.Store(int64(len(sources)))
 	probe := &probeState{}
@@ -119,96 +122,81 @@ func (e *Engine) askRobots() []*RobotReport {
 	return out
 }
 
-// requeue：片从在途摘掉、塞回队首（派发失败/无人接单共用）。
-func (e *Engine) requeue(sp cache.Span) {
+// removeTransit：片已从在途转交机器人接管，不再占在途名单（缺口由机器人 Spans 与对账管）。
+func (e *Engine) removeTransit(sp cache.Span) {
 	for i, s := range e.dsp.inTransit {
 		if s == sp {
 			e.dsp.inTransit = append(e.dsp.inTransit[:i], e.dsp.inTransit[i+1:]...)
-			break
+			return
 		}
 	}
+}
+
+// requeue：片从在途摘掉、塞回队首（派发失败/无人接单共用）。
+func (e *Engine) requeue(sp cache.Span) {
+	e.removeTransit(sp)
 	e.dsp.pending = append([]cache.Span{sp}, e.dsp.pending...)
 }
 
-// newChanECT：新建通道的 ECT 与扩容资格。
-// 借用同源现存通道中最优的经验分布做基准；同源存在卡死通道、或现有通道尚未攒够样本时禁止扩容，
-// 避免向故障镜像盲目开连接、以及开局瞬间并发爆炸。
-func newChanECT(rep *RobotReport, piece uint64, now time.Time, extraChans int) (float64, bool) {
+// newStreamECT：在来源已有的常驻 h2 上新开一个流的 ECT 与资格。
+// 借用同源现存流中最优的经验分布做基准；无 T1（通道已在），只加 T2 与流数惩罚。
+func newStreamECT(rep *RobotReport, piece uint64, now time.Time, extraStreams int) (float64, bool) {
+	if !rep.Ready || len(rep.Chans)+extraStreams >= maxStreamsPerSource {
+		return 0, false
+	}
 	var refMS float64
 	hasRef := false
 	for _, c := range rep.Chans {
-		if c.Trace == nil {
-			continue
+		if c.Trace == nil || c.State != chanBusy {
+			continue // 空闲流的静默是正常等活，不代表通道卡死
 		}
-		if c.State == chanBusy && c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
-			return 0, false // 同源在途通道已卡死：禁扩容
-		}
-		if _, reliable := c.Trace.shape(now); !reliable {
-			return 0, false // 样本未成形或停滞：等现有通道跑出成色再扩容
+		if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
+			return 0, false // 同源在途流卡死：禁开新流
 		}
 		ms, ok := c.Trace.projectMS(piece, now)
 		if !ok {
-			return 0, false // 同源停滞：禁扩容
+			return 0, false // 同源在途流停滞：禁开新流
 		}
 		if !hasRef || ms < refMS {
 			refMS, hasRef = ms, true
 		}
 	}
-	var base float64
-	switch {
-	case hasRef:
+	base := float64(piece) / neutralBPerMS
+	if hasRef {
 		base = refMS
-	case len(rep.Chans) == 0:
-		base = float64(piece) / neutralBPerMS // 无同源通道：中性兜底入场
-	default:
-		return 0, false // 有通道但样本未成形：先等它跑出成色
 	}
-	return base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans)+extraChans)*500, true
+	return base + float64(rep.T2ms) + float64(len(rep.Chans)+extraStreams)*200, true
 }
 
-// dispatchFree：待派队列按通道轨迹投影竞标派给预计最早完工的通道。
-// ECT 不再用瞬时速度：直接把 (时刻, 累计字节) 轨迹按当前形态外推到「片 + 在途」。
-func (e *Engine) dispatchFree() bool {
-	if e.cs.cancel.Load() || e.cs.streaming.Load() {
-		return false
-	}
-	if len(e.dsp.pending) == 0 {
-		return false
-	}
-	// 先弹后发：片在这一刻独占；派发途中记有人负责，免得对账重复回队。
-	sp := e.dsp.pending[0]
-	e.dsp.pending = e.dsp.pending[1:]
-	e.dsp.inTransit = append(e.dsp.inTransit, sp)
-	piece := sp.End - sp.Start
-	reports := e.askRobots()
-	now := time.Now()
+type pickT struct {
+	ect     float64
+	robot   int
+	chanID  uint64
+	newChan bool // true = 在该来源常驻 h2 上新开一个流
+}
 
-	type pickT struct {
-		ect     float64
-		robot   int
-		chanID  uint64
-		newChan bool
-	}
+// pickDispatchTarget：按各流经验分布 ECT 选出最优目标（现有流或新开流）。
+// maxStreams 为 settings 的在途流上限；待机流可直接接片，不算占槽。
+func pickDispatchTarget(reports []*RobotReport, now time.Time, piece uint64, maxStreams int,
+	sim map[uint64]uint64, simNew map[int]int) *pickT {
 	var best *pickT
-	totalChans := 0
+	totalStreams := 0
 	for _, rep := range reports {
-		if rep != nil {
-			totalChans += len(rep.Chans)
+		if rep == nil {
+			continue
+		}
+		for _, c := range rep.Chans {
+			if c.State == chanBusy {
+				totalStreams++
+			}
 		}
 	}
 	for i, rep := range reports {
-		if rep == nil || rep.Dying || rep.Cooling {
+		if rep == nil || rep.Dying {
 			continue
 		}
-		dialing := false
 		for _, c := range rep.Chans {
-			if c.State == chanDial {
-				dialing = true
-				break
-			}
-		}
-		for _, c := range rep.Chans {
-			if c.State == chanDial || c.Trace == nil || now.Before(c.Cooldown) {
+			if c.Trace == nil || now.Before(c.Cooldown) {
 				continue
 			}
 			var need uint64
@@ -223,60 +211,70 @@ func (e *Engine) dispatchFree() bool {
 					continue
 				}
 				if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
-					continue // 在途通道帧间隔超 P90 动态预算：疑似卡死，调度侧跳过
+					continue
 				}
-				need = piece + c.InFlight
+				need = piece + c.InFlight + sim[c.ID]
 			default:
 				continue
 			}
 			ect, ok := c.Trace.projectMS(need, now)
 			if !ok {
-				continue // 停滞：交给超时/冷却兜底
+				// 空闲流静默是正常等活，不该被判死；给中性兜底让它随时能接新片。
+				if c.State != chanIdle {
+					continue
+				}
+				ect = float64(need)/neutralBPerMS + c.Trace.silence(now).Seconds()*1000
 			}
 			ect += float64(rep.T2ms)
 			if best == nil || ect < best.ect {
 				best = &pickT{ect: ect, robot: i, chanID: c.ID}
 			}
 		}
-		if !dialing && totalChans < maxK {
-			if ect, allowed := newChanECT(rep, piece, now, 0); allowed {
+		if totalStreams+simNew[i] < maxStreams {
+			if ect, allowed := newStreamECT(rep, piece, now, simNew[i]); allowed {
 				if best == nil || ect < best.ect {
 					best = &pickT{ect: ect, robot: i, newChan: true}
 				}
 			}
 		}
 	}
+	return best
+}
+
+// dispatchFree：待派队列按流经验分布 ECT 竞标派给预计最早完工的流。
+func (e *Engine) dispatchFree() bool {
+	if e.cs.cancel.Load() || e.cs.streaming.Load() || len(e.dsp.pending) == 0 {
+		return false
+	}
+	sp := e.dsp.pending[0]
+	e.dsp.pending = e.dsp.pending[1:]
+	e.dsp.inTransit = append(e.dsp.inTransit, sp)
+	piece := sp.End - sp.Start
+	best := pickDispatchTarget(e.askRobots(), time.Now(), piece, e.accelThreads, nil, nil)
 	if best == nil {
 		e.requeue(sp) // 没人能接：原样塞回队首，等下一轮
 		return false
 	}
 	target := dispatchTarget{newChan: best.newChan, chanID: best.chanID}
 	label := ""
-	if reports[best.robot] != nil {
-		label = reports[best.robot].Label
+	if rep := e.robots[best.robot]; rep != nil {
+		label = rep.label0
 	}
 	if best.newChan {
-		e.agg.Event("扩容", fmt.Sprintf("片 [%d,%d) 新建通道 → %s", sp.Start, sp.End, label))
+		e.agg.Event("扩容", fmt.Sprintf("片 [%d,%d) 新建流 → %s", sp.Start, sp.End, label))
 	} else {
-		e.agg.Event("派发", fmt.Sprintf("片 [%d,%d) → %s 通道#%d", sp.Start, sp.End, label, best.chanID))
+		e.agg.Event("派发", fmt.Sprintf("片 [%d,%d) → %s 开新流(参考流#%d)", sp.Start, sp.End, label, best.chanID))
 	}
 	select {
 	case e.robots[best.robot].msgs <- msgDispatch{sp: sp, target: target}:
-		// 同一来源消息先进先出：机器人回下一条回执前必已把这片记进名单。
-		for i, s := range e.dsp.inTransit {
-			if s == sp {
-				e.dsp.inTransit = append(e.dsp.inTransit[:i], e.dsp.inTransit[i+1:]...)
-				break
-			}
-		}
+		e.removeTransit(sp) // 机器人已接管，在途名单不再占它
 		return true
 	default:
-		e.requeue(sp) // 机器人已退出/队满：片退回队首
+		e.requeue(sp)
 		return false
 	}
 }
 
-// sweepGaps：对账——覆盖表没盖住、又没人负责的区间，切成 ≤2MB 片塞回待派队列。
 // 这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，这里补。
 func (e *Engine) sweepGaps(reports []*RobotReport) int {
 	gaps := cache.TheStore.Gaps()
@@ -306,9 +304,13 @@ func (e *Engine) sweepGaps(reports []*RobotReport) int {
 	return len(pieces)
 }
 
-// accelerator：周期性全局再平衡（每 2.5s）——按各通道轨迹投影的预计完工时刻对比，
+// accelerator：周期性全局再平衡（每 1s）——按各通道轨迹投影的预计完工时刻对比，
 // 慢通道比最快通道晚超 2s 就按快通道节奏水平截断，切下的尾段按投影 ECT 重派。
+// nMax = settings 的在途流上限，未给值时兜底 defaultMaxStreams。
 func (e *Engine) accelerator(nMax int) {
+	if nMax <= 0 {
+		nMax = defaultMaxStreams
+	}
 	reports := e.askRobots()
 	now := time.Now()
 	type cutPlan struct {
@@ -320,7 +322,7 @@ func (e *Engine) accelerator(nMax int) {
 	fastest := float64(1 << 62)
 	// 先找全场最快通道的预计在途完工时刻。
 	for _, rep := range reports {
-		if rep == nil || rep.Dying || rep.Cooling {
+		if rep == nil || rep.Dying || !rep.Ready {
 			continue
 		}
 		for _, c := range rep.Chans {
@@ -336,7 +338,7 @@ func (e *Engine) accelerator(nMax int) {
 		}
 	}
 	for i, rep := range reports {
-		if rep == nil || rep.Dying || rep.Cooling {
+		if rep == nil || rep.Dying {
 			continue
 		}
 		for _, c := range rep.Chans {
@@ -409,102 +411,63 @@ func (e *Engine) accelerator(nMax int) {
 	for _, t := range tails {
 		reclaimed += t.End - t.Start
 	}
-	if nMax < 1 {
-		nMax = 1
-	}
-	pieces := splitSpansEven(tails, nMax)
-	if len(pieces) == 0 {
-		return
-	}
-	e.agg.Event("加速器", fmt.Sprintf("切尾 %d 通道, 回收 %dB, 均分 %d 片重派", len(tails), reclaimed, len(pieces)))
-
-	// 批次派发：一份快照逐片选目标，选中片计入该目标的模拟在途——一批片不全挤同一通道。
-	sim := map[uint64]uint64{} // chanID → 模拟在途（通道号全局唯一）
-	simNew := map[int]int{}    // robot → 模拟新建数
+	sim := map[uint64]uint64{} // 流号 → 模拟在途
+	simNew := map[int]int{}    // robot → 模拟新建流数
 	dispatched := 0
-	for _, piece := range pieces {
-		length := piece.End - piece.Start
-		type pickT struct {
-			ect     float64
-			robot   int
-			chanID  uint64
-			newChan bool
-		}
-		var best *pickT
-		totalChans := 0
-		for _, rep := range reports {
-			if rep == nil || rep.Dying || rep.Cooling {
-				continue
+	leftover := 0
+	for _, tail := range tails {
+		rem := tail
+		for rem.End > rem.Start {
+			bidLen := rem.End - rem.Start
+			if bidLen > 8<<20 {
+				bidLen = 8 << 20
 			}
-			totalChans += len(rep.Chans)
-		}
-		for i, rep := range reports {
-			if rep == nil || rep.Dying || rep.Cooling {
-				continue
+			best := pickDispatchTarget(reports, now, bidLen, nMax, sim, simNew)
+			if best == nil {
+				e.dsp.pending = append(e.dsp.pending, rem)
+				leftover++
+				break
 			}
-			dialing := false
-			for _, c := range rep.Chans {
-				if c.State == chanDial {
-					dialing = true
-				}
-			}
-			for _, c := range rep.Chans {
-				if c.State == chanDial || c.Trace == nil || now.Before(c.Cooldown) {
-					continue
-				}
-				var need uint64
-				switch c.State {
-				case chanIdle:
-					if len(c.Spans) != 0 {
-						continue
-					}
-					need = length
-				case chanBusy:
-					if len(c.Spans) != 1 {
-						continue
-					}
-					if c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall) {
-						continue
-					}
-					need = length + c.InFlight + sim[c.ID]
-				default:
-					continue
-				}
-				ect, ok := c.Trace.projectMS(need, now)
-				if !ok {
-					continue
-				}
-				ect += float64(rep.T2ms)
-				if best == nil || ect < best.ect {
-					best = &pickT{ect: ect, robot: i, chanID: c.ID}
-				}
-			}
-			if !dialing && totalChans+simNew[i] < maxK {
-				if ect, allowed := newChanECT(rep, length, now, simNew[i]); allowed {
-					if best == nil || ect < best.ect {
-						best = &pickT{ect: ect, robot: i, newChan: true}
+			// 按接盘流的容量现切现派（512KB~8MB，不跨原尾段断点）。
+			capBytes := bidLen
+			if !best.newChan && best.robot < len(reports) && reports[best.robot] != nil {
+				for _, c := range reports[best.robot].Chans {
+					if c.ID == best.chanID && c.Trace != nil {
+						if v, ok := c.Trace.capacityIn(1000, now); ok && v > 0 {
+							capBytes = v
+						}
+						break
 					}
 				}
 			}
-		}
-		if best == nil {
-			e.dsp.pending = append(e.dsp.pending, piece) // 没人能接：普通派发器下一拍接手
-			continue
-		}
-		if best.newChan {
-			simNew[best.robot]++
-		} else {
-			sim[best.chanID] += length
-		}
-		select {
-		case e.robots[best.robot].msgs <- msgDispatch{sp: piece, target: dispatchTarget{newChan: best.newChan, chanID: best.chanID}}:
-			dispatched++
-		default:
-			e.dsp.pending = append(e.dsp.pending, piece) // 机器人退出：片回队
+			if capBytes < 512<<10 {
+				capBytes = 512 << 10
+			}
+			if capBytes > 8<<20 {
+				capBytes = 8 << 20
+			}
+			if capBytes > rem.End-rem.Start {
+				capBytes = rem.End - rem.Start
+			}
+			piece := cache.Span{Start: rem.Start, End: rem.Start + capBytes}
+			rem.Start = piece.End
+			if best.newChan {
+				simNew[best.robot]++
+			} else {
+				sim[best.chanID] += capBytes
+			}
+			select {
+			case e.robots[best.robot].msgs <- msgDispatch{sp: piece, target: dispatchTarget{newChan: best.newChan, chanID: best.chanID}}:
+				dispatched++
+			default:
+				e.dsp.pending = append(e.dsp.pending, piece)
+				leftover++
+			}
 		}
 	}
-	if dispatched > 0 {
-		e.agg.Event("加速器", fmt.Sprintf("重派 %d 片", dispatched))
+	e.agg.Event("加速器", fmt.Sprintf("切尾 %d 流, 回收 %dB, 按容量现切重派 %d 片", len(tails), reclaimed, dispatched))
+	if leftover > 0 {
+		e.bellNotify()
 	}
 }
 
@@ -682,7 +645,7 @@ func (e *Engine) mainLoop() error {
 				break
 			}
 			orphan := e.cs.orphanFlag.Swap(false)
-			if len(e.dsp.pending) == 0 && (orphan || time.Since(lastSweep) >= sweepEvery) {
+			if orphan || time.Since(lastSweep) >= sweepEvery {
 				lastSweep = time.Now()
 				if n := e.sweepGaps(reports); n > 0 {
 					e.agg.Event("对账", fmt.Sprintf("%d 片没人负责, 已塞回待派队列", n))

@@ -1,6 +1,6 @@
-// 来源机器人（每来源一个 goroutine）：不拨号——建第 0 条空闲通道子任务（子任务自拨号），
-// 就绪（DialOK）后交付主流程开局给的探路片（先建后给）；经营本来源全部通道：收派发指令、收记账、收退出统一收口。
-// 状态线程私有（唯一写者是本 select 循环），被问才给快照。对齐 src/server/mitm/download/worker.rs。
+// 来源机器人（每来源一个 goroutine）：只建一条常驻 h2 通道子任务（子任务自拨号），
+// 就绪（DialOK）后交付探路流；之后每收到派片指令就在该通道上新开一个流子任务。
+// 状态线程私有（唯一写者是本 select 循环），被问才给快照。
 package engine
 
 import (
@@ -67,6 +67,7 @@ type RobotReport struct {
 	Label    string
 	PanelKey string
 	Dying    bool
+	Ready    bool // 本来源的唯一常驻 h2 通道已就绪
 	Done     uint64
 	T1ms     int64
 	T2ms     int64
@@ -270,8 +271,9 @@ type robot struct {
 	done          chan struct{} // 机器人退出时关闭（alive 计数与面板移除由主流程在 run 侧统计）
 	st            robotState
 	channels      []chanHandle
-	chan0         uint64
-	chan0Set      bool
+	chan0         uint64 // 本来源唯一常驻 h2 通道号
+	channelReady  bool
+	probeStreamID uint64
 	probeHanded   bool
 	connectLogged bool
 	readyLogged   bool
@@ -300,21 +302,22 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	r.st.label, r.st.panelKey = label0, label0
 	r.env.robotTx = r.msgs
 
-	// 不拨号：直接建第 0 条空闲通道子任务（子任务自拨号）。探路片先记进名单（只占名单不进 want 账）。
+	// 每个来源只建一条常驻 h2 通道子任务；探路流先登记进名单，DialOK 后交付。
 	id := chanSeq.Add(1)
-	r.chan0, r.chan0Set = id, true
+	r.chan0 = id
 	curEnd, alive := newChanAtoms()
 	tr := newTrace()
 	r.st.chans = append(r.st.chans, &ChanStat{
 		ID: id, State: chanDial, Spans: []cache.Span{{Start: 0, End: transport.ProbeLen}},
 		CurEnd: curEnd, Alive: alive, Trace: tr,
 	})
-	h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
+	r.probeStreamID = id
+	h := chanHandle{id: id, jobs: make(chan spanJob, 64), open: true}
 	r.channels = append(r.channels, h)
 	env := *r.env
 	env.robotTx = r.msgs
-	go channelTask(chanParams{
-		id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive, trace: tr,
+	go channelTask(channelParams{
+		id: id, baseURL: r.baseURL, jobs: h.jobs,
 		env: &env, results: r.results, label: label0,
 	})
 	return r
@@ -355,14 +358,8 @@ func (r *robot) noteOrphan() {
 	}
 }
 
-// dropChan：摘除通道（名单划掉 + 存活旗清零 + 敲对账钟）。
-func (r *robot) dropChan(id uint64) {
-	for i := range r.channels {
-		if r.channels[i].id == id && r.channels[i].open {
-			close(r.channels[i].jobs)
-			r.channels[i].open = false
-		}
-	}
+// dropStream：摘除一条流档案（不关通道，通道继续复用开新流）。
+func (r *robot) dropStream(id uint64) {
 	if c := r.chanByID(id); c != nil {
 		c.Alive.Store(false)
 	}
@@ -372,7 +369,6 @@ func (r *robot) dropChan(id uint64) {
 			break
 		}
 	}
-	r.noteOrphan()
 }
 
 // closeAllChannels：机器人收摊——全部通道发送口关闭（通道自然退场）。
@@ -393,6 +389,7 @@ func (r *robot) retireSource() {
 		c.Alive.Store(false)
 	}
 	r.st.chans = nil
+	r.closeAllChannels()
 }
 
 // sendJob：交付一片给通道（jobs 关闭 = 通道已死 → false）。
@@ -440,7 +437,9 @@ func (r *robot) runLoop() {
 func (r *robot) handleMsg(m robotMsg) bool {
 	switch m := m.(type) {
 	case msgProbe:
-		m.reply <- r.st.report()
+		rep := r.st.report()
+		rep.Ready = r.channelReady
+		m.reply <- rep
 
 	case msgCutTail:
 		var tail []cache.Span
@@ -469,89 +468,43 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		m.reply <- tail
 
 	case msgDispatch:
-		if m.target.newChan {
-			id := chanSeq.Add(1)
-			accepted := !stopped(r.env.cs) && !r.st.dying
-			for _, c := range r.st.chans {
-				if c.State == chanDial {
-					accepted = false // 同来源同时只许一条在建连接
-					break
-				}
+		// 通道已就绪才开新流；每个来源只有一条常驻 h2，并发靠流。
+		if !r.channelReady || stopped(r.env.cs) || r.st.dying {
+			r.noteOrphan()
+			break
+		}
+		sid := chanSeq.Add(1)
+		length := m.sp.End - m.sp.Start
+		curEnd, alive := newChanAtoms()
+		tr := newTrace()
+		r.st.chans = append(r.st.chans, &ChanStat{
+			ID: sid, State: chanBusy, InFlight: length,
+			Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive, Trace: tr,
+		})
+		if !r.sendJob(r.chan0, spanJob{sp: m.sp, id: sid, curEnd: curEnd, alive: alive, trace: tr}) {
+			if c := r.chanByID(sid); c != nil {
+				c.Spans = removeSpan(c.Spans, m.sp)
 			}
-			if !accepted {
-				r.noteOrphan() // 拒单：片成孤儿，主流程对账回队
-			} else {
-				length := m.sp.End - m.sp.Start
-				curEnd, alive := newChanAtoms()
-				tr := newTrace()
-				r.st.chans = append(r.st.chans, &ChanStat{
-					ID: id, State: chanDial, InFlight: length,
-					Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive, Trace: tr,
-				})
-				h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
-				r.channels = append(r.channels, h)
-				env := *r.env
-				env.robotTx = r.msgs
-				// 先建后给：只建空闲子任务（子任务自拨号），片等它报就绪（DialOK）再交付。
-				go channelTask(chanParams{
-					id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive, trace: tr,
-					env: &env, results: r.results, label: r.st.label,
-				})
-				r.agg.Event("扩容", fmt.Sprintf("通道#%d %s 拨号中", id, r.st.label))
-			}
-		} else {
-			// 转发给已有通道：登记到手（排第 2 片）再交付。
-			c := r.chanByID(m.target.chanID)
-			added := c != nil && !stopped(r.env.cs) && !r.st.dying &&
-				c.State != chanDial && len(c.Spans) < 2
-			if added {
-				length := m.sp.End - m.sp.Start
-				c.Want += length
-				c.Spans = append(c.Spans, m.sp)
-				if c.State == chanIdle {
-					c.State = chanBusy
-					c.InFlight = length
-				}
-				if !r.sendJob(m.target.chanID, spanJob{sp: m.sp}) {
-					// 通道已经没了：从名单划掉，这片没人负责了，主流程对账补上。
-					if c := r.chanByID(m.target.chanID); c != nil {
-						c.Spans = removeSpan(c.Spans, m.sp)
-					}
-					r.dropChan(m.target.chanID)
-				}
-			} else {
-				r.noteOrphan()
-			}
+			r.dropStream(sid)
+			r.noteOrphan()
 		}
 
 	case msgDialOK:
+		r.channelReady = true
 		r.st.t1ms = m.t1ms
-		if c := r.chanByID(m.chanID); c != nil {
-			c.State = chanIdle
-		}
-		// 建连日志：每来源一次（首条通道就绪时）。
 		if !r.connectLogged {
 			r.connectLogged = true
 			r.agg.Event("建连", fmt.Sprintf("%s ✅h2", r.label0))
 		}
-		// 先建后给：通道就绪才交付名下首片；第 0 通道交付的是主流程开局给的探路片。
-		isProbe := r.chan0Set && m.chanID == r.chan0 && !r.probeHanded
-		if isProbe {
+		// 先建后给：通道就绪才交付探路流。
+		if c := r.chanByID(r.probeStreamID); c != nil && len(c.Spans) > 0 {
 			r.probeHanded = true
-		}
-		var sp cache.Span
-		has := false
-		if c := r.chanByID(m.chanID); c != nil && len(c.Spans) > 0 {
-			sp, has = c.Spans[0], true
-		}
-		if has {
-			if !r.sendJob(m.chanID, spanJob{sp: sp, probe: isProbe}) {
-				if isProbe {
-					r.agg.Event("来源", fmt.Sprintf("%s 探路片发送失败, 来源下架", r.st.label))
-					r.retireSource()
-					return false
-				}
-				r.dropChan(m.chanID)
+			if !r.sendJob(r.chan0, spanJob{
+				sp: c.Spans[0], probe: true, id: c.ID, curEnd: c.CurEnd, alive: c.Alive, trace: c.Trace,
+			}) {
+				r.agg.Event("来源", fmt.Sprintf("%s 探路流发送失败, 来源下架", r.st.label))
+				r.retireSource()
+				return false
 			}
 		}
 
@@ -634,46 +587,24 @@ func removeSpan(spans []cache.Span, sp cache.Span) []cache.Span {
 
 // handleExit：通道退出收口；返回 false = 机器人退场。
 func (r *robot) handleExit(res chanResult) bool {
-	switch res.exit.kind {
-	case exitDialFailed:
-		if r.chan0Set && res.id == r.chan0 {
-			// 首条通道拨号失败 = 来源从未建连：整来源下架。
+	// 通道子任务自身退场（拨号失败 = 整来源下架；正常收摊 = 来源已退）。
+	if res.id == r.chan0 {
+		if res.exit.kind == exitDialFailed {
 			r.agg.Event("建连", fmt.Sprintf("%s ❌ %s", r.label0, res.exit.reason))
 			r.retireSource()
 			r.noteOrphan()
-			return false
 		}
-		n := 0
-		if c := r.chanByID(res.id); c != nil {
-			n = len(c.Spans)
-		}
-		r.st.cooling, r.st.coolUntil = true, time.Now().Add(cool)
-		r.dropChan(res.id)
-		r.agg.Event("扩容", fmt.Sprintf("通道#%d %s ❌ %s, 摘除通道, %d 片没了主", res.id, r.st.label, res.exit.reason, n))
-
+		return false
+	}
+	switch res.exit.kind {
 	case exitDownloadFailed:
-		// 同来源还有别的通道出过货 = 只是这条连接坏了：只摘它，来源留着。
-		solo := false
-		for _, c := range r.st.chans {
-			if c.ID != res.id && c.Done > 0 {
-				solo = true
-				break
-			}
-		}
-		if solo {
-			r.dropChan(res.id)
-			r.st.cooling, r.st.coolUntil = true, time.Now().Add(cool)
-			r.agg.Event("通道", fmt.Sprintf("通道#%d %s ❌ %s, 只摘这条连接", res.id, r.st.label, res.exit.reason))
-		} else {
-			r.retireSource()
-			r.noteOrphan()
-			r.agg.Event("来源", fmt.Sprintf("%s 通道#%d 片中断: %s, 来源下架", r.st.label, res.id, res.exit.reason))
-			return false
-		}
-
+		// 单通道多流：一条流失败只摘这条流，通道和其他流照常；来源下架只由通道拨号失败触发。
+		r.dropStream(res.id)
+		r.noteOrphan() // 这条流手上的区间成缺口，主流程立刻对账补派
+		r.agg.Event("流", fmt.Sprintf("流#%d %s ❌ %s, 只摘这条流", res.id, r.st.label, res.exit.reason))
 	case exitStopped:
-		// 主动退场（探路败者自毁/切尾收工/收摊）：从名单划掉，什么都不用交。
-		r.dropChan(res.id)
+		// 流正常收工（探路败者/切尾收工）：只摘流，通道不动。
+		r.dropStream(res.id)
 	}
 	return true
 }

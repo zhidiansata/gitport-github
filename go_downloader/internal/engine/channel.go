@@ -32,23 +32,54 @@ const (
 	probeHeadBudget  = 30 * time.Second // 探路响应头预算（大仓打包慢）
 )
 
-// spanJob：交给通道的一片活儿（probe = 探路片）。
+// spanJob：交给流子任务的一片活儿（每流自带轨迹与存活旗；probe = 探路片）。
 type spanJob struct {
-	sp    cache.Span
-	probe bool
+	sp     cache.Span
+	probe  bool
+	id     uint64
+	curEnd *atomic.Int64
+	alive  *atomic.Bool
+	trace  *trace
 }
 
-// chanParams：通道子任务入参。
-type chanParams struct {
+// channelParams：通道子任务入参——每来源只建一条常驻 h2，开放复用函数按流起子任务。
+type channelParams struct {
 	id      uint64
 	baseURL string
 	jobs    chan spanJob
+	env     *chanEnv
+	results chan<- chanResult
+	label   string
+}
+
+// streamParams：流子任务入参（原通道子任务基座降一级：一片一流，独立轨迹/写盘/自保）。
+type streamParams struct {
+	id      uint64
+	baseURL string
 	curEnd  *atomic.Int64
 	alive   *atomic.Bool
 	trace   *trace
 	env     *chanEnv
 	results chan<- chanResult
 	label   string
+}
+
+// sharedURL：通道内共享的当前 URL（跟跳时统一更新，读写加锁）。
+type sharedURL struct {
+	mu  sync.Mutex
+	val string
+}
+
+func (u *sharedURL) get() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.val
+}
+
+func (u *sharedURL) set(s string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.val = s
 }
 
 // cancelState：取消/流式/存活计数/孤儿钟（原子，热路径无锁）。
@@ -103,72 +134,86 @@ func (p *probeState) settledTotal() *uint64 {
 	return &t
 }
 
-// channelTask：通道子任务——建立即自拨号（拨号策略按 host 现判），拨好报就绪，
-// 机器人收到才交付名下首片；领片逐帧写盘，片完报记账，失败交回机器人。
-func channelTask(p chanParams) {
+// channelTask：通道子任务——每来源一条常驻 h2，拨好报就绪（DialOK），
+// 之后只做一件事：每收到一个流任务就地起一个流子任务，通道本身不退场。
+func channelTask(p channelParams) {
 	host := transport.HostOf(p.baseURL)
 	t1 := time.Now()
-	// 建连 = Go 标准 TLS + ALPN h2 直连镜像域名（CLI 自己拨号）。
-	// 预建连接由首个请求直接使用（先建后给边界的"建"就是真建连）。
 	conn, err := transport.DialTunnel(host)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, fmt.Sprintf("建连失败: %v", err)}}
 		return
 	}
-	if stopped(p.env.cs) || !p.alive.Load() {
+	if stopped(p.env.cs) {
 		_ = conn.Close()
 		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
 		return
 	}
 	t1ms := time.Since(t1).Milliseconds()
-	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms}
-	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2", p.id, p.label))
-
 	cc, err := transport.NewConn(conn)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, err.Error()}}
 		return
 	}
 	defer cc.Close()
+	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms}
+	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2", p.id, p.label))
 
-	curURL := p.baseURL
+	u := &sharedURL{val: p.baseURL}
 	for job := range p.jobs {
-		start, end := job.sp.Start, job.sp.End
-		p.curEnd.Store(int64(end))
-		if stopped(p.env.cs) || !p.alive.Load() {
-			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
-			return
-		}
-		p.env.robotTx <- msgSpanStart{chanID: p.id, inFlight: end - start}
-		t2, err := downloadSpan(p, cc, &curURL, start, end, job.probe)
-		if err != nil {
-			if err.Error() == "取消" {
-				p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
-				return
-			}
-			p.results <- chanResult{p.id, chanExit{exitDownloadFailed, err.Error()}}
-			return
-		}
-		// 探路片收场：流式胜者与败者退场；分段胜者收满后留下接着干。
-		if job.probe {
-			if p.env.cs.streaming.Load() || p.env.probe.wonByOther(p.id) {
-				p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
-				return
-			}
-			p.env.agg.Event("探路", fmt.Sprintf("%s 通道#%d 探路片收满 %dB 落盘", p.label, p.id, end))
-		}
-		// 自裁判定：终点被切尾命令改小过 = 加速器已判此通道出局，断开收工。
-		filledTo := uint64(p.curEnd.Load())
-		if !job.probe && filledTo < end {
-			p.env.agg.Event("来源", fmt.Sprintf("%s 通道#%d 切尾片收工[%d,%d), 自裁断开", p.label, p.id, start, filledTo))
-			p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
-			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
-			return
-		}
-		p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
-		p.env.agg.Event("来源", fmt.Sprintf("%s 通道#%d 片完成 [%d,%d)", p.label, p.id, start, end))
+		go streamTask(job, cc, u, p)
 	}
 	p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+}
+
+// streamTask：流子任务——在通道的常驻 h2 上开一个独立流，跑完一片就退场，
+// 不关通道、不影响其他流；切尾只掐本流（RST_STREAM），通道留着继续开新流。
+func streamTask(job spanJob, shared *transport.Conn, u *sharedURL, ch channelParams) {
+	p := streamParams{
+		id: job.id, baseURL: ch.baseURL, curEnd: job.curEnd, alive: job.alive,
+		trace: job.trace, env: ch.env, results: ch.results, label: ch.label,
+	}
+	// 流本地连接副本：默认与通道共享同一条 h2；跟跳换 host 时只换本流，不动共享连接。
+	cc := *shared
+	defer func() {
+		if cc.H2() != shared.H2() {
+			cc.Close()
+		}
+	}()
+	start, end := job.sp.Start, job.sp.End
+	p.curEnd.Store(int64(end))
+	if stopped(p.env.cs) || !p.alive.Load() {
+		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+		return
+	}
+	p.env.robotTx <- msgSpanStart{chanID: p.id, inFlight: end - start}
+	t2, err := downloadSpan(p, &cc, u, start, end, job.probe)
+	if err != nil {
+		if err.Error() == "取消" {
+			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+			return
+		}
+		p.results <- chanResult{p.id, chanExit{exitDownloadFailed, err.Error()}}
+		return
+	}
+	// 探路片收场：流式胜者与败者退场；分段胜者收满后留下接着干。
+	if job.probe {
+		if p.env.cs.streaming.Load() || p.env.probe.wonByOther(p.id) {
+			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+			return
+		}
+		p.env.agg.Event("探路", fmt.Sprintf("%s 流#%d 探路片收满 %dB 落盘", p.label, p.id, end))
+	}
+	// 切尾收工：只掐本流，通道保持活着。
+	filledTo := uint64(p.curEnd.Load())
+	if !job.probe && filledTo < end {
+		p.env.agg.Event("来源", fmt.Sprintf("%s 流#%d 切尾片收工[%d,%d), 只掐本流", p.label, p.id, start, filledTo))
+		p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
+		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+		return
+	}
+	p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
+	p.env.agg.Event("来源", fmt.Sprintf("%s 流#%d 片完成 [%d,%d)", p.label, p.id, start, end))
 }
 
 // doRoundTripBudget：限时发一个 h2 请求拿响应头（超时只放弃本次等待，流在收到后照常读）。
@@ -192,7 +237,7 @@ func doRoundTripBudget(cc *http2.ClientConn, req *http.Request, budget time.Dura
 
 // downloadSpan：在通道的常驻 h2 连接上跑一片：续传校正 → 跟跳 → 探路分流/206 确认 → 逐帧写盘。
 // 返回 (T2 首帧爬坡 ms, 错误)。
-func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end uint64, probe bool) (int64, error) {
+func downloadSpan(p streamParams, cc *transport.Conn, u *sharedURL, start, end uint64, probe bool) (int64, error) {
 	spanCtx, cancelSpan := context.WithCancel(context.Background())
 	defer cancelSpan()
 	// 续传点：这片起点往后覆盖表连续盖到了哪（探路片恒从头下）。整片已盖住直接完成。
@@ -219,7 +264,7 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 			return -1, errors.New("跟跳次数超限")
 		}
 		hops++
-		req, err := transport.NewRangeReq(spanCtx, *curURL, start+written, end-1)
+		req, err := transport.NewRangeReq(spanCtx, u.get(), start+written, end-1)
 		if err != nil {
 			return -1, fmt.Errorf("请求构造失败: %w", err)
 		}
@@ -233,10 +278,10 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 				r.Body.Close()
 				return -1, transport.ErrRedirectWithoutLocation
 			}
-			newURL := transport.ResolveLocation(*curURL, loc)
-			p.env.agg.Event("片路", fmt.Sprintf("跳转 %s → %s", transport.HostOf(*curURL), transport.HostOf(newURL)))
-			*curURL = newURL // 新址写回通道，下一片不再重复跟跳
-			r.Body.Close()   // 跳转响应体不读
+			newURL := transport.ResolveLocation(u.get(), loc)
+			p.env.agg.Event("片路", fmt.Sprintf("跳转 %s → %s", transport.HostOf(u.get()), transport.HostOf(newURL)))
+			u.set(newURL)  // 新址写回通道，下一片不再重复跟跳
+			r.Body.Close() // 跳转响应体不读
 			// h2 连接按 host 绑定：跟跳换 host = 换腿重拨（新隧道新流）。
 			if err := cc.DialLeg(transport.HostOf(newURL)); err != nil {
 				return -1, fmt.Errorf("跟跳建连失败: %v", err)
@@ -507,7 +552,7 @@ type streamOutcome struct {
 }
 
 // streamToFile：200 单流顺序写临时文件，写完发布；总长已知时校验长度；取消看取消旗。
-func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, name string) streamOutcome {
+func streamToFile(p streamParams, body io.ReadCloser, head []byte, total uint64, name string) streamOutcome {
 	full, err := targetPathNamedOrURL(p.env.saveDir, p.baseURL, name)
 	if err != nil {
 		return streamOutcome{0, err}
