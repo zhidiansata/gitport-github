@@ -1,0 +1,769 @@
+//! MITM：池内域名本地终结 TLS，按 route::master_route 分流；拦截页本地识别 gh_defuse。
+use super::protocol::{self, BoxBody, Incoming, REQUEST_BUDGET};
+use super::upstream::{self, stream_on, ERR_BUDGET_TIMEOUT};
+use crate::certgen::Authority;
+use crate::config;
+use crate::pool;
+use crate::util::LogFn;
+use bytes::Bytes;
+use http::{HeaderValue, Method, StatusCode};
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioExecutor;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+ mod asset_store;
+ mod defuse;
+pub(crate) mod download;
+mod entry;
+ mod page_cache;
+ mod switchboard;
+pub(crate) mod quiet;
+mod redirect_memo;
+
+// download 平铺导出：enter 是下载四类唯一接口（通道池+首字节赛马）。
+pub(crate) use download::discover_template;
+use defuse::gh_defuse;
+
+const SESSION_REQUEST_BUDGET: Duration = Duration::from_secs(4); // 会话域响应头预算
+pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
+    if authority.is_none() || !crate::settings::mitm() {
+        return false;
+    }
+    crate::pool::route::is_managed(host)
+}
+pub async fn handle_connect_mitm<S>(
+    srv: &crate::server::ProxyServer,
+    mut client: S,
+    host: &str,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(authority) = &srv.authority else {
+        return;
+    };
+    let acceptor = crate::certgen::tls_acceptor_of(authority);
+    let accept = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_boring::accept(&acceptor, client),
+    )
+    .await;
+    let Ok(Ok(tls)) = accept else {
+        (srv.log)(&format!("[MITM] {host} 客户端握手失败"));
+        return;
+    };
+    let alpn = tls
+        .ssl()
+        .selected_alpn_protocol()
+        .map(|p| p.to_vec())
+        .unwrap_or_default();
+    let log = srv.log.clone();
+    let svc = hyper::service::service_fn(move |req| {
+        let log = log.clone();
+        async move { Ok::<_, std::convert::Infallible>(mitm_http(log, req).await) }
+    });
+    let result = if alpn == b"h2" {
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            // h2 窗口顶到 2^31−1（默认 64KB 会把上百流压成按 RTT 串行）；背压靠 release_capacity。
+            .initial_stream_window_size(i32::MAX as u32) // 流级顶格
+            .initial_connection_window_size(i32::MAX as u32) // 连接级顶格（所有流共享）
+            .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+            .await
+    } else {
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+            .await
+    };
+    if let Err(e) = result {
+        let msg = e.to_string();
+        // 浏览器掐断连接不刷屏；协议类错误保留。
+        let benign = msg.contains("connection error")
+            || e.is_incomplete_message()
+            || e.is_closed()
+            || e.is_body_write_aborted();
+        // h1 写体失败归客户端断开，同 host 只留首条。
+        if client_gone_text(&msg) {
+            if quiet::first_time("client-gone", host) {
+                (srv.log)(&format!("[MITM] {host} 客户端已断开"));
+            }
+        } else if !benign {
+            (srv.log)(&format!("[MITM] {host} 服务层错误: {e}"));
+        }
+    }
+}
+
+/// 客户端提前断开的文案：只认这几类，避免吞掉真故障。
+fn client_gone_text(msg: &str) -> bool {
+    msg.contains("error writing a body to connection")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("connection closed")
+}
+/// 实际命中的上游 IP（回填 X-GitPort-Upstream）；单写者，收尾读一次。
+pub(super) type UpstreamInfo = Arc<Mutex<String>>;
+
+#[derive(Clone)]
+pub(super) struct PeekRaw(pub Vec<Bytes>);
+async fn mitm_http(
+    log: LogFn,
+    mut req: hyper::Request<Incoming>,
+) -> axum::response::Response<BoxBody> {
+    // h2 用 :authority；隧道内 h1 origin-form 无 host，回退 Host 头。
+    let mut host = {
+        let from_uri = crate::server::host_only(req.uri().host().unwrap_or("")).to_lowercase();
+        if from_uri.is_empty() {
+            req.headers()
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .map(|h| crate::server::host_only(h).to_lowercase())
+                .unwrap_or_default()
+        } else {
+            from_uri
+        }
+    };
+    // 隧道内 host 自报：不复核可换 Host 探内网/泄露会话头。
+    if !crate::pool::route::is_managed(&host) {
+        (log)(&format!("[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"));
+        return plain_502();
+    }
+    // 主站 /zip/refs/... 死路径：内部按 codeload 转发，不回 3xx。
+    if let Some(alias) = codeload_alias_host(&host, req.uri().path()) {
+        host = alias.to_string();
+        if let Some(v) = req.headers_mut().get_mut(http::header::HOST) {
+            *v = HeaderValue::from_static("codeload.github.com");
+        }
+    }
+    // 前端遥测读掉请求体回 204。
+    if is_telemetry(&host, &path_of(req.uri())) {
+        let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+        return no_content();
+    }
+
+    let info = UpstreamInfo::default();
+    // githubassets 资产只问资产库（命中回放/miss 独立拉取）；失败 None 回落 switchboard。
+    if host == asset_store::ASSET_HOST
+        && req.method() == Method::GET
+        && !req.headers().contains_key("range")
+    {
+        if let Some(resp) = asset_store::serve_or_fetch(&log, &req, &host).await {
+            return write_upstream(&log, resp, "asset", &info, &host, &path_of(req.uri()));
+        }
+    }
+    // 页面缓存命中秒回；不加 SWR/ETag 验证。
+    if let Some(cached) = page_cache::cache_take(&log, &req, &host) {
+        return write_upstream(&log, cached, "cache", &info, &host, &path_of(req.uri()));
+    }
+    // 头像入口 302 记忆：本地直答稳定跳转。
+    if req.method() == Method::GET {
+        if let Some(loc) =
+            redirect_memo::cached_location(&host, req.uri().path(), req.uri().query())
+        {
+            let memo_path = path_of(req.uri());
+            let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+            let resp = hyper::Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", loc)
+                .header("cache-control", "no-cache")
+                .body(protocol::full_body(Bytes::new()))
+                .unwrap();
+            return write_upstream(&log, resp, "302memo", &info, &host, &memo_path);
+        }
+    }
+    let Ok(out) = upstream::upstream_request(&req, &host) else {
+        return mitm_unavailable(&req, &host, "上游请求构造失败, 代理正在按表自动重试。");
+    };
+
+    let path = path_of(req.uri());
+    // git 智能协议 POST 与声明超限转流式（缓冲 >1MB 必 502）。
+    let mut streaming_reason = stream_decision(req.method(), &path, declared_content_len(&req));
+    let mut overflow_prefix: Option<Vec<u8>> = None;
+    let mut replay: Option<Bytes> = None;
+    if streaming_reason.is_none() {
+        let mut buf = Vec::new();
+        let limit = upstream::MAX_REPLAY_BODY + 1;
+        while let Some(frame) = http_body_util::BodyExt::frame(req.body_mut()).await {
+            match frame {
+                Ok(f) => {
+                    if let Ok(data) = f.into_data() {
+                        buf.extend_from_slice(&data);
+                        if buf.len() > limit {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if buf.len() > upstream::MAX_REPLAY_BODY {
+            streaming_reason = Some("实际超限(缓冲转流式)");
+            overflow_prefix = Some(buf);
+        } else if !buf.is_empty() {
+            replay = Some(Bytes::from(buf));
+        }
+    }
+    if let Some(reason) = streaming_reason {
+        let body = match overflow_prefix {
+            Some(prefix) => {
+                upstream::prepend_body(vec![Bytes::from(prefix)], incoming_to_body(req.into_body()))
+            }
+            None => incoming_to_body(req.into_body()),
+        };
+        return stream_passthrough(&log, &out, &host, &info, body, reason).await;
+    }
+    let out_body = match &replay {
+        Some(b) => out.map(|_| protocol::full_body(b.clone())),
+        None => out,
+    };
+    // 分诊全在 switchboard（政策单点）；路由名随响应返回，统一包一次诊断头。
+    let (resp, route) =
+        match switchboard::dispatch(&log, &req, &out_body, &host, &path, &info, &replay).await {
+            Ok(v) => v,
+            Err(bail) => {
+                (log)(&format!(
+                    "[请求] {host}{path} -> {} (不可用兜底)",
+                    bail.status()
+                ));
+                return bail;
+            }
+        };
+    // 写操作成功后缓存失效：内存同步清，磁盘交管家线程。
+    if host == "github.com"
+        && matches!(
+            req.method(),
+            &Method::POST | &Method::PUT | &Method::DELETE | &Method::PATCH
+        )
+        && (resp.status().is_success() || resp.status().is_redirection())
+    {
+        page_cache::invalidate_after_write(&log, &host, req.uri().path());
+    }
+    // 存路由由 page_cache 内部判定。
+    let mut resp = page_cache::cache_put(&log, &req, &host, resp).await;
+    // codeload 3xx 一律禁缓存（no-store）。
+    if host == "codeload.github.com" && resp.status().is_redirection() {
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    write_upstream(&log, resp, route, &info, &host, &path)
+}
+/// codeload 规范路径 /owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在；出现在主站一律 404。
+fn is_codeload_alias_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.len() >= 4 && matches!(segs[2], "zip" | "tar.gz") && segs[3] == "refs"
+}
+
+/// 只在 github.com 认这条死路径。
+fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
+    (host == "github.com" && is_codeload_alias_path(path)).then_some("codeload.github.com")
+}
+
+fn stream_decision(method: &Method, path: &str, declared_len: Option<u64>) -> Option<&'static str> {
+    if *method == Method::GET || *method == Method::HEAD {
+        return None;
+    }
+    if *method == Method::POST
+        && (path.ends_with("/git-receive-pack") || path.ends_with("/git-upload-pack"))
+    {
+        return Some("git 智能协议");
+    }
+    if declared_len.is_some_and(|n| n as usize > upstream::MAX_REPLAY_BODY) {
+        return Some("声明超限");
+    }
+    None
+}
+fn declared_content_len(req: &hyper::Request<Incoming>) -> Option<u64> {
+    req.headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+fn incoming_to_body(body: Incoming) -> BoxBody {
+    BoxBody::new(body.map_err(std::io::Error::other))
+}
+fn plain_502() -> axum::response::Response<BoxBody> {
+    axum::response::Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .body(protocol::full_body(Bytes::from_static(
+            b"upstream unavailable",
+        )))
+        .unwrap()
+}
+/// 流式直通：边收边泵，响应头即交付；泵失败不覆盖已交付响应。
+async fn stream_passthrough(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    info: &UpstreamInfo,
+    body: BoxBody,
+    reason: &str,
+) -> axum::response::Response<BoxBody> {
+    let path = path_of(out.uri());
+    let t0 = Instant::now();
+    let mut body = Some(body);
+    let ips = pool::route::dial_targets(host)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.ip)
+        .collect::<Vec<_>>();
+    let (fut, send, guard, up) = 'conn: {
+        let cached = if upstream::prefer_own_channel(host) {
+            upstream::cached_h2_own(host, &ips)
+        } else {
+            upstream::cached_h2_in(&ips)
+        };
+        if let Some(up) = cached {
+            match upstream::h2_open_stream(&up, out, false).await {
+                Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
+                Err(e) => {
+                    upstream::drop_h2_id(&up.ip, up.id);
+                    (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
+                }
+            }
+        }
+        // 缓存腿开流失败必须全新拨号（body 无副本）。
+        match upstream::dial_upstream(host, log).await {
+            Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
+                Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
+                Err(e) => {
+                    upstream::drop_h2_id(&up.ip, up.id);
+                    (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
+                }
+            },
+            Err(e) => (log)(&format!("[流式] {host}{path} 拨号失败: {e}")),
+        }
+        (log)(&format!("[流式] {host}{path} 两条连接腿均失败, 放弃"));
+        return plain_502();
+    };
+    let pump = body
+        .take()
+        .map(|b| upstream::h2_spawn_pump(send, b, log.clone()));
+    let timed = tokio::time::timeout(
+        std::time::Duration::from_secs(upstream::STREAM_HEAD_BUDGET_SECS),
+        upstream::h2_recv_response(fut, guard),
+    )
+    .await;
+    match timed {
+        Ok(Ok(resp)) => {
+            *info.lock().unwrap() = up.ip.clone();
+            pool::cursor_note(host, &up.ip, true);
+            (log)(&format!(
+                "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
+                t0.elapsed().as_millis()
+            ));
+            write_upstream(&log, resp, "stream", info, host, &path)
+        }
+        Ok(Err(e)) => {
+            if let Some(h) = &pump {
+                h.abort();
+            }
+            (log)(&format!("[流式] {host}{path} 上游响应失败: {e}"));
+            plain_502()
+        }
+        Err(_) => {
+            if let Some(h) = &pump {
+                h.abort();
+            }
+            (log)(&format!(
+                "[流式] {host}{path} 响应头预算({}s)超时",
+                upstream::STREAM_HEAD_BUDGET_SECS
+            ));
+            plain_502()
+        }
+    }
+}
+/// 前端遥测端点：不转发，直接 204。
+fn is_telemetry(host: &str, path: &str) -> bool {
+    host == "collector.github.com"
+        || host == "alive.github.com"
+        || (host == "api.github.com" && path.starts_with("/_private/browser/"))
+}
+
+fn no_content() -> axum::response::Response<BoxBody> {
+    axum::response::Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(protocol::empty_body())
+        .unwrap()
+}
+
+pub(super) fn path_of(uri: &http::Uri) -> String {
+    uri.path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_default()
+}
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 4s。
+fn request_budget(host: &str) -> Duration {
+    if upstream::host_class(host) == upstream::HostClass::Session {
+        SESSION_REQUEST_BUDGET
+    } else {
+        REQUEST_BUDGET
+    }
+}
+
+/// 复用失败分断链（连接已没）与超时（对端不答，烧满预算）；不可混为一谈。
+fn reuse_failure_text(why: &str, budget: Duration) -> String {
+    if why == ERR_BUDGET_TIMEOUT {
+        format!("响应超时({}s) 放弃复用", budget.as_secs())
+    } else {
+        format!("连接已断({why})")
+    }
+}
+
+/// 复用失败首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
+fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
+    struct Acc {
+        n: u32,
+        timeouts: u32,
+        last_ip: String,
+        last_text: String,
+        since: std::time::Instant,
+    }
+    static ACC: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Acc>>> =
+        std::sync::OnceLock::new();
+
+    let timeout = why == ERR_BUDGET_TIMEOUT;
+    let text = reuse_failure_text(why, budget);
+    let mut g = ACC
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if g.len() >= 128 {
+        g.clear();
+    }
+    let e = g.entry(host.to_string()).or_insert_with(|| Acc {
+        n: 0,
+        timeouts: 0,
+        last_ip: String::new(),
+        last_text: String::new(),
+        since: std::time::Instant::now(),
+    });
+    e.n += 1;
+    if timeout {
+        e.timeouts += 1;
+    }
+    e.last_ip = ip.to_string();
+    e.last_text = text.clone();
+
+    if e.n == 1 {
+        // 首条立刻留痕。
+        (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
+        return;
+    }
+    if e.since.elapsed() >= Duration::from_secs(60) {
+        let (n, t, last_ip, last_text) = (e.n, e.timeouts, e.last_ip.clone(), e.last_text.clone());
+        (log)(&format!(
+            "[MITM] {host} 60s 内复用失败 {n} 次(超时 {t} / 断开 {}), 最近: {last_text}, IP {last_ip}",
+            n - t
+        ));
+        e.n = 0;
+        e.timeouts = 0;
+        e.since = std::time::Instant::now();
+    }
+}
+
+/// 直连腿：发请求与记账；失败换一条重试一次，再败交上层走 DNS 备用直连。
+pub(super) async fn get_direct(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    info: &UpstreamInfo,
+    body: &Option<Bytes>,
+) -> Result<hyper::Response<BoxBody>, String> {
+    let path = path_of(out.uri());
+    let budget = request_budget(host);
+    let (mut up, mut fresh) = pool::get_or_build(host, log).await?;
+    let mut retried = false;
+    loop {
+        match stream_on(&up, out, body, budget).await {
+            Ok((resp, ms)) => {
+                let id = up.id;
+                let ip = up.ip.clone();
+                // 421：边级长冷却换下一条；边状态按路由键记（子域 host ≠ 路由键）。
+                if resp.status() == StatusCode::MISDIRECTED_REQUEST {
+                    if let Some(row) = pool::route::route_for(host) {
+                        pool::edges::mark_reject(&ip, &row.key);
+                    }
+                    upstream::drop_h2_id(&ip, id);
+                    (log)(&format!(
+                        "[MITM] {host} <- {ip} 被拒(421), 该 IP 冷却 4 小时, 换下一个"
+                    ));
+                    if retried {
+                        return Err("421 边缘连续拒绝".to_string());
+                    }
+                    retried = true;
+                    (up, fresh) = pool::get_or_build(host, log).await?;
+                    continue;
+                }
+                *info.lock().unwrap() = ip.clone();
+                // 成功只清短冷却，洗不掉风控冷却。
+                pool::cursor_note(host, &ip, true);
+                // 302 顺手记入 redirect_memo。
+                redirect_memo::observe_response(host, out.uri(), resp.status(), resp.headers());
+                if fresh {
+                    (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
+                } else {
+                    quiet::note_reuse(log, host, &ip, ms);
+                }
+                return Ok(meter_body(log, host, &ip, resp));
+            }
+            Err(e) => {
+                // 通道失败：摘通道+记账，换一条重试一次。
+                pool::report_failure(&up, host, fresh);
+                if fresh {
+                    (log)(&format!(
+                        "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",
+                        up.ip
+                    ));
+                } else {
+                    note_reuse_failure(log, host, &up.ip, &e, budget);
+                }
+                if retried {
+                    return Err(e);
+                }
+                retried = true;
+                    (up, fresh) = pool::get_or_build(host, log).await?;
+            }
+        }
+    }
+}
+
+/// 纯头响应判定：204/304/Content-Length: 0 没有数据阶段，不参与首字节等待与黑洞判定。
+fn no_body_expected(resp: &hyper::Response<BoxBody>) -> bool {
+    matches!(
+        resp.status(),
+        http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+    ) || resp
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        == Some("0")
+}
+
+/// 响应体计量 + 黑洞看门狗：头后 30s 无数据即判黑；只标记不杀在途请求，通道暂缓+换血。
+fn meter_body(
+    log: &LogFn,
+    host: &str,
+    ip: &str,
+    resp: hyper::Response<BoxBody>,
+) -> hyper::Response<BoxBody> {
+    struct WatchInner {
+        log: LogFn,
+        host: String,
+        ip: String,
+        bytes: std::sync::atomic::AtomicU64,
+        /// 数据窗起点 = 第一个数据字节到达时刻。
+        first_frame: std::sync::Mutex<Option<std::time::Instant>>,
+    }
+    impl WatchInner {
+        fn on_frame(&self, n: usize) {
+            let n = n as u64;
+            self.bytes
+                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            let mut g = self.first_frame.lock().unwrap();
+            if g.is_none() {
+                *g = Some(std::time::Instant::now());
+            }
+        }
+    }
+    // 纯头响应（204/304/Content-Length: 0）没有数据阶段，不参与黑洞判定。
+    let no_body = no_body_expected(&resp);
+    let (parts, body) = resp.into_parts();
+    let inner = Arc::new(WatchInner {
+        log: log.clone(),
+        host: host.to_string(),
+        ip: ip.to_string(),
+        bytes: std::sync::atomic::AtomicU64::new(0),
+        first_frame: std::sync::Mutex::new(None),
+    });
+    // 黑洞看门狗 30s；持 Weak，体结束静默退出；判黑只标记不杀在途请求。
+    if !no_body {
+        let w = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                crate::config::BLACKHOLE_FIRST_BYTE_MS,
+            ))
+            .await;
+            // Weak 升级失败 = body 已正常结束。
+            let Some(w) = w.upgrade() else {
+                return;
+            };
+            if w.first_frame.lock().unwrap().is_some() {
+                return; // 数据来了，非黑洞。
+            }
+            let bytes = w.bytes.load(std::sync::atomic::Ordering::Relaxed);
+            (w.log)(&format!(
+                "[黑洞] {} {} 响应头后 {}ms 零数据({bytes}B)",
+                w.host,
+                w.ip,
+                crate::config::BLACKHOLE_FIRST_BYTE_MS
+            ));
+            pool::on_channel_blackhole(&w.host, &w.ip, &w.log);
+        });
+    }
+    // 闭包持有 inner，生命周期跟 body 走。
+    let body = http_body_util::BodyExt::map_frame(body, move |frame| {
+        if let Some(d) = frame.data_ref() {
+            inner.on_frame(d.len());
+        }
+        frame
+    });
+    hyper::Response::from_parts(parts, BoxBody::new(body))
+}
+
+fn write_upstream(
+    log: &LogFn,
+    resp: hyper::Response<BoxBody>,
+    route: &str,
+    info: &UpstreamInfo,
+    host: &str,
+    path: &str,
+) -> axum::response::Response<BoxBody> {
+    // 每请求一行日志（host+路径+状态+科室）。
+    (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.remove("connection");
+    parts.headers.remove("transfer-encoding");
+    // 调用点恒传非空路由名，直写头。
+    parts
+        .headers
+        .insert("x-gitport-route", HeaderValue::from_str(route).unwrap());
+    let ip = info.lock().unwrap().clone();
+    if !ip.is_empty() {
+        parts
+            .headers
+            .insert("x-gitport-upstream", HeaderValue::from_str(&ip).unwrap());
+    }
+    let prefix = parts
+        .extensions
+        .remove::<PeekRaw>()
+        .map(|p| p.0)
+        .unwrap_or_default();
+    let out_body = if prefix.is_empty() {
+        body // BoxBody 错误已是 io::Error
+    } else {
+        upstream::prepend_body(prefix, body)
+    };
+    axum::response::Response::from_parts(parts, out_body)
+}
+fn mitm_unavailable(
+    req: &hyper::Request<Incoming>,
+    host: &str,
+    reason: &str,
+) -> axum::response::Response<BoxBody> {
+    if req.method() != Method::GET {
+        return plain_502();
+    }
+    let ui_port = config::webui_port();
+    let host = html_escape(host);
+    let html = format!(
+        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">\
+<meta http-equiv=\"refresh\" content=\"8\"><title>{host} 暂时不可用</title>\
+<style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+background:#0b0e14;color:#e8ecf3;font-family:\"Segoe UI\",\"Microsoft YaHei\",sans-serif}}\
+.c{{max-width:420px;padding:40px;text-align:center;line-height:1.8}}\
+.dot{{width:10px;height:10px;border-radius:50%;background:#d29922;display:inline-block;\
+margin-right:10px;animation:p 1.2s ease-out infinite}}\
+@keyframes p{{0%{{box-shadow:0 0 0 0 rgba(210,153,34,.4)}}70%{{box-shadow:0 0 0 8px rgba(210,153,34,0)}}100%{{box-shadow:0 0 0 0 rgba(210,153,34,0)}}}}\
+h1{{font-size:19px;margin:0 0 14px}}p{{font-size:13.5px;color:#98a2b3;margin:6px 0}}\
+code{{font-family:Consolas,monospace;color:#3fb950}}a{{color:#3fb950;text-decoration:none}}</style></head>\
+<body><div class=\"c\"><h1><span class=\"dot\"></span>{host} 暂时不可用</h1>\
+<p>{reason}</p>\
+<p>本页每 8 秒自动刷新, 窗口一过即可打开。</p>\
+<p>状态可查看工作台 <a href=\"http://127.0.0.1:{ui_port}\">127.0.0.1:{ui_port}</a>。</p>\
+</div></body></html>",
+    );
+    axum::response::Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("retry-after", "8")
+        .body(protocol::full_body(Bytes::from(html)))
+        .unwrap()
+}
+/// 按系统解析真名 SNI 直拨（池表漂移自愈）；仅 GET/HEAD，成功入缓存。
+async fn dns_direct_fetch(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    info: &UpstreamInfo,
+    body: &Option<Bytes>,
+) -> Result<hyper::Response<BoxBody>, String> {
+    // 地址保险：拒环回/私网，不带会话头直拨本机 443。
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 443))
+        .await
+        .map_err(|e| format!("系统 DNS 解析失败: {e}"))?
+        .filter(|a| !crate::server::bogon_addr(a.ip()))
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host} 系统 DNS 无可用解析记录(内网/保留地址已拒)"));
+    }
+    (log)(&format!(
+        "[DNS直连] {host} 系统解析 {} 个候选, 真名 SNI 逐个尝试",
+        addrs.len()
+    ));
+    // 预算按 host 三类算，循环外算一次。
+    let budget = request_budget(host);
+    for addr in addrs.iter().take(4) {
+        let ip = addr.ip().to_string();
+        // 已有通道直接用（一 IP 一通道）。
+        let up = if let Some(up) = upstream::cached_h2_in(std::slice::from_ref(&ip)) {
+            up
+        } else {
+            let conn = match pool::dial::dial_one(&ip, host, host, true).await {
+                Ok(c) => c,
+                Err(e) => {
+                    (log)(&format!("[DNS直连] {host} <- {ip} 拨号失败({e})"));
+                    continue;
+                }
+            };
+            let up = match upstream::h2_from_dialed(host, conn, &ip, log).await {
+                Ok(u) => u,
+                Err(e) => {
+                    (log)(&format!("[DNS直连] {host} <- {ip} h2 失败({e})"));
+                    continue;
+                }
+            };
+            // 拨完立刻入库。
+            upstream::store_h2(&ip, up)
+        };
+        match stream_on(&up, out, body, budget).await {
+            Ok((resp, ms)) => {
+                *info.lock().unwrap() = ip.clone();
+                (log)(&format!(
+                    "[DNS直连] {host}{} 新连接 {ip}, 成功({ms}ms)",
+                    path_of(out.uri())
+                ));
+                return Ok(resp);
+            }
+            Err(e) => {
+                upstream::drop_h2(&ip);
+                (log)(&format!(
+                    "[DNS直连] {host} <- {ip} 请求失败({e}), 换下个解析 IP"
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "{host} 系统 DNS 直连腿全灭({} 个候选)",
+        addrs.len().min(4)
+    ))
+}
+
+#[cfg(test)]
+#[path = "../../tests/server/mitm/mod.rs"]
+mod tests;

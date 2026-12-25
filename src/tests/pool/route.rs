@@ -1,0 +1,344 @@
+﻿use super::*;
+
+/// 造节点：路由行来自硬编码表，测试只注入节点（拨号边）。
+fn install_nodes(jsons: &[&str]) {
+    let nodes: Vec<IpNode> = jsons
+        .iter()
+        .map(|j| {
+            let spec: IpSpec = serde_json::from_str(j).expect("节点应可解析");
+            super::super::build_node(spec).expect("节点应可编译")
+        })
+        .collect();
+    install(nodes);
+}
+
+/// 硬编码表每一行都必须能通过键校验（防手滑写坏常量表静默丢行）。
+#[test]
+fn route_table_rows_all_valid() {
+    for (k, kind) in ROUTE_TABLE {
+        assert!(RouteRow::new(k, *kind).is_ok(), "硬编码行 {k:?} 写坏");
+    }
+    assert!(ROUTE_TABLE.len() >= 25, "路由键数量异常: {}", ROUTE_TABLE.len());
+    // 明细行必须压得过通配：*.githubusercontent.com 的 content 不得吞掉渲染族。
+    let content_rows: Vec<&str> = ROUTE_TABLE
+        .iter()
+        .filter(|(_, k)| matches!(k, Kind::Content))
+        .map(|(k, _)| *k)
+        .collect();
+    assert_eq!(content_rows, ["*.githubusercontent.com", "githubassets.com"]);
+}
+
+/// 多条命中取最长键：api.github.com 压过 github.com 父域兜底。
+#[test]
+fn longest_key_wins() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"2.2.2.2","hosts":["github.com","*.github.com"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["api.github.com"]}"#,
+    ]);
+    assert_eq!(
+        dial_targets("api.github.com").expect("精确键应命中")[0].ip,
+        "1.1.1.1",
+        "长键必须压过父域"
+    );
+    assert_eq!(
+        dial_targets("www.github.com").expect("父域兜底")[0].ip,
+        "2.2.2.2"
+    );
+    assert_eq!(
+        dial_targets("github.com").expect("裸域命中")[0].ip,
+        "2.2.2.2"
+    );
+}
+
+/// `*.x` 与裸 `x` 同 rank：子域必须落到 `*.x`，裸域仍走 `x`。
+#[test]
+fn star_row_wins_subdomains_on_tie() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"2.2.2.2","hosts":["github.com"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["*.github.com"]}"#,
+    ]);
+    assert_eq!(
+        dial_targets("maintainers.github.com").expect("子域应命中")[0].ip,
+        "1.1.1.1",
+        "同 rank 时 *. 行压过裸键"
+    );
+    assert_eq!(
+        dial_targets("github.com").expect("裸域应命中")[0].ip,
+        "2.2.2.2"
+    );
+}
+
+/// 裸域名键 = 自己 + 任意级子域；`*.` 键只认子域，裸域不命中。
+#[test]
+fn key_covers_self_and_subdomains() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    assert!(route_for("github.com").is_some(), "裸域");
+    assert!(route_for("www.github.com").is_some(), "一级子域");
+    assert!(route_for("a.b.github.com").is_some(), "多级子域");
+    assert!(route_for("xgithub.com").is_none(), "前缀相同但不是子域");
+    assert!(route_for("github.com.evil.tld").is_none(), "不得当前缀");
+    assert!(
+        route_for("avatars.githubusercontent.com").is_some(),
+        "*. 认子域"
+    );
+    assert!(
+        route_for("githubusercontent.com").is_none(),
+        "*. 不认裸域——和 (.*\\.) 语义一致"
+    );
+}
+
+/// 明细行压过父域通配：资产域/渲染族脱离内容竞速池，其余子域照常内容域。
+#[test]
+fn detail_key_beats_parent_wildcard() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    assert!(
+        !is_content("objects-origin.githubusercontent.com"),
+        "资产域明细行压过内容通配"
+    );
+    assert!(
+        !is_content("github-production-user-asset-6210df1e.githubusercontent.com"),
+        "渲染族明细行压过内容通配"
+    );
+    assert!(is_content("avatars.githubusercontent.com"), "其余仍内容域");
+    assert!(is_managed("objects-origin.githubusercontent.com"));
+    assert!(is_managed("avatars.githubusercontent.com"));
+}
+
+/// 域名与 key 大小写不敏感。
+#[test]
+fn host_and_key_case_insensitive() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    assert!(route_for("api.GITHUB.com").is_some());
+    assert!(route_for("GitHub.COM").is_some());
+}
+
+/// 分类硬编码在路由表：内容族/渲染族/资产域各有其类，代码不推断。
+#[test]
+fn classification_is_hardcoded() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    assert!(is_content("a.githubusercontent.com"));
+    assert!(is_content("githubassets.com"));
+    assert!(!is_content("docs.github.com"), "docs 家族压过 session 通配");
+    assert!(is_managed("docs.github.com"));
+}
+
+/// PAC 名单：全部路由行走代理，直连列表恒空（github 族没有直连行）。
+#[test]
+fn pac_lists_proxy_only() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    let (proxy, direct) = pac_lists();
+    assert!(direct.is_empty(), "直连列表恒空");
+    assert!(
+        proxy.contains(&"githubusercontent.com".to_string()),
+        "裸键进代理名单: {proxy:?}"
+    );
+    assert!(proxy.contains(&"github.com".to_string()));
+}
+
+/// 游标键只跟串发域一一对应：内容域竞速选路不记游标。
+#[test]
+fn cursor_keys_follow_routes() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[]);
+    let keys = cursor_keys();
+    assert!(
+        keys.contains(&"codeload.github.com".to_string()),
+        "普通串发域占键: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"docs.github.com".to_string()),
+        "Fastly 边缘族占键"
+    );
+    assert!(
+        !keys.contains(&"*.githubusercontent.com".to_string()),
+        "内容域竞速选路, 游标无人读, 不占键位"
+    );
+    assert!(!keys.contains(&"githubassets.com".to_string()));
+}
+
+/// 坏键在校验期就拒绝：空、缺域名、通配不在开头、带协议/路径。
+#[test]
+fn invalid_rows_are_rejected() {
+    let bad = |key: &str| RouteRow::new(key, Kind::Plain).is_err();
+    assert!(bad(""), "空键");
+    assert!(bad("example"), "没有点，不像域名");
+    assert!(bad("https://x.com"), "带协议");
+    assert!(bad("x.com/path"), "带路径");
+    assert!(bad("a.*.com"), "星号只能在开头");
+    assert!(bad("*."), "缺域名");
+    assert!(!bad("x.com"), "正常键必须接受");
+    assert!(!bad("*.x.com"), "子域键必须接受");
+}
+
+/// 拨号实测回流：测速直写覆盖；表外 IP no-op。
+#[test]
+fn latency_note_and_sink_semantics() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    install(vec![crate::pool::build_node(
+        serde_json::from_str::<IpSpec>(
+            r#"{"ip":"9.9.9.9","hosts":["github.com"]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap()]);
+    set_latency("9.9.9.9", 800);
+    set_latency("9.9.9.9", 200);
+    assert_eq!(latency_of("9.9.9.9"), 200, "测速直写：后一次覆盖前一次");
+    set_latency("8.8.8.8", 0);
+    assert_eq!(latency_of("8.8.8.8"), 0, "表外 IP no-op 不炸");
+    install(vec![]); // 清场
+}
+
+/// build_node：范围/非法写法拒绝。
+#[test]
+fn build_node_rejects_non_single_ip() {
+    let spec = |ip: &str| serde_json::from_str::<IpSpec>(&format!(r#"{{"ip":"{ip}","hosts":["github.com"]}}"#)).unwrap();
+    assert!(crate::pool::build_node(spec("1.2.3.4")).is_ok(), "单点分地址应通过");
+    assert!(crate::pool::build_node(spec("1.2.3.9-7")).is_err(), "范围段拒绝");
+    assert!(crate::pool::build_node(spec("1.2.3.0-999")).is_err(), "超 255 拒绝");
+    assert!(crate::pool::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
+}
+
+/// dial_targets：按路由键汇边、去重、滤黑边。
+#[test]
+fn dial_targets_dedup_and_filter() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"1.1.1.1","sni":"baidu.com","verify":"github.com","hosts":["github.com"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
+        r#"{"ip":"2.2.2.2","hosts":["github.com"]}"#,
+    ]);
+    let t = dial_targets("github.com").expect("应命中");
+    assert_eq!(t.len(), 2, "同 IP 去重");
+    assert_eq!(t[0].sni, "baidu.com");
+    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
+    let t2 = dial_targets("github.com").expect("应命中");
+    assert_eq!(t2.len(), 1, "黑边被滤");
+    assert_eq!(t2[0].ip, "2.2.2.2");
+    crate::pool::edges::clear_all();
+    let t3 = dial_targets("github.com").expect("应命中");
+    assert_eq!(t3.len(), 2, "清黑后恢复");
+    crate::pool::edges::clear_all();
+}
+
+/// 节点 verify 留空 = 回退按目标 host 校验。
+#[test]
+fn empty_verify_falls_back_to_host() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[r#"{"ip":"1.1.1.1","sni":"baidu.com","hosts":["github.com"]}"#]);
+    let t = dial_targets("GitHub.com").expect("应命中");
+    assert_eq!(t[0].verify, "github.com", "空锚点回退为小写目标 host");
+    crate::pool::edges::clear_all();
+}
+
+/// 全黑 → Some(空)，调用方走 fallback；表外 → None。
+#[test]
+fn dial_targets_empty_vs_none() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
+    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
+    let t = dial_targets("github.com").expect("在表内");
+    assert!(t.is_empty(), "全黑 = 空组走 fallback");
+    assert!(dial_targets("other.example").is_none(), "表外 = None");
+    crate::pool::edges::clear_all();
+}
+
+/// 通配键子域：边冷却按路由键记账才能滤到。
+#[test]
+fn wildcard_key_stall_filters_subdomain_dial() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[r#"{"ip":"1.1.1.1","sni":"baidu.com","hosts":["*.githubusercontent.com"]}"#]);
+    crate::pool::edges::mark_stall("1.1.1.1", "*.githubusercontent.com");
+    let t = dial_targets("raw.githubusercontent.com").expect("通配命中");
+    assert!(t.is_empty(), "按路由键记的冷却必须滤到子域查询");
+    crate::pool::edges::clear_all();
+}
+
+/// 渲染族六域必须拨 k8s 边缘，不得落 Fastly 池。
+#[test]
+fn render_family_dials_k8s_edge_not_fastly() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::pool::install_seed_routes();
+    const FAMILY: [&str; 6] = [
+        "notebooks.githubusercontent.com",
+        "render.githubusercontent.com",
+        "cloud-camo.githubusercontent.com",
+        "github-production-user-asset-6210df1e.githubusercontent.com",
+        "experiments.githubusercontent.com",
+        "github.githubusercontent.com",
+    ];
+    for h in FAMILY {
+        let row = route_for(h).expect("渲染族应有显式行");
+        assert!(!row.flags.content, "{h} 脱离内容竞速池");
+        let targets = dial_targets(h).expect("渲染族应有拨号边");
+        assert!(!targets.is_empty(), "{h} 拨号边不应为空");
+        for t in &targets {
+            assert!(
+                t.ip.starts_with("140.82."),
+                "{h} 应拨 k8s 边缘, 实际拨 {}",
+                t.ip
+            );
+        }
+    }
+    // 对照组：Fastly 族原样不动，不得混入 k8s 边。
+    for h in [
+        "raw.githubusercontent.com",
+        "avatars.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        let targets = dial_targets(h).expect("Fastly 族应有拨号边");
+        assert!(
+            targets.iter().any(|t| t.ip.starts_with("185.199.")),
+            "{h} 应仍走 Fastly 池"
+        );
+        assert!(
+            targets.iter().all(|t| !t.ip.starts_with("140.82.")),
+            "{h} 不得混入 k8s 边"
+        );
+    }
+    // 既有渲染域不回退：viewscreen/objects-origin 仍拨 k8s 边。
+    for h in [
+        "viewscreen.githubusercontent.com",
+        "objects-origin.githubusercontent.com",
+    ] {
+        let targets = dial_targets(h).expect("既有渲染域应有拨号边");
+        assert!(
+            targets.iter().any(|t| t.ip.starts_with("140.82.")),
+            "{h} 应仍拨 k8s 边缘"
+        );
+    }
+}
