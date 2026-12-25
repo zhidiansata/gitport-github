@@ -2,7 +2,7 @@
 // 选 IP/系统 DNS 由 Go net 负责；握手后直接把明文 h2 连接交给 http2.Transport。
 // 不用 BoringSSL：Cloudflare 镜像对 BoringSSL 的大响应体会提前收尾（实测），
 // 同一镜像换 Go 标准 TLS + h2 则 13MB 完整（实测）。
-package main
+package transport
 
 import (
 	"crypto/tls"
@@ -18,11 +18,11 @@ const (
 	tlsTimeout  = 3 * time.Second
 )
 
-// browserUA：恒定浏览器 UA（对齐 upstream.rs BROWSER_UA）。
-const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+// BrowserUA：恒定浏览器 UA（对齐 upstream.rs BROWSER_UA）。
+const BrowserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-// dialTunnel：拨镜像域名 443，Go 标准 TLS + ALPN h2 握手，返回已握手的明文 h2 连接。
-func dialTunnel(host string) (net.Conn, error) {
+// DialTunnel：拨镜像域名 443，Go 标准 TLS + ALPN h2 握手，返回已握手的明文 h2 连接。
+func DialTunnel(host string) (net.Conn, error) {
 	raw, err := (&net.Dialer{Timeout: dialTimeout}).Dial("tcp", net.JoinHostPort(host, "443"))
 	if err != nil {
 		return nil, fmt.Errorf("镜像拨号失败(%s): %v", host, err)
@@ -48,25 +48,25 @@ func dialTunnel(host string) (net.Conn, error) {
 	return tlsC, nil
 }
 
-// chanConn：通道的 h2 连接（一条镜像 TLS 一条 h2 连接，片请求在其上顺序跑流）。
+// Conn：通道的 h2 连接（一条镜像 TLS 一条 h2 连接，片请求在其上顺序跑流）。
 // pre 是通道建立时已建好的明文 h2 连接；跟跳换 host / 连接死亡时 dialLeg 重拨。
-type chanConn struct {
+type Conn struct {
 	cc *http2.ClientConn
 }
 
-func newChanConn(pre net.Conn) (*chanConn, error) {
+func NewConn(pre net.Conn) (*Conn, error) {
 	cc, err := (&http2.Transport{}).NewClientConn(pre)
 	if err != nil {
 		_ = pre.Close()
 		return nil, fmt.Errorf("h2 建连失败: %w", err)
 	}
-	return &chanConn{cc: cc}, nil
+	return &Conn{cc: cc}, nil
 }
 
 // dialLeg：跟跳换 host / 重拨——新镜像 TLS + 新 h2 连接，旧连接关闭。
-func (c *chanConn) dialLeg(host string) error {
-	c.close()
-	conn, err := dialTunnel(host)
+func (c *Conn) DialLeg(host string) error {
+	c.Close()
+	conn, err := DialTunnel(host)
 	if err != nil {
 		return err
 	}
@@ -79,10 +79,13 @@ func (c *chanConn) dialLeg(host string) error {
 	return nil
 }
 
-// close：通道退场 / 换腿时关闭当前 h2 连接。
-func (c *chanConn) close() {
+// Close：通道退场 / 换腿时关闭当前 h2 连接。
+func (c *Conn) Close() {
 	if c != nil && c.cc != nil {
 		_ = c.cc.Close()
 		c.cc = nil
 	}
 }
+
+// H2：取底层 h2 客户端连接（供通道子任务发流）。
+func (c *Conn) H2() *http2.ClientConn { return c.cc }

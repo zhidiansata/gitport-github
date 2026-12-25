@@ -1,8 +1,9 @@
 // 状态汇总器：下载核心只管下载、把状态与事件写进来；UI（TUI/plain/json）只读快照。
 // 对齐 Rust DownloadStatus/ChannelInfo 面板模型，外加事件环形缓冲（终端只留最近 N 条）。
-package main
+package status
 
 import (
+	"go_downloader/internal/cache"
 	"sync"
 	"time"
 )
@@ -17,10 +18,10 @@ type Event struct {
 
 // ChanView：通道一行（明细区显示）。
 type ChanView struct {
-	ID       uint64 `json:"id"`
-	State    string `json:"state"` // dial/idle/busy
-	InFlight uint64 `json:"in_flight"`
-	Span     spanT  `json:"span"`
+	ID       uint64     `json:"id"`
+	State    string     `json:"state"` // dial/idle/busy
+	InFlight uint64     `json:"in_flight"`
+	Span     cache.Span `json:"span"`
 }
 
 // SourceView：来源一行（总览区显示）。
@@ -38,37 +39,37 @@ type SourceView struct {
 
 // Snapshot：UI 一拍的完整快照。
 type Snapshot struct {
-	Stage    string       `json:"stage"`
-	URL      string       `json:"url"`
-	FileName string       `json:"file_name"`
-	Total    uint64       `json:"total"`
-	Done     uint64       `json:"done"`
-	SpeedBps uint64       `json:"speed"`
-	AvgBps   uint64       `json:"avg"`
+	Stage    string        `json:"stage"`
+	URL      string        `json:"url"`
+	FileName string        `json:"file_name"`
+	Total    uint64        `json:"total"`
+	Done     uint64        `json:"done"`
+	SpeedBps uint64        `json:"speed"`
+	AvgBps   uint64        `json:"avg"`
 	Elapsed  time.Duration `json:"-"`
-	Sources  []SourceView `json:"sources"`
-	Events   []Event      `json:"events"`
-	Finished bool         `json:"finished"`
-	Err      string       `json:"error,omitempty"`
+	Sources  []SourceView  `json:"sources"`
+	Events   []Event       `json:"events"`
+	Finished bool          `json:"finished"`
+	Err      string        `json:"error,omitempty"`
 }
 
 // Agg：汇总器（互斥锁一把，核心多 goroutine 写、UI 单读者）。
 type Agg struct {
-	mu        sync.Mutex
-	stage     string
-	url       string
-	fileName  string
-	total     uint64
-	done      uint64
-	speedBps  uint64
-	avgBps    uint64
-	elapsed   time.Duration
-	sources   map[string]*SourceView
-	order     []string
-	events    []Event
-	nextSeq   int
-	finished  bool
-	err       string
+	mu       sync.Mutex
+	stage    string
+	url      string
+	fileName string
+	total    uint64
+	done     uint64
+	speedBps uint64
+	avgBps   uint64
+	elapsed  time.Duration
+	sources  map[string]*SourceView
+	order    []string
+	events   []Event
+	nextSeq  int
+	finished bool
+	err      string
 }
 
 const eventRingCap = 300

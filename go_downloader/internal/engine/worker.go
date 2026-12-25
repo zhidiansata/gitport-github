@@ -1,10 +1,13 @@
 // 来源机器人（每来源一个 goroutine）：不拨号——建第 0 条空闲通道子任务（子任务自拨号），
 // 就绪（DialOK）后交付主流程开局给的探路片（先建后给）；经营本来源全部通道：收派发指令、收记账、收退出统一收口。
 // 状态线程私有（唯一写者是本 select 循环），被问才给快照。对齐 src/server/mitm/download/worker.rs。
-package main
+package engine
 
 import (
 	"fmt"
+	"go_downloader/internal/cache"
+	"go_downloader/internal/status"
+	"go_downloader/internal/transport"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -12,9 +15,9 @@ import (
 
 // 来源速度的计时窗口。
 const (
-	speedWindow   = 2 * time.Second
-	speedMinSpan  = 250 * time.Millisecond
-	ownRateMin    = 1 * time.Second // 通道自身速率最短采信时长
+	speedWindow  = 2 * time.Second
+	speedMinSpan = 250 * time.Millisecond
+	ownRateMin   = 1 * time.Second // 通道自身速率最短采信时长
 )
 
 // ChanState：通道状态。
@@ -42,12 +45,12 @@ type ChanStat struct {
 	ID         uint64
 	State      ChanState
 	InFlight   uint64 // 当前片剩余
-	Spans      []spanT
-	Done       uint64 // 累计下过
-	Want       uint64 // 这轮分配到的总字节
+	Spans      []cache.Span
+	Done       uint64    // 累计下过
+	Want       uint64    // 这轮分配到的总字节
 	PieceAt    time.Time // 本片首字节到达时刻
 	HasPiece   bool
-	PieceBytes uint64 // 本片已写字节
+	PieceBytes uint64        // 本片已写字节
 	CurEnd     *atomic.Int64 // 通道自持终点（切尾命令直改，帧循环每帧读）
 	Alive      *atomic.Bool  // 存活旗（旗倒自毁）
 }
@@ -57,7 +60,7 @@ type ChanReport struct {
 	ID       uint64
 	State    ChanState
 	InFlight uint64
-	Spans    []spanT
+	Spans    []cache.Span
 	Want     uint64
 	// OwnRate：这条通道在本片上的实际速率 B/ms（不足 1s 采信期 = nil）。
 	OwnRate *float64
@@ -136,7 +139,7 @@ type robotState struct {
 	dying       bool
 	t1ms        int64
 	t2ms        int64
-	speed       float64 // B/ms
+	speed       float64    // B/ms
 	recent      []recentAt // (时刻, 字节) 计时窗口
 	firstDataAt time.Time
 	hasFirst    bool
@@ -218,7 +221,7 @@ func (s *robotState) report() RobotReport {
 		Cooling:  s.cooling && now.Before(s.coolUntil),
 	}
 	for _, c := range s.chans {
-		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]spanT(nil), c.Spans...), Want: c.Want}
+		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want}
 		if c.HasPiece {
 			if span := now.Sub(c.PieceAt); span >= ownRateMin {
 				r := float64(c.PieceBytes) / (span.Seconds() * 1000)
@@ -235,7 +238,7 @@ func (s *robotState) report() RobotReport {
 type robotMsg interface{ isRobotMsg() }
 
 type msgDispatch struct {
-	sp     spanT
+	sp     cache.Span
 	target dispatchTarget
 }
 
@@ -247,9 +250,9 @@ type dispatchTarget struct {
 type msgProbe struct{ reply chan RobotReport }
 
 type msgCutTail struct {
-	chanID       uint64
+	chanID        uint64
 	start, newEnd uint64
-	reply        chan []spanT // nil = 没切到
+	reply         chan []cache.Span // nil = 没切到
 }
 
 type msgDialOK struct {
@@ -276,7 +279,7 @@ type msgSpanDone struct {
 
 type msgTailOrphan struct {
 	chanID uint64
-	sp     spanT
+	sp     cache.Span
 }
 
 func (msgDispatch) isRobotMsg()   {}
@@ -316,37 +319,37 @@ type chanHandle struct {
 
 // chanEnv：通道子任务共享件（每通道引用同一份）。
 type chanEnv struct {
-	cs        *cancelState
-	probe     *probeState
-	agg       *Agg
-	saveDir   string
-	robotTx   chan<- robotMsg
+	cs      *cancelState
+	probe   *probeState
+	agg     *status.Agg
+	saveDir string
+	robotTx chan<- robotMsg
 }
 
 // robot：一个来源的机器人。
 type robot struct {
-	label0   string
-	baseURL  string
-	env      *chanEnv
-	bell     chan struct{}
-	msgs     chan robotMsg
-	results  chan chanResult
-	done     chan struct{} // 机器人退出时关闭（alive 计数与面板移除由主流程在 run 侧统计）
-	st       robotState
-	channels []chanHandle
-	chan0    uint64
-	chan0Set bool
-	probeHanded bool
+	label0        string
+	baseURL       string
+	env           *chanEnv
+	bell          chan struct{}
+	msgs          chan robotMsg
+	results       chan chanResult
+	done          chan struct{} // 机器人退出时关闭（alive 计数与面板移除由主流程在 run 侧统计）
+	st            robotState
+	channels      []chanHandle
+	chan0         uint64
+	chan0Set      bool
+	probeHanded   bool
 	connectLogged bool
-	readyLogged bool
-	agg      *Agg
+	readyLogged   bool
+	agg           *status.Agg
 }
 
 var chanSeq atomic.Uint64
 
 // spawnRobot：起一个来源机器人（第 0 通道在此建立，探路片就绪后交付）。
 func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState, probe *probeState,
-	agg *Agg, bell chan struct{}) *robot {
+	agg *status.Agg, bell chan struct{}) *robot {
 	r := &robot{
 		label0:  label0,
 		baseURL: kind.initialURL(),
@@ -369,7 +372,7 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	r.chan0, r.chan0Set = id, true
 	curEnd, alive := newChanAtoms()
 	r.st.chans = append(r.st.chans, &ChanStat{
-		ID: id, State: chanDial, Spans: []spanT{{0, probeLen}},
+		ID: id, State: chanDial, Spans: []cache.Span{{Start: 0, End: transport.ProbeLen}},
 		CurEnd: curEnd, Alive: alive,
 	})
 	h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
@@ -506,7 +509,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		m.reply <- r.st.report()
 
 	case msgCutTail:
-		var tail []spanT
+		var tail []cache.Span
 		if c := r.chanByID(m.chanID); c != nil {
 			for i := range c.Spans {
 				if c.Spans[i].Start == m.start {
@@ -516,13 +519,13 @@ func (r *robot) handleMsg(m robotMsg) bool {
 						if c.CurEnd != nil {
 							c.CurEnd.Store(int64(m.newEnd))
 						}
-						covered := theStore.coveredRunEnd(m.start)
+						covered := cache.TheStore.CoveredRunEnd(m.start)
 						tailStart := m.newEnd
 						if covered > tailStart {
 							tailStart = covered
 						}
 						if tailStart < oldEnd {
-							tail = append(tail, spanT{tailStart, oldEnd})
+							tail = append(tail, cache.Span{Start: tailStart, End: oldEnd})
 						}
 					}
 					break
@@ -548,7 +551,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 				curEnd, alive := newChanAtoms()
 				r.st.chans = append(r.st.chans, &ChanStat{
 					ID: id, State: chanDial, InFlight: length,
-					Spans: []spanT{m.sp}, Want: length, CurEnd: curEnd, Alive: alive,
+					Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive,
 				})
 				h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
 				r.channels = append(r.channels, h)
@@ -601,7 +604,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		if isProbe {
 			r.probeHanded = true
 		}
-		var sp spanT
+		var sp cache.Span
 		has := false
 		if c := r.chanByID(m.chanID); c != nil && len(c.Spans) > 0 {
 			sp, has = c.Spans[0], true
@@ -684,7 +687,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 }
 
 // removeSpan：从名单里划掉指定片。
-func removeSpan(spans []spanT, sp spanT) []spanT {
+func removeSpan(spans []cache.Span, sp cache.Span) []cache.Span {
 	for i := range spans {
 		if spans[i] == sp {
 			return append(spans[:i], spans[i+1:]...)

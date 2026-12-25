@@ -559,7 +559,7 @@ async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_popup(body.on))
 }
 
-/// 设置页改默认下载目录（godl CLI 转交时读 settings.json 的 downloadPath）。
+/// 设置页改默认下载目录（go_downloader CLI 转交时读 settings.json 的 downloadPath）。
 #[derive(Deserialize)]
 struct DownloadPathBody {
     path: String,
@@ -572,7 +572,7 @@ async fn api_download_path(axum::Json(body): axum::Json<DownloadPathBody>) -> Re
     }
 }
 
-/// 下载页手输 URL：原样交给 godl CLI（不拼 URL、不传目录，CLI 自读 settings.downloadPath）。
+/// 下载页手输 URL：原样交给 go_downloader CLI（不拼 URL、不传目录，CLI 自读 settings.downloadPath）。
 #[derive(Deserialize)]
 struct DownloadStartBody {
     url: String,
@@ -583,7 +583,7 @@ async fn api_download_start(axum::Json(body): axum::Json<DownloadStartBody>) -> 
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return err_json("URL 须以 http(s):// 开头");
     }
-    match crate::server::launch_godl(&[url]) {
+    match crate::server::launch_go_downloader(&[url]) {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }

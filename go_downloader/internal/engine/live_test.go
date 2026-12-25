@@ -1,34 +1,35 @@
 //go:build live
 
-package main
+package engine
 
 import (
+	"go_downloader/internal/status"
 	"testing"
 	"time"
 )
 
-// TestLiveEngine：对运行中的主程序跑一次真实引擎（需要 7820 在线）。
+// TestLiveEngine：对运行中的下载环境跑一次真实引擎（需要可用镜像）。
 // 配合 `go test -tags live -run TestLiveEngine -timeout 15s` 使用：
 // 超时时 Go 会打印全部 goroutine 栈，直接暴露卡点。
 func TestLiveEngine(t *testing.T) {
-	agg := NewAgg()
-	mirrors, accel, _ := loadSettings(`D:\Source_Code\Rust\gitport-github\dist\settings.json`)
+	agg := status.NewAgg()
+	mirrors, accel := []Mirror{{URL: "https://gh-proxy.org", On: true}}, 32
 	url := "https://raw.githubusercontent.com/octocat/Hello-World/master/README?token=1"
 	sources := collectSources(url, mirrors)
 	cs := &cancelState{}
 	cs.aliveWorkers.Store(int64(len(sources)))
 	probe := &probeState{}
 	bell := make(chan struct{}, 1)
-	eng := &engine{
-		url: url, saveDir: t.TempDir(), accelThreads: accel,
+	eng := &Engine{
+		url: url, saveDir: t.TempDir(), exeDir: t.TempDir(), accelThreads: accel,
 		agg: agg,
-		cs: cs, probe: probe, bell: bell,
+		cs:  cs, probe: probe, bell: bell,
 	}
 	for _, s := range sources {
 		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, eng.saveDir, cs, probe, agg, bell))
 	}
 	coreDone := make(chan error, 1)
-	go func() { coreDone <- eng.run() }()
+	go func() { coreDone <- eng.Run() }()
 	select {
 	case err := <-coreDone:
 		t.Logf("核心退出: %v", err)

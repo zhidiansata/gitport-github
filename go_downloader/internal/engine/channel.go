@@ -1,14 +1,15 @@
 // 通道子任务（每通道一个 goroutine）：建立即自拨号、报就绪（DialOK）后领片（先建后给）；
 // 一条常驻 h1 连接收区间逐帧写盘；跟跳、切尾识别、meter 测速轴、自保切尾都在这一侧。
 // 对齐 src/server/mitm/download/channel.rs。
-package main
+package engine
 
 import (
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
+	"go_downloader/internal/cache"
+	"go_downloader/internal/status"
+	"go_downloader/internal/transport"
 	"io"
 	"net/http"
 	"os"
@@ -18,42 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/andybalholm/brotli"
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/http2"
 )
-
-// hasContentEncoding：响应是否带实际压缩编码（identity 视为未压缩）。
-func hasContentEncoding(resp *http.Response) bool {
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	return enc != "" && enc != "identity"
-}
-
-// decodeBody：按 Content-Encoding 包解码器——只用于 200 整包流式响应（镜像会无视
-// Accept-Encoding: identity 强推 gzip；整包解码后即完整原文）。
-// 206 区间响应带压缩时 Range 落在压缩字节上，各片解码后拼不回原文，已在 downloadSpan 拒收。
-func decodeBody(resp *http.Response) (io.ReadCloser, error) {
-	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
-	case "", "identity":
-		return resp.Body, nil
-	case "gzip":
-		return gzip.NewReader(resp.Body)
-	case "deflate":
-		// 生态里 "deflate" 多为 zlib 包装；裸 flate 罕见，首读失败不兜底（fail-fast）。
-		return zlib.NewReader(resp.Body)
-	case "br":
-		// brotli.Reader 无 Close，借 NopCloser 成形；底层 resp.Body 由调用方 defer 关。
-		return io.NopCloser(brotli.NewReader(resp.Body)), nil
-	case "zstd":
-		zr, err := zstd.NewReader(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		return zr.IOReadCloser(), nil
-	default:
-		return nil, fmt.Errorf("不认识的 Content-Encoding: %q", resp.Header.Get("Content-Encoding"))
-	}
-}
 
 // 预算常量（对齐 channel.rs）。
 const (
@@ -67,7 +34,7 @@ const (
 
 // spanJob：交给通道的一片活儿（probe = 探路片）。
 type spanJob struct {
-	sp    spanT
+	sp    cache.Span
 	probe bool
 }
 
@@ -97,12 +64,12 @@ func stopped(cs *cancelState) bool {
 
 // probeState：探路态（探路通道写、主流程读）。
 type probeState struct {
-	mu        sync.Mutex
-	probeWon  uint64 // 胜出通道号（0 = 未定）
-	total     uint64 // 探大小定案的总长（0 = 未定案）
-	hasTotal  bool
-	name      string
-	headLen   uint64
+	mu          sync.Mutex
+	probeWon    uint64 // 胜出通道号（0 = 未定）
+	total       uint64 // 探大小定案的总长（0 = 未定案）
+	hasTotal    bool
+	name        string
+	headLen     uint64
 	streamDone  bool
 	streamError string
 }
@@ -164,7 +131,7 @@ func (m *meter) record(progress uint64) {
 	m.samples = append(m.samples, sample{time.Now(), progress})
 }
 
-func (m *meter) seal() {
+func (m *meter) Seal() {
 	m.mu.Lock()
 	m.done = true
 	m.mu.Unlock()
@@ -252,11 +219,11 @@ func (m *meter) bent() bool {
 // channelTask：通道子任务——建立即自拨号（拨号策略按 host 现判），拨好报就绪，
 // 机器人收到才交付名下首片；领片逐帧写盘，片完报记账，失败交回机器人。
 func channelTask(p chanParams) {
-	host := hostOf(p.baseURL)
+	host := transport.HostOf(p.baseURL)
 	t1 := time.Now()
 	// 建连 = Go 标准 TLS + ALPN h2 直连镜像域名（CLI 自己拨号）。
 	// 预建连接由首个请求直接使用（先建后给边界的"建"就是真建连）。
-	conn, err := dialTunnel(host)
+	conn, err := transport.DialTunnel(host)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, fmt.Sprintf("建连失败: %v", err)}}
 		return
@@ -270,12 +237,12 @@ func channelTask(p chanParams) {
 	p.env.robotTx <- msgDialOK{chanID: p.id, t1ms: t1ms}
 	p.env.agg.Event("通道", fmt.Sprintf("通道#%d %s ✅h2", p.id, p.label))
 
-	cc, err := newChanConn(conn)
+	cc, err := transport.NewConn(conn)
 	if err != nil {
 		p.results <- chanResult{p.id, chanExit{exitDialFailed, err.Error()}}
 		return
 	}
-	defer cc.close()
+	defer cc.Close()
 
 	curURL := p.baseURL
 	for job := range p.jobs {
@@ -338,13 +305,13 @@ func doRoundTripBudget(cc *http2.ClientConn, req *http.Request, budget time.Dura
 
 // downloadSpan：在通道的常驻 h2 连接上跑一片：续传校正 → 跟跳 → 探路分流/206 确认 → 逐帧写盘。
 // 返回 (T2 首帧爬坡 ms, 错误)。
-func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64, probe bool) (int64, error) {
+func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end uint64, probe bool) (int64, error) {
 	spanCtx, cancelSpan := context.WithCancel(context.Background())
 	defer cancelSpan()
 	// 续传点：这片起点往后覆盖表连续盖到了哪（探路片恒从头下）。整片已盖住直接完成。
 	have := uint64(0)
 	if !probe {
-		have = theStore.haveFrom(start, end)
+		have = cache.TheStore.HaveFrom(start, end)
 	}
 	written := have
 	if start+written >= end {
@@ -366,11 +333,11 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			return -1, errors.New("跟跳次数超限")
 		}
 		hops++
-		req, err := newRangeReq(spanCtx, *curURL, start+written, end-1)
+		req, err := transport.NewRangeReq(spanCtx, *curURL, start+written, end-1)
 		if err != nil {
 			return -1, fmt.Errorf("请求构造失败: %w", err)
 		}
-		r, err := doRoundTripBudget(cc.cc, req, headBudget)
+		r, err := doRoundTripBudget(cc.H2(), req, headBudget)
 		if err != nil {
 			return -1, fmt.Errorf("取响应头失败: %v", err)
 		}
@@ -378,14 +345,14 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			loc := r.Header.Get("Location")
 			if loc == "" {
 				r.Body.Close()
-				return -1, errRedirectWithoutLocation
+				return -1, transport.ErrRedirectWithoutLocation
 			}
-			newURL := resolveLocation(*curURL, loc)
-			p.env.agg.Event("片路", fmt.Sprintf("跳转 %s → %s", hostOf(*curURL), hostOf(newURL)))
+			newURL := transport.ResolveLocation(*curURL, loc)
+			p.env.agg.Event("片路", fmt.Sprintf("跳转 %s → %s", transport.HostOf(*curURL), transport.HostOf(newURL)))
 			*curURL = newURL // 新址写回通道，下一片不再重复跟跳
 			r.Body.Close()   // 跳转响应体不读
 			// h2 连接按 host 绑定：跟跳换 host = 换腿重拨（新隧道新流）。
-			if err := cc.dialLeg(hostOf(newURL)); err != nil {
+			if err := cc.DialLeg(transport.HostOf(newURL)); err != nil {
 				return -1, fmt.Errorf("跟跳建连失败: %v", err)
 			}
 			continue
@@ -395,19 +362,19 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 	}
 	// 206 区间响应带 Content-Encoding 直接拒收：Range 按压缩字节切（实测 Content-Range
 	// 总长是压缩后尺寸，解码后短于总长会卡死），分片解码后也无法拼回原文，换源即可。
-	if resp.StatusCode == http.StatusPartialContent && hasContentEncoding(resp) {
+	if resp.StatusCode == http.StatusPartialContent && transport.HasContentEncoding(resp) {
 		resp.Body.Close()
 		return -1, errors.New("206 区间响应带 Content-Encoding（Range 落在压缩流上）")
 	}
 
 	// 探路响应头处理（探路片专享）：先分流再校验——200（不支持 Range）走流式，206 校验起点。
 	if probe {
-		if !usable(resp) {
+		if !transport.Usable(resp) {
 			resp.Body.Close()
 			return -1, fmt.Errorf("探路: 非文件响应 %d", resp.StatusCode)
 		}
-		total := totalOf(resp)
-		name := dispositionName(resp.Header)
+		total := transport.TotalOf(resp)
+		name := transport.DispositionName(resp.Header)
 		if resp.StatusCode == http.StatusOK {
 			// 200：不支持 Range，切流式单源下载。CAS 抢流式名额，抢输的自毁。
 			if !p.env.cs.streaming.CompareAndSwap(false, true) {
@@ -438,7 +405,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 				return -1, nil // 流式收场由 probeState 交主流程，不算通道失败
 			}
 			p.env.robotTx <- msgData{chanID: p.id, n: uint64(len(head)), first: true}
-			streamBody, derr := decodeBody(resp)
+			streamBody, derr := transport.DecodeBody(resp)
 			if derr != nil {
 				resp.Body.Close()
 				p.env.probe.mu.Lock()
@@ -457,7 +424,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			return -1, nil
 		}
 		// 206：起点必须等于请求起点、总长须与已定案一致。
-		if err := checkRangeStart(resp, start+written, p.env.probe.settledTotal()); err != nil {
+		if err := transport.CheckRangeStart(resp, start+written, p.env.probe.settledTotal()); err != nil {
 			resp.Body.Close()
 			return -1, err
 		}
@@ -465,7 +432,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			resp.Body.Close()
 			return -1, errors.New("探路: 总长为 0（缺 Content-Range/Content-Length）")
 		}
-		if err := theStore.open(total); err != nil {
+		if err := cache.TheStore.Open(total); err != nil {
 			resp.Body.Close()
 			return -1, fmt.Errorf("探路: %v", err)
 		}
@@ -488,7 +455,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 		return -1, fmt.Errorf("期望 206 实得 %d", resp.StatusCode)
 	}
 	if !probe {
-		if err := checkRangeStart(resp, start+written, p.env.probe.settledTotal()); err != nil {
+		if err := transport.CheckRangeStart(resp, start+written, p.env.probe.settledTotal()); err != nil {
 			resp.Body.Close()
 			return -1, err
 		}
@@ -536,7 +503,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			pumpErr = e
 			frame = nil
 		case <-time.After(budget):
-			m.seal()
+			m.Seal()
 			p.env.agg.Event("警报", fmt.Sprintf("通道#%d 测速轴#%d %s 静默超预算 %v", p.id, m.id, p.label, budget))
 			return -1, fmt.Errorf("静默超预算 %v", budget)
 		}
@@ -569,11 +536,11 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 		if n == 0 {
 			continue // 切尾后已写满新终点：丢弃这帧多余字节
 		}
-		covered, err := theStore.writeAt(start+written, frame[:n])
+		covered, err := cache.TheStore.WriteAt(start+written, frame[:n])
 		if err != nil {
 			return -1, fmt.Errorf("写盘失败: %v", err)
 		}
-		totalDone.Add(covered)
+		status.DoneBytes.Add(covered)
 		first := chanDone == 0
 		chanDone += n
 		p.env.robotTx <- msgData{
@@ -604,7 +571,7 @@ func downloadSpan(p chanParams, cc *chanConn, curURL *string, start, end uint64,
 			hasBent = false
 			if newEnd < endNow {
 				p.curEnd.Store(int64(newEnd))
-				p.env.robotTx <- msgTailOrphan{chanID: p.id, sp: spanT{newEnd, endNow}}
+				p.env.robotTx <- msgTailOrphan{chanID: p.id, sp: cache.Span{Start: newEnd, End: endNow}}
 				p.env.agg.Event("自保", fmt.Sprintf("通道#%d %s 降速确认, 切尾 %dB 重派", p.id, p.label, endNow-newEnd))
 			}
 		}
@@ -664,7 +631,7 @@ func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, n
 	if err := ensureTmpDir(); err != nil {
 		return streamOutcome{0, err}
 	}
-	tmp := partPath()
+	tmp := cache.PartPath()
 	f, err := os.Create(tmp)
 	if err != nil {
 		return streamOutcome{0, fmt.Errorf("建档失败: %v", err)}
@@ -684,7 +651,7 @@ func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, n
 		cleanup(false)
 		return streamOutcome{0, fmt.Errorf("写首片失败: %v", err)}
 	}
-	totalDone.Store(written) // 首帧即记账：流式整包可能全在首帧里，后续循环 never 进
+	status.DoneBytes.Store(written) // 首帧即记账：流式整包可能全在首帧里，后续循环 never 进
 	for {
 		if p.env.cs.cancel.Load() {
 			cleanup(false)
@@ -709,7 +676,7 @@ func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, n
 			return streamOutcome{0, fmt.Errorf("写盘失败: %v", err)}
 		}
 		written += uint64(len(b))
-		totalDone.Store(written)
+		status.DoneBytes.Store(written)
 	}
 	if total > 0 && written != total {
 		cleanup(false)
@@ -720,7 +687,7 @@ func streamToFile(p chanParams, body io.ReadCloser, head []byte, total uint64, n
 		return streamOutcome{0, fmt.Errorf("刷盘失败: %v", err)}
 	}
 	cleanup(true)
-	if err := publish(tmp, full); err != nil {
+	if err := cache.Publish(tmp, full); err != nil {
 		return streamOutcome{0, err}
 	}
 	p.env.agg.Event("收尾", fmt.Sprintf("完成: %s (%dB)", full, written))
@@ -757,16 +724,10 @@ func readWithBudget(body io.ReadCloser, budget time.Duration) ([]byte, error) {
 
 // ensureTmpDir：临时文件夹就绪。
 func ensureTmpDir() error {
-	if err := os.MkdirAll(tmpDir(), 0o755); err != nil {
+	if err := os.MkdirAll(cache.TmpDir(), 0o755); err != nil {
 		return fmt.Errorf("建临时文件夹失败: %v", err)
 	}
 	return nil
-}
-
-// fileExists：目标是否已存在。
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 // targetPathNamed / targetPathNamedOrURL：落盘文件名（服务器名优先；同名自动加 (n) 后缀）。
@@ -775,7 +736,7 @@ func targetPathNamed(dir, name string) (string, error) {
 		return "", fmt.Errorf("创建保存文件夹失败: %v", err)
 	}
 	first := filepath.Join(dir, name)
-	if !fileExists(first) {
+	if !cache.FileExists(first) {
 		return first, nil
 	}
 	stem, ext := name, ""
@@ -784,7 +745,7 @@ func targetPathNamed(dir, name string) (string, error) {
 	}
 	for n := 1; n <= 999; n++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, n, ext))
-		if !fileExists(cand) {
+		if !cache.FileExists(cand) {
 			return cand, nil
 		}
 	}
@@ -795,5 +756,5 @@ func targetPathNamedOrURL(dir, rawURL, name string) (string, error) {
 	if name != "" {
 		return targetPathNamed(dir, name)
 	}
-	return targetPathNamed(dir, fileNameOf(rawURL))
+	return targetPathNamed(dir, transport.FileNameOf(rawURL))
 }

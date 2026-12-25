@@ -87,9 +87,9 @@ pub(super) async fn dispatch(
         }
         // 浏览器下载转交 CLI：只递原始 (host, path_and_query)，URL 拼装与镜像展开全在 CLI；
         // 拉起失败即明确报错（不静默吞错），浏览器侧保持静默 204。
-        Route::CliHandoff => match crate::server::launch_godl(&["--proxy-request", host, path]) {
+        Route::CliHandoff => match crate::server::launch_go_downloader(&["--proxy-request", host, path]) {
             Ok(()) => {
-                (log)(&format!("[下载转交] 已交给 godl: {host}{path}"));
+                (log)(&format!("[下载转交] 已交给 go_downloader: {host}{path}"));
                 let resp = hyper::Response::builder()
                     .status(StatusCode::NO_CONTENT)
                     .body(empty_body())

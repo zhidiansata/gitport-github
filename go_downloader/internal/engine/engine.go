@@ -1,26 +1,26 @@
 // 主流程 run：事件驱动循环——探路/切片/派发器/加速器/对账/收尾。
 // 机器人只经消息被中转；派发器、加速器、对账只在这里。对齐 src/server/mitm/download/mod.rs。
-package main
+package engine
 
 import (
 	"errors"
 	"fmt"
+	"go_downloader/internal/cache"
+	"go_downloader/internal/status"
+	"go_downloader/internal/transport"
 	"os"
 	"path/filepath"
 	"sort"
-	"sync/atomic"
 	"time"
 )
 
-// totalDone：总落盘字节（含首片）——恒等于账本 done，采样任务读它算速度与进度。
-var totalDone atomic.Uint64
-
-// engine：一次下载任务的全部编排态。
-type engine struct {
+// Engine：一次下载任务的全部编排态。
+type Engine struct {
 	url          string
 	saveDir      string
+	exeDir       string
 	accelThreads int
-	agg          *Agg
+	agg          *status.Agg
 	cs           *cancelState
 	probe        *probeState
 	bell         chan struct{}
@@ -29,7 +29,44 @@ type engine struct {
 	startedAt    time.Time
 }
 
-func (e *engine) bellNotify() {
+// Mirror：settings.json 的自定义镜像（On 缺省视为启用）。
+type Mirror struct {
+	URL      string
+	Template string
+	On       bool
+	Invalid  bool
+}
+
+// New：按镜像表构造一次下载任务；无可用镜像时返回 nil（主程序据此报错退出）。
+func New(url, saveDir, exeDir string, accel int, mirrors []Mirror, agg *status.Agg) *Engine {
+	sources := collectSources(url, mirrors)
+	if len(sources) == 0 {
+		return nil
+	}
+	cs := &cancelState{}
+	cs.aliveWorkers.Store(int64(len(sources)))
+	probe := &probeState{}
+	bell := make(chan struct{}, 1)
+	eng := &Engine{
+		url: url, saveDir: saveDir, exeDir: exeDir, accelThreads: accel,
+		agg: agg, cs: cs, probe: probe, bell: bell,
+	}
+	for _, s := range sources {
+		eng.robots = append(eng.robots, spawnRobot(s.label, s.kind, saveDir, cs, probe, agg, bell))
+	}
+	return eng
+}
+
+// Cancel：中断当前任务（Ctrl+C）。
+func (e *Engine) Cancel() {
+	e.cs.cancel.Store(true)
+	e.bellNotify()
+}
+
+// SourceCount：参与下载的镜像来源数。
+func (e *Engine) SourceCount() int { return len(e.robots) }
+
+func (e *Engine) bellNotify() {
 	select {
 	case e.bell <- struct{}{}:
 	default:
@@ -37,7 +74,7 @@ func (e *engine) bellNotify() {
 }
 
 // probeTotal：探路定案的总长（未定案 = 0）。
-func (e *engine) probeTotal() uint64 {
+func (e *Engine) probeTotal() uint64 {
 	e.probe.mu.Lock()
 	defer e.probe.mu.Unlock()
 	if !e.probe.hasTotal {
@@ -47,7 +84,7 @@ func (e *engine) probeTotal() uint64 {
 }
 
 // askRobots：问一圈机器人拿第一手状态；超时/退出的当不存在。
-func (e *engine) askRobots() []*RobotReport {
+func (e *Engine) askRobots() []*RobotReport {
 	out := make([]*RobotReport, len(e.robots))
 	type pair struct {
 		i   int
@@ -83,19 +120,19 @@ func (e *engine) askRobots() []*RobotReport {
 }
 
 // requeue：片从在途摘掉、塞回队首（派发失败/无人接单共用）。
-func (e *engine) requeue(sp spanT) {
+func (e *Engine) requeue(sp cache.Span) {
 	for i, s := range e.dsp.inTransit {
 		if s == sp {
 			e.dsp.inTransit = append(e.dsp.inTransit[:i], e.dsp.inTransit[i+1:]...)
 			break
 		}
 	}
-	e.dsp.pending = append([]spanT{sp}, e.dsp.pending...)
+	e.dsp.pending = append([]cache.Span{sp}, e.dsp.pending...)
 }
 
 // dispatchFree：待派队列按 ECT 竞标派给最快通道，返回是否真派出了一片。
 // ect(空闲)=片÷速度+T2；ect(忙碌)=(片+在途)÷速度+T2；ect(新建)=片÷速度+T1+T2。
-func (e *engine) dispatchFree() bool {
+func (e *Engine) dispatchFree() bool {
 	if e.cs.cancel.Load() || e.cs.streaming.Load() {
 		return false
 	}
@@ -150,7 +187,7 @@ func (e *engine) dispatchFree() bool {
 				if len(c.Spans) != 1 {
 					continue
 				}
-				ect = (float64(piece) + float64(c.InFlight))/rep.Speed + float64(rep.T2ms)
+				ect = (float64(piece)+float64(c.InFlight))/rep.Speed + float64(rep.T2ms)
 			}
 			if best == nil || ect < best.ect {
 				best = &pickT{ect: ect, robot: i, chanID: c.ID}
@@ -195,12 +232,12 @@ func (e *engine) dispatchFree() bool {
 
 // sweepGaps：对账——覆盖表没盖住、又没人负责的区间，切成 ≤2MB 片塞回待派队列。
 // 这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，这里补。
-func (e *engine) sweepGaps(reports []*RobotReport) int {
-	gaps := theStore.gaps()
+func (e *Engine) sweepGaps(reports []*RobotReport) int {
+	gaps := cache.TheStore.Gaps()
 	if len(gaps) == 0 {
 		return 0
 	}
-	owned := make([]spanT, 0, len(e.dsp.pending)+len(e.dsp.inTransit))
+	owned := make([]cache.Span, 0, len(e.dsp.pending)+len(e.dsp.inTransit))
 	owned = append(owned, e.dsp.pending...)
 	owned = append(owned, e.dsp.inTransit...)
 	for _, rep := range reports {
@@ -211,7 +248,7 @@ func (e *engine) sweepGaps(reports []*RobotReport) int {
 			owned = append(owned, c.Spans...)
 		}
 	}
-	var pieces []spanT
+	var pieces []cache.Span
 	for _, g := range unowned(gaps, owned) {
 		pieces = append(pieces, splitSpan(g, sweepPiece)...)
 	}
@@ -225,7 +262,7 @@ func (e *engine) sweepGaps(reports []*RobotReport) int {
 
 // accelerator：只切一轮——起跑 3 秒后全局再平衡：忙碌通道剩余 >2s 的切到只剩 0.9s，
 // 切下的尾段按均分公式拆成尽量 ≤N 片（settings 的 accelThreads），按 ECT（含模拟在途）重派后退场。
-func (e *engine) accelerator(nMax int) {
+func (e *Engine) accelerator(nMax int) {
 	reports := e.askRobots()
 	type cutPlan struct {
 		robot         int
@@ -253,7 +290,7 @@ func (e *engine) accelerator(nMax int) {
 			if remainMS <= cutOverMS {
 				continue
 			}
-			newEnd := theStore.coveredRunEnd(start) + uint64(keepMS*own)
+			newEnd := cache.TheStore.CoveredRunEnd(start) + uint64(keepMS*own)
 			if newEnd >= end {
 				continue
 			}
@@ -267,9 +304,9 @@ func (e *engine) accelerator(nMax int) {
 		return
 	}
 	// 统一执行切尾，并行收确认回执（尾段起点按已落盘位置校准）。
-	waits := make([]chan []spanT, 0, len(plans))
+	waits := make([]chan []cache.Span, 0, len(plans))
 	for _, p := range plans {
-		reply := make(chan []spanT, 1)
+		reply := make(chan []cache.Span, 1)
 		select {
 		case e.robots[p.robot].msgs <- msgCutTail{
 			chanID: p.chanID, start: p.start, newEnd: p.newEnd, reply: reply,
@@ -278,7 +315,7 @@ func (e *engine) accelerator(nMax int) {
 		default:
 		}
 	}
-	var tails []spanT
+	var tails []cache.Span
 	for _, rx := range waits {
 		select {
 		case t := <-rx:
@@ -342,7 +379,7 @@ func (e *engine) accelerator(nMax int) {
 					if len(c.Spans) != 1 {
 						continue
 					}
-					ect = (float64(length) + inFlight)/rep.Speed + float64(rep.T2ms)
+					ect = (float64(length)+inFlight)/rep.Speed + float64(rep.T2ms)
 				}
 				if best == nil || ect < best.ect {
 					best = &pickT{ect: ect, robot: i, chanID: c.ID}
@@ -383,13 +420,13 @@ type sourceEntry struct {
 }
 
 // collectSources：纯镜像模式——只收 settings 里 on 且未标废的镜像，不走直连。
-func collectSources(url string, mirrors []workerMirrorT) []sourceEntry {
+func collectSources(url string, mirrors []Mirror) []sourceEntry {
 	var out []sourceEntry
 	for _, w := range mirrors {
-		if w.on && !w.invalid {
+		if w.On && !w.Invalid {
 			out = append(out, sourceEntry{
-				label: hostOf(w.url),
-				kind:  sourceKind{prefix: w.url, template: w.template, origURL: url},
+				label: transport.HostOf(w.URL),
+				kind:  sourceKind{prefix: w.URL, template: w.Template, origURL: url},
 			})
 		}
 	}
@@ -397,8 +434,8 @@ func collectSources(url string, mirrors []workerMirrorT) []sourceEntry {
 }
 
 // run：编排入口——采样任务 + 主循环。
-func (e *engine) run() error {
-	totalDone.Store(0)
+func (e *Engine) Run() error {
+	status.DoneBytes.Store(0)
 	e.startedAt = time.Now()
 	samplerStop := make(chan struct{})
 	defer close(samplerStop)
@@ -412,7 +449,7 @@ func (e *engine) run() error {
 			case <-samplerStop:
 				return
 			case nowAt := <-ticker.C:
-				now := totalDone.Load()
+				now := status.DoneBytes.Load()
 				elapsed := nowAt.Sub(at).Seconds()
 				if elapsed < 0.001 {
 					elapsed = 0.001
@@ -432,17 +469,16 @@ func (e *engine) run() error {
 }
 
 // mainLoop：主循环（切片/派发/对账/收尾判定）。
-func (e *engine) mainLoop() error {
+func (e *Engine) mainLoop() error {
 	// 清旧残留：新任务清掉上一任务的落盘状态；任务退出封存并删整个临时文件夹。
-	exeDir := exeDir()
-	theStore.begin(filepath.Join(exeDir, ".cache", "tmp"))
+	cache.TheStore.Begin(filepath.Join(e.exeDir, ".cache", "tmp"))
 	defer func() {
-		dir := tmpDir()
-		theStore.seal()
+		dir := cache.TmpDir()
+		cache.TheStore.Seal()
 		_ = os.RemoveAll(dir)
 	}()
 
-	e.agg.SetMeta(e.url, fileNameOf(e.url))
+	e.agg.SetMeta(e.url, transport.FileNameOf(e.url))
 	e.agg.Stage("探测大小")
 
 	// 全量上板：所有来源先标"建连中"。
@@ -520,9 +556,9 @@ func (e *engine) mainLoop() error {
 			for _, c := range rep.Chans {
 				want += c.Want
 			}
-			var chans []ChanView
+			var chans []status.ChanView
 			for _, c := range rep.Chans {
-				cv := ChanView{ID: c.ID, State: c.State.String(), InFlight: c.InFlight}
+				cv := status.ChanView{ID: c.ID, State: c.State.String(), InFlight: c.InFlight}
 				if len(c.Spans) > 0 {
 					cv.Span = c.Spans[0]
 				}
@@ -542,12 +578,12 @@ func (e *engine) mainLoop() error {
 				if streamError != "" {
 					return errors.New(streamError)
 				}
-				e.agg.Progress(totalDone.Load(), e.probeTotal(), 0, 0, time.Since(e.startedAt))
+				e.agg.Progress(status.DoneBytes.Load(), e.probeTotal(), 0, 0, time.Since(e.startedAt))
 				e.agg.Finish("")
 				return nil
 			}
 		} else if e.dsp.spansReady && total > 0 {
-			if theStore.isComplete() {
+			if cache.TheStore.IsComplete() {
 				break
 			}
 			orphan := e.cs.orphanFlag.Swap(false)
@@ -558,7 +594,7 @@ func (e *engine) mainLoop() error {
 				}
 			}
 		}
-		done := totalDone.Load()
+		done := status.DoneBytes.Load()
 		if done > lastDone {
 			lastDone = done
 			lastProgressAt = time.Now()
@@ -578,12 +614,12 @@ func (e *engine) mainLoop() error {
 	e.probe.mu.Unlock()
 	total := e.probeTotal()
 	// 定局前把最终账喂进汇总（采样器 100ms 一拍，秒完的任务赶不上最后一拍）。
-	e.agg.Progress(totalDone.Load(), total, 0, 0, time.Since(e.startedAt))
+	e.agg.Progress(status.DoneBytes.Load(), total, 0, 0, time.Since(e.startedAt))
 	full, err := targetPathNamedOrURL(e.saveDir, e.url, name)
 	if err != nil {
 		return err
 	}
-	written, err := theStore.finish(full)
+	written, err := cache.TheStore.Finish(full)
 	if err != nil {
 		return err
 	}

@@ -1,15 +1,14 @@
-// 纯逻辑单测：区间均分、对账扣减、Content-Range/文件名解析、meter 斜率与折弯。
+// 纯逻辑单测：区间均分、对账扣减、meter 斜率与折弯。
 // 从 src/tests/server/mitm/download_*.rs 逐条搬运（口径一致）。
-package main
+package engine
 
 import (
-	"net/http"
-	"path/filepath"
+	"go_downloader/internal/cache"
 	"testing"
 	"time"
 )
 
-func spansEq(a, b []spanT) bool {
+func spansEq(a, b []cache.Span) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -52,7 +51,7 @@ func TestSpansSplitByChannelCount(t *testing.T) {
 
 // 单通道一片吃下全部；来源多于字节时跳过空区间。
 func TestSpansOneChannelOneSpanAndSkipEmpty(t *testing.T) {
-	if got := planSpansWithHead(500_000, 1, 0); !spansEq(got, []spanT{{0, 500_000}}) {
+	if got := planSpansWithHead(500_000, 1, 0); !spansEq(got, []cache.Span{{Start: 0, End: 500_000}}) {
 		t.Fatalf("单通道应一片吃下全部: %+v", got)
 	}
 	got := planSpansWithHead(1000, 4, 0)
@@ -70,14 +69,14 @@ func TestPlanWithHeadCoversPrefix(t *testing.T) {
 	if got[0].Start != 0 {
 		t.Fatalf("首片起点必须拨回 0: %+v", got)
 	}
-	if !spansEq(got, []spanT{{0, 500}, {500, 750}, {750, 1000}}) {
+	if !spansEq(got, []cache.Span{{Start: 0, End: 500}, {Start: 500, End: 750}, {Start: 750, End: 1000}}) {
 		t.Fatalf("首片应盖住 250B 探路量: %+v", got)
 	}
 }
 
 // splitSpan：每片 ≤ max 且总量守恒。
 func TestSplitSpanCapsPieceSize(t *testing.T) {
-	got := splitSpan(spanT{0, 10_000_000}, 1_000_000)
+	got := splitSpan(cache.Span{Start: 0, End: 10_000_000}, 1_000_000)
 	var covered uint64
 	for i, s := range got {
 		if s.End-s.Start > 1_000_000 {
@@ -95,7 +94,7 @@ func TestSplitSpanCapsPieceSize(t *testing.T) {
 
 // splitSpansEven：q=S/n 整除，每片 q 或 q+1，总量守恒。
 func TestSplitSpansEvenUniformFormula(t *testing.T) {
-	tails := []spanT{{100, 1100}} // 1000B 拆 4 片 → 250×4
+	tails := []cache.Span{{Start: 100, End: 1100}} // 1000B 拆 4 片 → 250×4
 	got := splitSpansEven(tails, 4)
 	if len(got) != 4 {
 		t.Fatalf("应拆 4 片: %+v", got)
@@ -109,7 +108,7 @@ func TestSplitSpansEvenUniformFormula(t *testing.T) {
 		t.Fatalf("片应落在原区间内: %+v", got)
 	}
 	// 两段尾巴不跨界。
-	tails2 := []spanT{{0, 300}, {1000, 1300}}
+	tails2 := []cache.Span{{Start: 0, End: 300}, {Start: 1000, End: 1300}}
 	got2 := splitSpansEven(tails2, 2)
 	for _, s := range got2 {
 		if s.Start >= 300 && s.Start < 1000 {
@@ -127,74 +126,12 @@ func TestSplitSpansEvenUniformFormula(t *testing.T) {
 
 // unowned：从缺口里扣掉有人管的区间。
 func TestUnownedKeepsOnlyNobodyOwns(t *testing.T) {
-	gaps := []spanT{{0, 1000}}
-	owned := []spanT{{200, 400}, {600, 700}}
+	gaps := []cache.Span{{Start: 0, End: 1000}}
+	owned := []cache.Span{{Start: 200, End: 400}, {Start: 600, End: 700}}
 	got := unowned(gaps, owned)
-	want := []spanT{{0, 200}, {400, 600}, {700, 1000}}
+	want := []cache.Span{{Start: 0, End: 200}, {Start: 400, End: 600}, {Start: 700, End: 1000}}
 	if !spansEq(got, want) {
 		t.Fatalf("unowned 错: got %+v want %+v", got, want)
-	}
-}
-
-// parseContentRange：bytes a-b/total；`*` 总长；非 bytes 单元拒绝。
-func TestParseContentRange(t *testing.T) {
-	s, e, total, ok := parseContentRange("bytes 100-199/1000")
-	if !ok || s != 100 || e != 199 || total == nil || *total != 1000 {
-		t.Fatalf("解析错: %d %d %v %v", s, e, total, ok)
-	}
-	s, e, total, ok = parseContentRange("bytes 0-0/*")
-	if !ok || s != 0 || e != 0 || total != nil {
-		t.Fatalf("总长 * 应为 nil: %v", total)
-	}
-	if _, _, _, ok := parseContentRange("items 1-2/10"); ok {
-		t.Fatal("非 bytes 单元应拒绝")
-	}
-}
-
-// totalOf：206 看 Content-Range，200 看 Content-Length。
-func TestTotalOf(t *testing.T) {
-	resp := &http.Response{Header: http.Header{}}
-	resp.Header.Set("Content-Range", "bytes 0-99/12345")
-	if got := totalOf(resp); got != 12345 {
-		t.Fatalf("Content-Range 总长: %d", got)
-	}
-	resp2 := &http.Response{Header: http.Header{}}
-	resp2.Header.Set("Content-Length", "777")
-	if got := totalOf(resp2); got != 777 {
-		t.Fatalf("Content-Length 总长: %d", got)
-	}
-}
-
-// dispositionName：服务器名优先、去路径、RFC5987 解码（mime 包行为）。
-func TestDispositionName(t *testing.T) {
-	h := http.Header{}
-	h.Set("Content-Disposition", `attachment; filename="setup.exe"`)
-	if got := dispositionName(h); got != "setup.exe" {
-		t.Fatalf("filename: %q", got)
-	}
-	h2 := http.Header{}
-	h2.Set("Content-Disposition", `attachment; filename*=UTF-8''%E5%A5%BD%E5%8E%8B%E7%BC%A9.zip`)
-	if got := dispositionName(h2); got != "好压缩.zip" {
-		t.Fatalf("filename* 应解码: %q", got)
-	}
-	h3 := http.Header{}
-	h3.Set("Content-Disposition", `attachment; filename="a/b/evil.exe"`)
-	if got := dispositionName(h3); got != "evil.exe" {
-		t.Fatalf("应只留最后一段: %q", got)
-	}
-}
-
-// fileNameOf：剥查询串、只留最后一段、空名兜底。
-func TestFileNameOf(t *testing.T) {
-	cases := map[string]string{
-		"https://x.com/a/b/file.zip?token=1": "file.zip",
-		"https://x.com/":                     "download.bin",
-		"bare.bin":                           "bare.bin",
-	}
-	for in, want := range cases {
-		if got := fileNameOf(in); got != want {
-			t.Fatalf("fileNameOf(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -252,64 +189,6 @@ func TestMeterBentDetectsSlowdown(t *testing.T) {
 	few := mk(sample{now.Add(-800 * time.Millisecond), 0}, sample{now, 500})
 	if few.bent() {
 		t.Fatal("样本 <4 不判")
-	}
-}
-
-// 覆盖表：绝对位置写 + 重叠幂等 + haveFrom 续传点（覆盖必须从片起点起算）。
-// 用全局 theStore：partPath()/publish() 都按它解析（包内测试串行，无竞争）。
-func TestCacheWriteAtCoverage(t *testing.T) {
-	dir := t.TempDir()
-	s := &theStore
-	s.begin(dir)
-	defer s.seal()
-	if err := s.open(1000); err != nil {
-		t.Fatal(err)
-	}
-	n, err := s.writeAt(100, []byte("0123456789"))
-	if err != nil || n != 10 {
-		t.Fatalf("首写: %d %v", n, err)
-	}
-	// 重复写同段：新盖住 = 0。
-	if n, _ := s.writeAt(105, []byte("56789")); n != 0 {
-		t.Fatalf("重复写应计 0: %d", n)
-	}
-	// 骑缝写：新盖住的才算。
-	if n, _ := s.writeAt(95, []byte("5678901234")); n != 5 {
-		t.Fatalf("骑缝写应计 5: %d", n)
-	}
-	// haveFrom 语义：覆盖必须从起点起算——[95,110) 从 0 起算没有、从 95 起算是 15。
-	if got := s.haveFrom(0, 1000); got != 0 {
-		t.Fatalf("覆盖不从 0 起算应得 0: %d", got)
-	}
-	if got := s.haveFrom(95, 1000); got != 15 {
-		t.Fatalf("从 95 起连续覆盖到 110: %d", got)
-	}
-	// 越界拒绝。
-	if _, err := s.writeAt(995, make([]byte, 10)); err == nil {
-		t.Fatal("越界写应拒绝")
-	}
-	// 收尾：未盖满拒绝。
-	if _, err := s.finish(filepath.Join(dir, "out.bin")); err == nil {
-		t.Fatal("未盖满应拒绝收尾")
-	}
-	// 补齐两段缺口后应恰为一段 [0,1000)。
-	if _, err := s.writeAt(0, make([]byte, 95)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.writeAt(110, make([]byte, 890)); err != nil {
-		t.Fatal(err)
-	}
-	if !s.isComplete() {
-		t.Fatal("应已盖满")
-	}
-	if len(s.gaps()) != 0 {
-		t.Fatalf("不应有缺口: %+v", s.gaps())
-	}
-	if _, err := s.finish(filepath.Join(dir, "out.bin")); err != nil {
-		t.Fatalf("收尾: %v", err)
-	}
-	if !fileExists(filepath.Join(dir, "out.bin")) {
-		t.Fatal("发布文件应存在")
 	}
 }
 

@@ -1,6 +1,6 @@
 // 输出模式：plain 滚动日志（事件流 + 单行进度）与 json 行（每拍一帧快照，供程序读）。
 // 不画全屏 TUI——总进度在主程序 WebUI 看，手动跑 CLI 时用 plain 看明细日志。
-package main
+package status
 
 import (
 	"encoding/json"
@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// fmtBytes：字节人性化（1.82 GB / 620 MB / 512 KB）。
-func fmtBytes(n uint64) string {
+// FmtBytes：字节人性化（1.82 GB / 620 MB / 512 KB）。
+func FmtBytes(n uint64) string {
 	const k = 1024
 	switch {
 	case n >= 1<<30:
@@ -25,9 +25,9 @@ func fmtBytes(n uint64) string {
 	}
 }
 
-func fmtSpeed(bps uint64) string { return fmtBytes(bps) + "/s" }
+func FmtSpeed(bps uint64) string { return FmtBytes(bps) + "/s" }
 
-func fmtDur(d time.Duration) string {
+func FmtDur(d time.Duration) string {
 	d = d.Round(time.Second)
 	m := int(d / time.Minute)
 	s := int(d / time.Second % 60)
@@ -49,8 +49,8 @@ func bar(pct float64, w int) string {
 	return strings.Repeat("█", f) + strings.Repeat("░", w-f)
 }
 
-// runPlain：滚动日志模式（stderr 事件流 + 单行进度）。
-func runPlain(agg *Agg, coreDone <-chan error) error {
+// RunPlain：滚动日志模式（stderr 事件流 + 单行进度）。
+func RunPlain(agg *Agg, coreDone <-chan error) error {
 	last := 0
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -72,7 +72,7 @@ func runPlain(agg *Agg, coreDone <-chan error) error {
 			s := agg.Snapshot()
 			if s.Total > 0 && !s.Finished {
 				pct := float64(s.Done) / float64(s.Total) * 100
-				fmt.Fprintf(os.Stderr, "\r%s %5.1f%%  %s/s   ", bar(pct, 30), pct, fmtBytes(s.SpeedBps))
+				fmt.Fprintf(os.Stderr, "\r%s %5.1f%%  %s/s   ", bar(pct, 30), pct, FmtBytes(s.SpeedBps))
 			}
 		}
 	}
@@ -80,8 +80,8 @@ func runPlain(agg *Agg, coreDone <-chan error) error {
 	return result
 }
 
-// runJSON：JSON Lines 模式（stdout 每拍一帧快照，供别的程序读）。
-func runJSON(agg *Agg, coreDone <-chan error) error {
+// RunJSON：JSON Lines 模式（stdout 每拍一帧快照，供别的程序读）。
+func RunJSON(agg *Agg, coreDone <-chan error) error {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	var result error

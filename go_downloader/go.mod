@@ -1,4 +1,4 @@
-module godl
+module go_downloader
 
 go 1.26.6
 

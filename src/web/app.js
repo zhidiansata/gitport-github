@@ -284,7 +284,7 @@ $('dlStart').onclick = async () => {
   msg.textContent = '启动中…';
   try {
     const r = await postJSON('/api/download', {url});
-    msg.textContent = r.ok ? '已交给 godl' : ('失败: ' + (r.error || ''));
+    msg.textContent = r.ok ? '已交给 go_downloader' : ('失败: ' + (r.error || ''));
     if (r.ok) refreshDownload();
   } catch (e) { msg.textContent = '请求失败: ' + e; }
 };

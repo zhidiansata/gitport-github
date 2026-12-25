@@ -66,15 +66,15 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
     });
 }
 
-/// 拉起同目录 godl CLI：按 cmd 日志窗口开关决定是否隐藏控制台、附带进度上报地址；
+/// 拉起同目录 go_downloader CLI：按 cmd 日志窗口开关决定是否隐藏控制台、附带进度上报地址；
 /// 启动前清空上一份下载进度快照，两个下载入口共用。
-pub fn launch_godl(args: &[&str]) -> Result<(), String> {
+pub fn launch_go_downloader(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let cli = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("godl.exe")))
+        .and_then(|p| p.parent().map(|d| d.join("go_downloader.exe")))
         .filter(|p| p.is_file())
-        .ok_or_else(|| "找不到 godl.exe, 请确认与主程序同目录".to_string())?;
+        .ok_or_else(|| "找不到 go_downloader.exe, 请确认与主程序同目录".to_string())?;
     crate::webui::reset_download_status();
     let mut cmd = std::process::Command::new(cli);
     if !crate::settings::download_popup() {
