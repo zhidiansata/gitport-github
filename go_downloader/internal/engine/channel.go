@@ -82,12 +82,12 @@ func (u *sharedURL) set(s string) {
 	u.val = s
 }
 
-// cancelState：取消/流式/存活计数/孤儿钟（原子，热路径无锁）。
+// cancelState：取消/流式/存活计数/直交回队通道（原子，热路径无锁）。
 type cancelState struct {
 	cancel       atomic.Bool
 	streaming    atomic.Bool
 	aliveWorkers atomic.Int64
-	orphanFlag   atomic.Bool
+	requeue      chan cache.Span // 退场/切尾的未完成区间直交主流程回队
 }
 
 func stopped(cs *cancelState) bool {
@@ -141,18 +141,18 @@ func channelTask(p channelParams) {
 	t1 := time.Now()
 	conn, err := transport.DialTunnel(host)
 	if err != nil {
-		p.results <- chanResult{p.id, chanExit{exitDialFailed, fmt.Sprintf("建连失败: %v", err)}}
+		p.results <- chanResult{id: p.id, fromChan: true, exit: chanExit{exitDialFailed, fmt.Sprintf("建连失败: %v", err)}}
 		return
 	}
 	if stopped(p.env.cs) {
 		_ = conn.Close()
-		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+		p.results <- chanResult{id: p.id, fromChan: true, exit: chanExit{exitStopped, ""}}
 		return
 	}
 	t1ms := time.Since(t1).Milliseconds()
 	cc, err := transport.NewConn(conn)
 	if err != nil {
-		p.results <- chanResult{p.id, chanExit{exitDialFailed, err.Error()}}
+		p.results <- chanResult{id: p.id, fromChan: true, exit: chanExit{exitDialFailed, err.Error()}}
 		return
 	}
 	defer cc.Close()
@@ -163,7 +163,7 @@ func channelTask(p channelParams) {
 	for job := range p.jobs {
 		go streamTask(job, cc, u, p)
 	}
-	p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+	p.results <- chanResult{id: p.id, fromChan: true, exit: chanExit{exitStopped, ""}}
 }
 
 // streamTask：流子任务——在通道的常驻 h2 上开一个独立流，跑完一片就退场，
@@ -183,23 +183,23 @@ func streamTask(job spanJob, shared *transport.Conn, u *sharedURL, ch channelPar
 	start, end := job.sp.Start, job.sp.End
 	p.curEnd.Store(int64(end))
 	if stopped(p.env.cs) || !p.alive.Load() {
-		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+		p.results <- chanResult{id: p.id, fromChan: false, exit: chanExit{exitStopped, ""}}
 		return
 	}
 	p.env.robotTx <- msgSpanStart{chanID: p.id, inFlight: end - start}
 	t2, err := downloadSpan(p, &cc, u, start, end, job.probe)
 	if err != nil {
 		if err.Error() == "取消" {
-			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+			p.results <- chanResult{id: p.id, fromChan: false, exit: chanExit{exitStopped, ""}}
 			return
 		}
-		p.results <- chanResult{p.id, chanExit{exitDownloadFailed, err.Error()}}
+		p.results <- chanResult{id: p.id, fromChan: false, exit: chanExit{exitDownloadFailed, err.Error()}}
 		return
 	}
 	// 探路片收场：流式胜者与败者退场；分段胜者收满后留下接着干。
 	if job.probe {
 		if p.env.cs.streaming.Load() || p.env.probe.wonByOther(p.id) {
-			p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+			p.results <- chanResult{id: p.id, fromChan: false, exit: chanExit{exitStopped, ""}}
 			return
 		}
 		p.env.agg.Event("探路", fmt.Sprintf("%s 流#%d 探路片收满 %dB 落盘", p.label, p.id, end))
@@ -209,7 +209,7 @@ func streamTask(job spanJob, shared *transport.Conn, u *sharedURL, ch channelPar
 	if !job.probe && filledTo < end {
 		p.env.agg.Event("来源", fmt.Sprintf("%s 流#%d 切尾片收工[%d,%d), 只掐本流", p.label, p.id, start, filledTo))
 		p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
-		p.results <- chanResult{p.id, chanExit{exitStopped, ""}}
+		p.results <- chanResult{id: p.id, fromChan: false, exit: chanExit{exitStopped, ""}}
 		return
 	}
 	p.env.robotTx <- msgSpanDone{chanID: p.id, t2ms: t2}
@@ -500,7 +500,7 @@ func downloadSpan(p streamParams, cc *transport.Conn, u *sharedURL, start, end u
 			hasBent = false
 			if newEnd < endNow {
 				p.curEnd.Store(int64(newEnd))
-				p.env.robotTx <- msgTailOrphan{chanID: p.id, sp: cache.Span{Start: newEnd, End: endNow}}
+				p.env.robotTx <- msgSelfCut{chanID: p.id, sp: cache.Span{Start: newEnd, End: endNow}}
 				p.env.agg.Event("自保", fmt.Sprintf("通道#%d %s 降速确认, 切尾 %dB 重派", p.id, p.label, endNow-newEnd))
 			}
 		}

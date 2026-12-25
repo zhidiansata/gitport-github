@@ -48,6 +48,7 @@ type ChanStat struct {
 	Cooldown   time.Time     // 切尾后短暂不接新片
 	CurEnd     *atomic.Int64 // 通道自持终点（切尾命令直改，帧循环每帧读）
 	Alive      *atomic.Bool  // 存活旗（旗倒自毁）
+	StartedAt  time.Time     // 建流时刻（切尾最小存活期判定）
 }
 
 // ChanReport：单通道回执快照。
@@ -58,8 +59,9 @@ type ChanReport struct {
 	Spans    []cache.Span
 	Want     uint64
 	// Trace：这条通道的终身轨迹（形态分段与投影）。
-	Trace    *trace
-	Cooldown time.Time
+	Trace     *trace
+	Cooldown  time.Time
+	StartedAt time.Time
 }
 
 // RobotReport：机器人回执（被问时现查现回）。
@@ -160,7 +162,7 @@ func (s *robotState) report() RobotReport {
 		Cooling:  s.cooling && now.Before(s.coolUntil),
 	}
 	for _, c := range s.chans {
-		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want, Cooldown: c.Cooldown}
+		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want, Cooldown: c.Cooldown, StartedAt: c.StartedAt}
 		cr.Trace = c.Trace
 		rep.Chans = append(rep.Chans, cr)
 	}
@@ -186,7 +188,7 @@ type msgProbe struct{ reply chan RobotReport }
 type msgCutTail struct {
 	chanID        uint64
 	start, newEnd uint64
-	reply         chan []cache.Span // nil = 没切到
+	ack           chan struct{} // 仅作处理同步，尾段走直交回队通道
 }
 
 type msgDialOK struct {
@@ -211,19 +213,19 @@ type msgSpanDone struct {
 	t2ms   int64 // -1 = 无
 }
 
-type msgTailOrphan struct {
+type msgSelfCut struct {
 	chanID uint64
 	sp     cache.Span
 }
 
-func (msgDispatch) isRobotMsg()   {}
-func (msgProbe) isRobotMsg()      {}
-func (msgCutTail) isRobotMsg()    {}
-func (msgDialOK) isRobotMsg()     {}
-func (msgSpanStart) isRobotMsg()  {}
-func (msgData) isRobotMsg()       {}
-func (msgSpanDone) isRobotMsg()   {}
-func (msgTailOrphan) isRobotMsg() {}
+func (msgDispatch) isRobotMsg()  {}
+func (msgProbe) isRobotMsg()     {}
+func (msgCutTail) isRobotMsg()   {}
+func (msgDialOK) isRobotMsg()    {}
+func (msgSpanStart) isRobotMsg() {}
+func (msgData) isRobotMsg()      {}
+func (msgSpanDone) isRobotMsg()  {}
+func (msgSelfCut) isRobotMsg()   {}
 
 // chanExit / chanResult：通道子任务退出。
 type exitKind int
@@ -240,8 +242,9 @@ type chanExit struct {
 }
 
 type chanResult struct {
-	id   uint64
-	exit chanExit
+	id       uint64
+	exit     chanExit
+	fromChan bool // true = 常驻通道退场；false = 单流退场
 }
 
 // chanHandle：机器人名单里的通道发送口（先建后给：建时不发片，DialOK 后交付）。
@@ -309,7 +312,7 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	tr := newTrace()
 	r.st.chans = append(r.st.chans, &ChanStat{
 		ID: id, State: chanDial, Spans: []cache.Span{{Start: 0, End: transport.ProbeLen}},
-		CurEnd: curEnd, Alive: alive, Trace: tr,
+		CurEnd: curEnd, Alive: alive, Trace: tr, StartedAt: time.Now(),
 	})
 	r.probeStreamID = id
 	h := chanHandle{id: id, jobs: make(chan spanJob, 64), open: true}
@@ -349,12 +352,21 @@ func (r *robot) handleByID(id uint64) *chanHandle {
 	return nil
 }
 
-// noteOrphan：有通道退场/被切——置孤儿旗 + 敲钟，主流程立刻对账。
-func (r *robot) noteOrphan() {
-	r.env.cs.orphanFlag.Store(true)
+// giveBack：把不再负责的未完成区间直接交回主流程待派队列（绝对位置写幂等，重叠无害）。
+func (r *robot) giveBack(sp cache.Span) {
+	if sp.End <= sp.Start {
+		return
+	}
+	r.env.cs.requeue <- sp
 	select {
 	case r.bell <- struct{}{}:
 	default:
+	}
+}
+
+func (r *robot) giveBackAll(spans []cache.Span) {
+	for _, sp := range spans {
+		r.giveBack(sp)
 	}
 }
 
@@ -382,11 +394,12 @@ func (r *robot) closeAllChannels() {
 	r.channels = nil
 }
 
-// retireSource：来源下架（名单清空，片不交——对账自会补没人负责的区间）。
+// retireSource：来源下架（名单清空，手上区间直接交回待派队列）。
 func (r *robot) retireSource() {
 	r.st.dying = true
 	for _, c := range r.st.chans {
 		c.Alive.Store(false)
+		r.giveBackAll(c.Spans)
 	}
 	r.st.chans = nil
 	r.closeAllChannels()
@@ -442,7 +455,6 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		m.reply <- rep
 
 	case msgCutTail:
-		var tail []cache.Span
 		if c := r.chanByID(m.chanID); c != nil {
 			for i := range c.Spans {
 				if c.Spans[i].Start == m.start {
@@ -457,20 +469,20 @@ func (r *robot) handleMsg(m robotMsg) bool {
 						if covered > tailStart {
 							tailStart = covered
 						}
-						if tailStart < oldEnd {
-							tail = append(tail, cache.Span{Start: tailStart, End: oldEnd})
-						}
+						r.giveBack(cache.Span{Start: tailStart, End: oldEnd})
 					}
 					break
 				}
 			}
 		}
-		m.reply <- tail
+		if m.ack != nil {
+			close(m.ack)
+		}
 
 	case msgDispatch:
 		// 通道已就绪才开新流；每个来源只有一条常驻 h2，并发靠流。
 		if !r.channelReady || stopped(r.env.cs) || r.st.dying {
-			r.noteOrphan()
+			r.giveBack(m.sp)
 			break
 		}
 		sid := chanSeq.Add(1)
@@ -480,13 +492,14 @@ func (r *robot) handleMsg(m robotMsg) bool {
 		r.st.chans = append(r.st.chans, &ChanStat{
 			ID: sid, State: chanBusy, InFlight: length,
 			Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive, Trace: tr,
+			StartedAt: time.Now(),
 		})
 		if !r.sendJob(r.chan0, spanJob{sp: m.sp, id: sid, curEnd: curEnd, alive: alive, trace: tr}) {
 			if c := r.chanByID(sid); c != nil {
 				c.Spans = removeSpan(c.Spans, m.sp)
 			}
 			r.dropStream(sid)
-			r.noteOrphan()
+			r.giveBack(m.sp)
 		}
 
 	case msgDialOK:
@@ -551,10 +564,10 @@ func (r *robot) handleMsg(m robotMsg) bool {
 			c.State = chanIdle
 			c.InFlight = 0
 		}
-		r.bellNotify() // 片完成钟：主流程醒来派片/对账
+		r.bellNotify() // 片完成钟：主流程醒来派片
 
-	case msgTailOrphan:
-		// 通道子任务自主切尾：名单里与尾段重叠的登记缩到尾段起点，再置孤儿交对账重派。
+	case msgSelfCut:
+		// 通道子任务自主切尾：名单缩到尾段起点，尾段直交主流程回队。
 		if c := r.chanByID(m.chanID); c != nil {
 			for i := range c.Spans {
 				if c.Spans[i].Start <= m.sp.Start && m.sp.Start < c.Spans[i].End {
@@ -570,7 +583,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 			c.Spans = out
 			c.Cooldown = time.Now().Add(3 * time.Second) // 刚降速切尾：短暂不接新片
 		}
-		r.noteOrphan()
+		r.giveBack(m.sp)
 	}
 	return true
 }
@@ -588,22 +601,32 @@ func removeSpan(spans []cache.Span, sp cache.Span) []cache.Span {
 // handleExit：通道退出收口；返回 false = 机器人退场。
 func (r *robot) handleExit(res chanResult) bool {
 	// 通道子任务自身退场（拨号失败 = 整来源下架；正常收摊 = 来源已退）。
-	if res.id == r.chan0 {
+	if res.fromChan {
 		if res.exit.kind == exitDialFailed {
 			r.agg.Event("建连", fmt.Sprintf("%s ❌ %s", r.label0, res.exit.reason))
 			r.retireSource()
-			r.noteOrphan()
+		} else {
+			for _, c := range r.st.chans {
+				r.giveBackAll(c.Spans)
+			}
 		}
 		return false
 	}
 	switch res.exit.kind {
 	case exitDownloadFailed:
-		// 单通道多流：一条流失败只摘这条流，通道和其他流照常；来源下架只由通道拨号失败触发。
+		// 单通道多流：一条流失败只摘这条流，通道和其他流照常；手上区间直交回队。
+		if c := r.chanByID(res.id); c != nil {
+			r.giveBackAll(c.Spans)
+		}
 		r.dropStream(res.id)
-		r.noteOrphan() // 这条流手上的区间成缺口，主流程立刻对账补派
 		r.agg.Event("流", fmt.Sprintf("流#%d %s ❌ %s, 只摘这条流", res.id, r.st.label, res.exit.reason))
 	case exitStopped:
-		// 流正常收工（探路败者/切尾收工）：只摘流，通道不动。
+		// 流正常收工（探路败者/切尾收工）：只摘流，通道不动；未上报完成的区间直交回队。
+		if res.id != r.probeStreamID {
+			if c := r.chanByID(res.id); c != nil {
+				r.giveBackAll(c.Spans)
+			}
+		}
 		r.dropStream(res.id)
 	}
 	return true

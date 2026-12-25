@@ -82,7 +82,7 @@ func NewAgg() *Agg {
 }
 
 // Event：记一条事件到内存环形缓冲（最多 eventRingCap 条，供 plain 模式增量打印；不落盘）。
-// 标签风格沿用 Rust：[建连]/[探路]/[派发]/[加速器]/[对账]/[警报]/[收尾]。
+// 标签风格：[建连]/[探路]/[派发]/[加速器]/[自保]/[警报]/[收尾]。
 func (a *Agg) Event(tag, text string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

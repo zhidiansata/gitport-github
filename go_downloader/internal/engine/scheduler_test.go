@@ -1,4 +1,4 @@
-// 纯逻辑单测：区间均分与对账扣减。
+// 纯逻辑单测：区间切分与 ECT 竞标上限。
 // 从 src/tests/server/mitm/download_*.rs 逐条搬运（口径一致）。
 package engine
 
@@ -72,31 +72,6 @@ func TestPlanWithHeadCoversPrefix(t *testing.T) {
 	if !spansEq(got, []cache.Span{{Start: 0, End: 500}, {Start: 500, End: 750}, {Start: 750, End: 1000}}) {
 		t.Fatalf("首片应盖住 250B 探路量: %+v", got)
 	}
-}
-
-// splitSpan：每片 ≤ max 且总量守恒。
-func TestSplitSpanCapsPieceSize(t *testing.T) {
-	got := splitSpan(cache.Span{Start: 0, End: 10_000_000}, 1_000_000)
-	var covered uint64
-	for i, s := range got {
-		if s.End-s.Start > 1_000_000 {
-			t.Fatalf("片 %d 超上限: %+v", i, s)
-		}
-		if i > 0 && s.Start != got[i-1].End {
-			t.Fatalf("片不连续: %+v", got[i-1:i+1])
-		}
-		covered += s.End - s.Start
-	}
-	if covered != 10_000_000 || got[0].Start != 0 || got[len(got)-1].End != 10_000_000 {
-		t.Fatalf("总量守恒失败: %d", covered)
-	}
-}
-
-func abs(f float64) float64 {
-	if f < 0 {
-		return -f
-	}
-	return f
 }
 
 // 新建通道扩容资格：同源停滞/冷启动禁扩容，无同源通道给中性兜底，健康时借用最优 trace。

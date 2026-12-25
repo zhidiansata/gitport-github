@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"go_downloader/internal/cache"
 	"go_downloader/internal/status"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ func TestLiveEngine(t *testing.T) {
 	mirrors, accel := []Mirror{{URL: "https://gh-proxy.org", On: true}}, 32
 	url := "https://raw.githubusercontent.com/octocat/Hello-World/master/README?token=1"
 	sources := collectSources(url, mirrors)
-	cs := &cancelState{}
+	cs := &cancelState{requeue: make(chan cache.Span, 4096)}
 	cs.aliveWorkers.Store(int64(len(sources)))
 	probe := &probeState{}
 	bell := make(chan struct{}, 1)

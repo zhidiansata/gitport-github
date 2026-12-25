@@ -1,5 +1,5 @@
-// 主流程 run：事件驱动循环——探路/切片/派发器/加速器/对账/收尾。
-// 机器人只经消息被中转；派发器、加速器、对账只在这里。对齐 src/server/mitm/download/mod.rs。
+// 主流程 run：事件驱动循环——探路/切片/派发器/加速器/直交回队/收尾。
+// 机器人只经消息被中转；派发器、加速器、直交回队只在这里。
 package engine
 
 import (
@@ -46,7 +46,7 @@ func New(url, saveDir, exeDir string, accel int, mirrors []Mirror, agg *status.A
 	if accel <= 0 {
 		accel = defaultMaxStreams
 	}
-	cs := &cancelState{}
+	cs := &cancelState{requeue: make(chan cache.Span, 4096)}
 	cs.aliveWorkers.Store(int64(len(sources)))
 	probe := &probeState{}
 	bell := make(chan struct{}, 1)
@@ -122,19 +122,29 @@ func (e *Engine) askRobots() []*RobotReport {
 	return out
 }
 
-// removeTransit：片已从在途转交机器人接管，不再占在途名单（缺口由机器人 Spans 与对账管）。
-func (e *Engine) removeTransit(sp cache.Span) {
-	for i, s := range e.dsp.inTransit {
-		if s == sp {
-			e.dsp.inTransit = append(e.dsp.inTransit[:i], e.dsp.inTransit[i+1:]...)
-			return
+// takeRequeue：取走机器人直交回来的未完成区间（不进 pending，由调用方派发或回队）。
+func (e *Engine) takeRequeue() []cache.Span {
+	var out []cache.Span
+	for {
+		select {
+		case sp := <-e.cs.requeue:
+			out = append(out, sp)
+		default:
+			return out
 		}
 	}
 }
 
-// requeue：片从在途摘掉、塞回队首（派发失败/无人接单共用）。
+// drainRequeue：把直交回来的区间收进待派队列（绝对位置写幂等，重叠无害）。
+func (e *Engine) drainRequeue() {
+	if out := e.takeRequeue(); len(out) > 0 {
+		e.dsp.pending = append(e.dsp.pending, out...)
+		e.bellNotify()
+	}
+}
+
+// requeue：片塞回队首（派发失败/无人接单共用）。
 func (e *Engine) requeue(sp cache.Span) {
-	e.removeTransit(sp)
 	e.dsp.pending = append([]cache.Span{sp}, e.dsp.pending...)
 }
 
@@ -242,15 +252,15 @@ func pickDispatchTarget(reports []*RobotReport, now time.Time, piece uint64, max
 }
 
 // dispatchFree：待派队列按流经验分布 ECT 竞标派给预计最早完工的流。
-func (e *Engine) dispatchFree() bool {
+// sim/simNew 在同一拍的连续派发中累计，防止快照滞后导致一轮绕过在途流上限。
+func (e *Engine) dispatchFree(sim map[uint64]uint64, simNew map[int]int) bool {
 	if e.cs.cancel.Load() || e.cs.streaming.Load() || len(e.dsp.pending) == 0 {
 		return false
 	}
 	sp := e.dsp.pending[0]
 	e.dsp.pending = e.dsp.pending[1:]
-	e.dsp.inTransit = append(e.dsp.inTransit, sp)
 	piece := sp.End - sp.Start
-	best := pickDispatchTarget(e.askRobots(), time.Now(), piece, e.accelThreads, nil, nil)
+	best := pickDispatchTarget(e.askRobots(), time.Now(), piece, e.accelThreads, sim, simNew)
 	if best == nil {
 		e.requeue(sp) // 没人能接：原样塞回队首，等下一轮
 		return false
@@ -267,41 +277,16 @@ func (e *Engine) dispatchFree() bool {
 	}
 	select {
 	case e.robots[best.robot].msgs <- msgDispatch{sp: sp, target: target}:
-		e.removeTransit(sp) // 机器人已接管，在途名单不再占它
+		if best.newChan {
+			simNew[best.robot]++
+		} else {
+			sim[best.chanID] += piece
+		}
 		return true
 	default:
 		e.requeue(sp)
 		return false
 	}
-}
-
-// 这是唯一的"回队"途径：通道退场/被切/来源下架都不交片，这里补。
-func (e *Engine) sweepGaps(reports []*RobotReport) int {
-	gaps := cache.TheStore.Gaps()
-	if len(gaps) == 0 {
-		return 0
-	}
-	owned := make([]cache.Span, 0, len(e.dsp.pending)+len(e.dsp.inTransit))
-	owned = append(owned, e.dsp.pending...)
-	owned = append(owned, e.dsp.inTransit...)
-	for _, rep := range reports {
-		if rep == nil {
-			continue
-		}
-		for _, c := range rep.Chans {
-			owned = append(owned, c.Spans...)
-		}
-	}
-	var pieces []cache.Span
-	for _, g := range unowned(gaps, owned) {
-		pieces = append(pieces, splitSpan(g, sweepPiece)...)
-	}
-	if len(pieces) == 0 {
-		return 0
-	}
-	e.dsp.pending = append(e.dsp.pending, pieces...)
-	e.bellNotify()
-	return len(pieces)
 }
 
 // accelerator：周期性全局再平衡（每 1s）——按各通道轨迹投影的预计完工时刻对比，
@@ -320,8 +305,13 @@ func (e *Engine) accelerator(nMax int) {
 	}
 	var plans []cutPlan
 	fastest := float64(1 << 62)
-	// 先找全场最快通道的预计在途完工时刻。
-	for _, rep := range reports {
+	type chanKey struct {
+		robot int
+		id    uint64
+	}
+	var fastestChan chanKey
+	// 先找全场最快通道的预计在途完工时刻（最快流不参与切尾，保证总有流跑到终点）。
+	for i, rep := range reports {
 		if rep == nil || rep.Dying || !rep.Ready {
 			continue
 		}
@@ -334,6 +324,7 @@ func (e *Engine) accelerator(nMax int) {
 			}
 			if ms, ok := c.Trace.projectMS(c.InFlight, now); ok && ms < fastest {
 				fastest = ms
+				fastestChan = chanKey{i, c.ID}
 			}
 		}
 	}
@@ -349,8 +340,12 @@ func (e *Engine) accelerator(nMax int) {
 			covered := cache.TheStore.CoveredRunEnd(start)
 			stalled := c.Trace.silence(now) > c.Trace.dynamicStallBudget(frameStall)
 			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
+			isFastest := fastestChan == (chanKey{i, c.ID})
 			if !stalled && ok {
-				// 健康通道：比全场最快晚超 2s 才切尾
+				// 健康通道：新流先跑满最小存活期、最快流不切、比最快晚超 2s 才切尾
+				if now.Sub(c.StartedAt) < minStreamAge || isFastest {
+					continue
+				}
 				if remainMS <= cutOverMS || fastest > remainMS || remainMS-fastest < cutOverMS {
 					continue
 				}
@@ -364,8 +359,8 @@ func (e *Engine) accelerator(nMax int) {
 				}
 			} else {
 				keep, kok := c.Trace.capacityIn(keepMS, now)
-				if !kok || keep == 0 {
-					continue
+				if !kok || keep < minKeepBytes {
+					continue // 留量太小不切，杜绝每秒 1 字节空转
 				}
 				newEnd = covered + keep
 				minCut, _ := c.Trace.capacityIn(cutMinMS, now)
@@ -382,27 +377,29 @@ func (e *Engine) accelerator(nMax int) {
 	if len(plans) == 0 {
 		return
 	}
-	// 统一执行切尾，并行收确认回执（尾段起点按已落盘位置校准）。
-	waits := make([]chan []cache.Span, 0, len(plans))
+	// 统一执行切尾：机器人缩本流终点并把尾段直交回队，ack 仅用于当轮同步重派。
+	acks := make([]chan struct{}, 0, len(plans))
 	for _, p := range plans {
-		reply := make(chan []cache.Span, 1)
+		ack := make(chan struct{})
 		select {
 		case e.robots[p.robot].msgs <- msgCutTail{
-			chanID: p.chanID, start: p.start, newEnd: p.newEnd, reply: reply,
+			chanID: p.chanID, start: p.start, newEnd: p.newEnd, ack: ack,
 		}:
-			waits = append(waits, reply)
+			acks = append(acks, ack)
 		default:
 		}
 	}
-	var tails []cache.Span
-	for _, rx := range waits {
+	deadline := time.NewTimer(askTimeout)
+	for _, ack := range acks {
 		select {
-		case t := <-rx:
-			tails = append(tails, t...)
-		case <-time.After(askTimeout):
-			// 回执超时的尾段不进重派——悬空部分由对账兜底。
+		case <-ack:
+		case <-deadline.C:
+			goto collected
 		}
 	}
+collected:
+	deadline.Stop()
+	tails := e.takeRequeue() // 未及时处理的尾段仍会由机器人直交，主流程下拍收走，不丢
 	if len(tails) == 0 {
 		return
 	}
@@ -526,7 +523,7 @@ func (e *Engine) Run() error {
 	return e.mainLoop()
 }
 
-// mainLoop：主循环（切片/派发/对账/收尾判定）。
+// mainLoop：主循环（切片/派发/直交回队/收尾判定）。
 func (e *Engine) mainLoop() error {
 	// 清旧残留：新任务清掉上一任务的落盘状态；任务退出封存并删整个临时文件夹。
 	cache.TheStore.Begin(filepath.Join(e.exeDir, ".cache", "tmp"))
@@ -551,7 +548,6 @@ func (e *Engine) mainLoop() error {
 	defer ticker.Stop()
 	lastDone := uint64(0)
 	lastProgressAt := time.Now()
-	lastSweep := time.Now()
 	lastAccel := e.startedAt
 	for {
 		select {
@@ -594,8 +590,12 @@ func (e *Engine) mainLoop() error {
 					}
 				}
 			}
-			// 派发器：连续派到没得派。
-			for e.dispatchFree() {
+			// 直交回队 + 派发器：本拍内累计拟开流数，严格卡在途上限。
+			e.drainRequeue()
+
+			sim := map[uint64]uint64{}
+			simNew := map[int]int{}
+			for e.dispatchFree(sim, simNew) {
 			}
 		}
 		reports := e.askRobots()
@@ -625,7 +625,7 @@ func (e *Engine) mainLoop() error {
 			e.agg.UpsertSource(rep.PanelKey, rep.Label, "", rep.Done, want, 0, chans)
 		}
 
-		// 加速器（周期性）：起跑 3 秒后每 2.5s 再平衡一次。
+		// 加速器（周期性）：起跑 3 秒后每 1s 再平衡一次。
 		if !streaming && time.Since(e.startedAt) >= accelTrigger && time.Since(lastAccel) >= accelInterval {
 			lastAccel = time.Now()
 			e.accelerator(e.accelThreads)
@@ -643,13 +643,6 @@ func (e *Engine) mainLoop() error {
 		} else if e.dsp.spansReady && total > 0 {
 			if cache.TheStore.IsComplete() {
 				break
-			}
-			orphan := e.cs.orphanFlag.Swap(false)
-			if orphan || time.Since(lastSweep) >= sweepEvery {
-				lastSweep = time.Now()
-				if n := e.sweepGaps(reports); n > 0 {
-					e.agg.Event("对账", fmt.Sprintf("%d 片没人负责, 已塞回待派队列", n))
-				}
 			}
 		}
 		done := status.DoneBytes.Load()
