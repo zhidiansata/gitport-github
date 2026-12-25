@@ -1,6 +1,8 @@
 // godl：独立多来源下载 CLI（Go 版 gitport 下载器）。
+// 浏览器下载经主程序 --proxy-request <host> <path_and_query> 转交，本侧拼 URL；
 // 走主程序 7820 的 DLT1 裸 TCP 隧道（选 IP/竞速全在主程序侧），隧道上跑 utls TLS(ALPN h2) + h2；
 // 只读 settings.json（镜像源 + 加速片数 + 默认下载目录），镜像带 SNI、GitHub 全系无 SNI；
+// 总进度写 .cache/godl_status.json 给主程序 WebUI，明细日志写 .cache/godl.log；
 // 多通道分段并发：探路 → 切片 → ECT 派发 → 加速器切尾 → 对账 → 绝对位置落盘 → 收尾。
 package main
 
@@ -35,7 +37,7 @@ type appSettings struct {
 	DownloadPath string `json:"downloadPath"`
 }
 
-// loadSettings：读 settings.json（镜像 + 加速片数 + 默认下载目录）；文件缺失 = 无镜像、加速 32、无默认目录。
+// loadSettings：读 settings.json（镜像 + 加速片数 + 默认下载目录）；缺省 = 无镜像、加速 32、无默认目录。
 func loadSettings(path string) ([]workerMirrorT, int, string) {
 	var mirrors []workerMirrorT
 	accel := 32
@@ -67,6 +69,31 @@ func exeDir() string {
 		return "."
 	}
 	return filepath.Dir(ex)
+}
+
+// dlStatus：给主程序 WebUI 的一行总进度快照。
+type dlStatus struct {
+	Done     uint64 `json:"done"`
+	Total    uint64 `json:"total"`
+	SpeedBps uint64 `json:"speed"`
+	Stage    string `json:"stage"`
+	Error    string `json:"error,omitempty"`
+	Finished bool   `json:"finished"`
+	Updated  int64  `json:"updated"`
+}
+
+// writeStatus：原子替换状态文件（WebUI 读到的一定是完整一帧）。
+func writeStatus(path string, st dlStatus) {
+	st.Updated = time.Now().UnixMilli()
+	b, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 // reorderArgs：把 flag 类参数提到位置参数前面——URL 放首位是主用法，
@@ -102,24 +129,36 @@ func reorderArgs(argv []string) []string {
 
 func main() {
 	var outDir, settingsPath, uiMode, logPath, proxyAddr string
-	var hold bool
+	var proxyReq bool
 	flag.StringVar(&outDir, "out", "", "保存目录（默认 settings.json 的 downloadPath，空则当前目录）")
 	flag.StringVar(&settingsPath, "settings", "", "settings.json 路径（默认 exe 同目录）")
 	flag.StringVar(&proxyAddr, "proxy", "127.0.0.1:7820", "主程序下载通道服务地址（DLT1）")
-	flag.StringVar(&uiMode, "ui", "auto", "界面模式: auto|tui|plain|json")
-	flag.StringVar(&logPath, "log", "", "全量事件日志文件（追加）")
-	flag.BoolVar(&hold, "hold", false, "结束后停留等按键（GUI 拉起时用）")
+	flag.StringVar(&uiMode, "ui", "plain", "输出模式: plain|json")
+	flag.StringVar(&logPath, "log", "", "全量事件日志文件（默认 exe 同目录 .cache/godl.log，追加）")
+	flag.BoolVar(&proxyReq, "proxy-request", false, "代理转交模式：位置参数为 <host> <path_and_query>，由本侧拼 URL")
 	os.Args = append([]string{os.Args[0]}, reorderArgs(os.Args[1:])...)
 	flag.Parse()
-	url := flag.Arg(0)
+	var url string
+	if proxyReq {
+		if flag.NArg() != 2 || flag.Arg(0) == "" {
+			fmt.Fprintln(os.Stderr, "代理转交模式用法: godl --proxy-request <host> <path_and_query>")
+			os.Exit(2)
+		}
+		pq := flag.Arg(1)
+		if pq != "" && !strings.HasPrefix(pq, "/") {
+			pq = "/" + pq
+		}
+		url = "https://" + flag.Arg(0) + pq
+	} else {
+		url = flag.Arg(0)
+	}
 	if url == "" {
-		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--proxy 主程序通道地址] [--settings 路径] [--ui auto|tui|plain|json] [--log 文件] [--hold]")
+		fmt.Fprintln(os.Stderr, "用法: godl <URL> [--out 目录] [--proxy 主程序通道地址] [--settings 路径] [--ui plain|json] [--log 文件]")
 		os.Exit(2)
 	}
 	if settingsPath == "" {
 		settingsPath = filepath.Join(exeDir(), "settings.json")
 	}
-
 	mirrors, accel, defaultOut := loadSettings(settingsPath)
 	if outDir == "" {
 		outDir = defaultOut
@@ -128,12 +167,17 @@ func main() {
 		outDir = "."
 	}
 
+	cacheDir := filepath.Join(exeDir(), ".cache")
+	_ = os.MkdirAll(cacheDir, 0o755)
+	statusPath := filepath.Join(cacheDir, "godl_status.json")
+	if logPath == "" {
+		logPath = filepath.Join(cacheDir, "godl.log")
+	}
+
 	agg := NewAgg()
-	if logPath != "" {
-		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-			defer f.Close()
-			agg.SetFileLog(func(text string) { fmt.Fprintln(f, text) })
-		}
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		defer f.Close()
+		agg.SetFileLog(func(text string) { fmt.Fprintln(f, text) })
 	}
 
 	// 来源收集：镜像 + 直连（带 token 只走直连）。
@@ -165,40 +209,57 @@ func main() {
 		cancelFn()
 	}()
 
-	// 界面模式（auto = 终端支持 TUI 用 TUI，否则 plain）。
-	mode := uiMode
-	if mode == "auto" {
-		mode = "tui"
-	}
+	// 总进度快照：每 250ms 写一次，结束后写终态再退出。
+	statusStop := make(chan struct{})
+	statusDone := make(chan struct{})
+	go func() {
+		defer close(statusDone)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			s := agg.Snapshot()
+			writeStatus(statusPath, dlStatus{
+				Done: totalDone.Load(), Total: s.Total, SpeedBps: s.SpeedBps,
+				Stage: s.Stage, Error: s.Err, Finished: s.Finished,
+			})
+			if s.Finished {
+				return
+			}
+			select {
+			case <-statusStop:
+				s = agg.Snapshot()
+				writeStatus(statusPath, dlStatus{
+					Done: totalDone.Load(), Total: s.Total, SpeedBps: s.SpeedBps,
+					Stage: s.Stage, Error: s.Err, Finished: s.Finished,
+				})
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
 	var coreDone = make(chan error, 1)
 	go func() {
 		err := eng.run()
 		if err != nil {
-			agg.Finish(err.Error()) // 核心失败定局：界面（TUI/plain/json）据此收场
+			agg.Finish(err.Error()) // 核心失败定局：输出模式据此收场
 		}
 		coreDone <- err
 	}()
 
+	mode := uiMode
+	if mode == "auto" || mode == "tui" {
+		mode = "plain"
+	}
 	var result error
 	switch mode {
-	case "plain":
-		result = runPlain(agg, coreDone, cancelFn)
 	case "json":
-		result = runJSON(agg, coreDone, cancelFn)
-	default: // tui
-		runTUI(agg, cancelFn, hold)
-		// 界面退出后：若任务没完（用户 q 出来）则取消并等核心收尾。
-		select {
-		case result = <-coreDone:
-		default:
-			cancelFn()
-			select {
-			case result = <-coreDone:
-			case <-time.After(10 * time.Second):
-				result = fmt.Errorf("核心收尾超时（已发取消）")
-			}
-		}
+		result = runJSON(agg, coreDone)
+	default:
+		result = runPlain(agg, coreDone)
 	}
+	close(statusStop)
+	<-statusDone
 
 	// 汇总与退出码。
 	snap := agg.Snapshot()

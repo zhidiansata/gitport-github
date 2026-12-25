@@ -1,3 +1,13 @@
+/// 保存目录清洗：统一反斜杠、折叠连续分隔符、去尾（根除外）；UNC 开头保留。
+#[test]
+fn normalize_dir_collapses_separators() {
+    assert_eq!(normalize_dir("D:////下载////Programs"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:/下载/Programs/"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:\\"), "D:\\");
+    assert_eq!(normalize_dir("\\\\server\\share\\"), "\\\\server\\share");
+    assert_eq!(normalize_dir("  "), "");
+}
+
 /// 旧档 parse 往返不得丢 workerMirrors 与其余字段。
 #[test]
 fn parse_keeps_mirrors() {

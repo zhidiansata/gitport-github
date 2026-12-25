@@ -16,6 +16,7 @@ let S = { running: false, mitm: false, port: 7810 };
 const titles = {
   overview: '概览',
   logs:     '日志',
+  download: '下载',
   mirrors:  '镜像',
   settings: '设置',
 };
@@ -43,6 +44,7 @@ async function copyText(t) {
 
 /* hash 路由 */
 function route() {
+  if ((location.hash || '#overview') === '#download') { refreshSettings(); refreshDownload(); }
   if ((location.hash || '#overview') === '#mirrors') refreshSettings();
   const view = (location.hash || '#overview').slice(1);
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
@@ -194,6 +196,7 @@ function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
+  $('dlPath').value = s.downloadPath || '';
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -214,6 +217,73 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
+$('dlPathSave').onclick = async () => {
+  const path = $('dlPath').value.trim();
+  try {
+    const r = await postJSON('/api/settings/downloadPath', {path});
+    if (!r.ok) alert('保存失败: ' + (r.error || ''));
+    else { toast('已保存下载目录'); refreshSettings(); }
+  } catch (e) { alert('保存失败: ' + e); }
+};
+$('dlPick').onclick = async () => {
+  const msg = $('dlMsg');
+  msg.textContent = '选择中…';
+  try {
+    const r = await postJSON('/api/download/pick-folder', {});
+    if (r.ok && r.path) { $('dlPath').value = r.path; msg.textContent = ''; }
+    else if (r.canceled) msg.textContent = '';
+    else msg.textContent = '选择失败';
+  } catch (e) { msg.textContent = '选择失败: ' + e; }
+};
+$('dlOpen').onclick = async () => {
+  const msg = $('dlMsg');
+  const path = $('dlPath').value.trim();
+  if (!path) { msg.textContent = '请先填写保存文件夹'; return; }
+  try {
+    const r = await postJSON('/api/download/open-folder', {path});
+    if (!r.ok) msg.textContent = r.error || '打开失败';
+    else msg.textContent = '';
+  } catch (e) { msg.textContent = '打开失败: ' + e; }
+};
+$('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
+function fmtBytes(n) {
+  if (n < 1024) return n + 'B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + 'KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + 'MB';
+  return (n / 1073741824).toFixed(2) + 'GB';
+}
+let dlTimer = null;
+async function refreshDownload() {
+  let s;
+  try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
+  const box = $('dlProgress');
+  if (!s || !s.stage) {
+    if (box) box.style.display = 'none';
+    clearInterval(dlTimer); dlTimer = null;
+    return;
+  }
+  if (box) box.style.display = 'block';
+  const pct = s.total > 0 ? Math.min(100, s.done / s.total * 100) : 0;
+  $('dlBar').style.width = pct + '%';
+  $('dlPercent').textContent = pct.toFixed(1) + '%';
+  const spd = s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '';
+  const err = s.error ? ' · ' + s.error : '';
+  $('dlDetail').textContent = (s.stage || '') + ' · ' + fmtBytes(s.done || 0)
+    + ' / ' + (s.total ? fmtBytes(s.total) : '未知') + spd + err;
+  if (s.finished) { clearInterval(dlTimer); dlTimer = null; }
+  else if (!dlTimer) { dlTimer = setInterval(refreshDownload, 250); }
+}
+$('dlStart').onclick = async () => {
+  const url = $('dlUrl').value.trim();
+  const msg = $('dlMsg');
+  if (!url) { msg.textContent = '请填写下载 URL'; return; }
+  msg.textContent = '启动中…';
+  try {
+    const r = await postJSON('/api/download', {url});
+    msg.textContent = r.ok ? '已交给 godl' : ('失败: ' + (r.error || ''));
+    if (r.ok) refreshDownload();
+  } catch (e) { msg.textContent = '请求失败: ' + e; }
+};
 
 /* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */
 let MIRRORS = [];

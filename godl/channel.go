@@ -711,6 +711,7 @@ func streamToFile(p chanParams, spanCtx context.Context, body io.ReadCloser, hea
 		cleanup(false)
 		return streamOutcome{0, fmt.Errorf("写首片失败: %v", err)}
 	}
+	totalDone.Store(written) // 首帧即记账：流式整包可能全在首帧里，后续循环 never 进
 	for {
 		if p.env.cs.cancel.Load() {
 			cleanup(false)

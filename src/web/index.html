@@ -57,6 +57,7 @@
       <a href="#overview" class="item" data-view="overview"><span>概</span><span>览</span></a>
       <a href="#logs"     class="item" data-view="logs"><span>日</span><span>志</span></a>
       <div class="nav-group">控制</div>
+      <a href="#download" class="item" data-view="download"><span>下</span><span>载</span></a>
       <a href="#mirrors"  class="item" data-view="mirrors"><span>镜</span><span>像</span></a>
       <a href="#settings" class="item" data-view="settings"><span>设</span><span>置</span></a>
     </nav>
@@ -100,6 +101,35 @@
           </div>
         </div>
 
+      </section>
+
+      <!-- 下载 -->
+      <section id="view-download" class="view">
+        <div class="panel">
+          <h2>下载文件</h2>
+          <div class="field">
+            <label for="dlUrl">下载 URL</label>
+            <div class="url-wrap">
+              <input id="dlUrl" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
+              <button class="url-clear" id="dlUrlClear" type="button" title="清空" aria-label="清空 URL">&times;</button>
+            </div>
+          </div>
+          <div class="dl-row">
+            <label for="dlPath" class="dl-label">保存到</label>
+            <input id="dlPath" class="text-input dl-dir" type="text" autocomplete="off" spellcheck="false" placeholder="D:\下载" />
+            <button class="btn" id="dlPick" type="button">选择</button>
+            <button class="btn" id="dlOpen" type="button">打开</button>
+            <button class="btn" id="dlPathSave" type="button">保存目录</button>
+          </div>
+          <div class="dl-start-row">
+            <button class="btn primary" id="dlStart">开始下载</button>
+            <span id="dlMsg" class="hint"></span>
+          </div>
+          <div id="dlProgress" style="margin-top:20px; display:none">
+            <div class="addr-row"><div class="bar"><div class="bar-fill" id="dlBar"></div></div><span id="dlPercent" class="meta">0%</span></div>
+            <div class="meta" id="dlDetail" style="margin-top:8px"></div>
+          </div>
+        </div>
       </section>
 
       <!-- 自定义镜像 -->

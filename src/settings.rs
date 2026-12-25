@@ -163,13 +163,40 @@ pub fn download_path() -> String {
     state().download_path.clone()
 }
 
+/// 保存下载目录（设置页手填后调用），入口先经 normalize_dir 清洗。
+pub fn set_download_path(p: String) -> Result<(), String> {
+    save_with_rollback(
+        || state().download_path.clone(),
+        |v| state().download_path = v,
+        normalize_dir(&p),
+    )
+}
+
+/// 目录串清洗：Windows 显示与落盘统一一道工序；`D:////a//b\` → `D:\a\b`。
+fn normalize_dir(p: &str) -> String {
+    let p = p.trim();
+    if p.is_empty() {
+        return String::new();
+    }
+    let unified = p.replace('/', "\\");
+    let mut out = String::with_capacity(unified.len());
+    for c in unified.chars() {
+        // 连续分隔符折叠成一个；开头两个反斜杠放行（UNC \\server）。
+        if c == '\\' && out.ends_with('\\') && out.len() > 1 {
+            continue;
+        }
+        out.push(c);
+    }
+    // 去尾分隔符；`C:\` 这类根除外。
+    if out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
 /// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
 pub fn download_popup() -> bool {
     state().download_popup
-}
-
-pub fn set_download_popup(on: bool) -> Result<(), String> {
-    save_with_rollback(|| state().download_popup, |v| state().download_popup = v, on)
 }
 
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。

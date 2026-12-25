@@ -7,6 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -93,12 +94,24 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_close_to_tray),
         )
         .route(
-            "/api/settings/downloadPopup",
-            axum::routing::post(api_download_popup),
-        )
-        .route(
             "/api/settings/downloadDoneHide",
             axum::routing::post(api_download_done_hide),
+        )
+        .route(
+            "/api/settings/downloadPath",
+            axum::routing::post(api_download_path),
+        )
+        .route(
+            "/api/download",
+            axum::routing::post(api_download_start).get(api_download_status),
+        )
+        .route(
+            "/api/download/pick-folder",
+            axum::routing::post(api_pick_folder),
+        )
+        .route(
+            "/api/download/open-folder",
+            axum::routing::post(api_open_folder),
         )
         .route(
             "/api/settings/workerMirrors",
@@ -422,6 +435,68 @@ async fn api_settings() -> Response {
 }
 
 /// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）；选完立即落盘记住，不必等点“开始下载”。
+async fn api_pick_folder() -> Response {
+    let picked = tokio::task::spawn_blocking(pick_folder_blocking)
+        .await
+        .ok()
+        .flatten();
+    match picked {
+        Some(path) => match settings::set_download_path(path.clone()) {
+            Ok(()) => write_json(&serde_json::json!({"ok": true, "path": path})),
+            Err(e) => err_json(e),
+        },
+        None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenFolderBody {
+    path: String,
+}
+
+/// 用资源管理器打开保存文件夹。路径不存在直接报错，不替用户建目录。
+async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
+    let path = body.path.trim().to_string();
+    if path.is_empty() {
+        return err_json("请先填写保存文件夹");
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return err_json(format!("文件夹不存在: {path}"));
+    }
+    match std::process::Command::new("explorer").arg(&path).spawn() {
+        Ok(_) => ok_json(),
+        Err(e) => err_json(format!("打开失败: {e}")),
+    }
+}
+
+/// Windows 11 现代“选择文件夹”对话框（IFileOpenDialog + 只选文件夹）；取消返回 None。
+fn pick_folder_blocking() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<String> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            dlg.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?;
+            dlg.SetTitle(w!("选择下载保存文件夹"))?;
+            dlg.Show(Some(HWND::default()))?;
+            let item = dlg.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            Ok(String::from_utf16_lossy(name.as_wide()))
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked.ok()
+    }
+}
+
 async fn api_show() -> Response {
     // 界面已死的旧实例让位：回 ok:false 自退，新实例等锁接管。
     if crate::desktop::ui_dead() {
@@ -450,13 +525,80 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_close_to_tray(body.on))
 }
 
-async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
-    on_flag_response(settings::set_download_popup(body.on))
-}
-
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
+}
+
+/// 设置页改默认下载目录（godl CLI 转交时读 settings.json 的 downloadPath）。
+#[derive(Deserialize)]
+struct DownloadPathBody {
+    path: String,
+}
+
+async fn api_download_path(axum::Json(body): axum::Json<DownloadPathBody>) -> Response {
+    match settings::set_download_path(body.path) {
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
+    }
+}
+
+/// 下载页手输 URL：原样交给 godl CLI（不拼 URL、不传目录，CLI 自读 settings.downloadPath）。
+#[derive(Deserialize)]
+struct DownloadStartBody {
+    url: String,
+}
+
+async fn api_download_start(axum::Json(body): axum::Json<DownloadStartBody>) -> Response {
+    let url = body.url.trim();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return err_json("URL 须以 http(s):// 开头");
+    }
+    let cli = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("godl.exe")))
+    {
+        Some(p) if p.is_file() => p,
+        _ => return err_json("找不到 godl.exe, 请确认与主程序同目录"),
+    };
+    match std::process::Command::new(cli)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW：后台下载不弹黑框
+        .arg(url)
+        .spawn()
+    {
+        Ok(_) => ok_json(),
+        Err(e) => err_json(format!("拉起下载 CLI 失败: {e}")),
+    }
+}
+
+/// 读 CLI 写的一行总进度快照（.cache/godl_status.json）；文件缺失或终态超过 15s = 空闲。
+async fn api_download_status(State(st): State<Arc<App>>) -> Response {
+    let path = std::path::Path::new(&st.dir)
+        .join(".cache")
+        .join("godl_status.json");
+    let raw = match std::fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(_) => return write_json(&serde_json::json!({"running": false})),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return write_json(&serde_json::json!({"running": false})),
+    };
+    let stale = v
+        .get("updated")
+        .and_then(|u| u.as_i64())
+        .map(|u| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            now - u > 15_000
+        })
+        .unwrap_or(false);
+    if stale && v.get("finished").and_then(|f| f.as_bool()).unwrap_or(false) {
+        return write_json(&serde_json::json!({"running": false}));
+    }
+    write_json(&v)
 }
 
 async fn api_github_pac(
