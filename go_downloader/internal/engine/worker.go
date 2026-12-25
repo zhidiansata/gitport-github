@@ -13,13 +13,6 @@ import (
 	"time"
 )
 
-// 来源速度的计时窗口。
-const (
-	speedWindow  = 2 * time.Second
-	speedMinSpan = 250 * time.Millisecond
-	ownRateMin   = 1 * time.Second // 通道自身速率最短采信时长
-)
-
 // ChanState：通道状态。
 type ChanState int
 
@@ -51,6 +44,8 @@ type ChanStat struct {
 	PieceAt    time.Time // 本片首字节到达时刻
 	HasPiece   bool
 	PieceBytes uint64        // 本片已写字节
+	Trace      *trace        // 本通道终身轨迹
+	Cooldown   time.Time     // 切尾后短暂不接新片
 	CurEnd     *atomic.Int64 // 通道自持终点（切尾命令直改，帧循环每帧读）
 	Alive      *atomic.Bool  // 存活旗（旗倒自毁）
 }
@@ -62,8 +57,9 @@ type ChanReport struct {
 	InFlight uint64
 	Spans    []cache.Span
 	Want     uint64
-	// OwnRate：这条通道在本片上的实际速率 B/ms（不足 1s 采信期 = nil）。
-	OwnRate *float64
+	// Trace：这条通道的终身轨迹（形态分段与投影）。
+	Trace    *trace
+	Cooldown time.Time
 }
 
 // RobotReport：机器人回执（被问时现查现回）。
@@ -74,7 +70,6 @@ type RobotReport struct {
 	Done     uint64
 	T1ms     int64
 	T2ms     int64
-	Speed    float64 // 来源级 B/ms
 	Cooling  bool
 	Chans    []ChanReport
 }
@@ -133,83 +128,27 @@ func urlEscape(s string) string {
 
 // robotState：机器人私有状态。
 type robotState struct {
-	label       string
-	panelKey    string
-	done        uint64
-	dying       bool
-	t1ms        int64
-	t2ms        int64
-	speed       float64    // B/ms
-	recent      []recentAt // (时刻, 字节) 计时窗口
-	firstDataAt time.Time
-	hasFirst    bool
-	runAt       time.Time
-	hasRun      bool
-	coolUntil   time.Time
-	cooling     bool
-	chans       []*ChanStat
+	label     string
+	panelKey  string
+	done      uint64
+	dying     bool
+	t1ms      int64
+	t2ms      int64
+	runAt     time.Time
+	hasRun    bool
+	coolUntil time.Time
+	cooling   bool
+	chans     []*ChanStat
 }
 
-type recentAt struct {
-	at time.Time
-	n  uint64
-}
-
-// noteData：到货记账（本来源任一通道写一帧记一笔）。
+// noteData：到货记账。
 func (s *robotState) noteData(n uint64) {
-	now := time.Now()
-	if !s.hasFirst {
-		s.firstDataAt, s.hasFirst = now, true
-	}
-	s.recent = append(s.recent, recentAt{now, n})
 	s.done += n
-	keep := speedWindow + time.Second
-	cut := 0
-	for cut < len(s.recent) && now.Sub(s.recent[cut].at) > keep {
-		cut++
-	}
-	if cut > 0 {
-		s.recent = append(s.recent[:0], s.recent[cut:]...)
-	}
-}
-
-// liveSpeed：来源级现速 (B/ms)：最近窗口到货字节 ÷ 跨度；跨度不足 250ms 记 0。
-func (s *robotState) liveSpeed(now time.Time) float64 {
-	if !s.hasFirst {
-		return 0
-	}
-	span := now.Sub(s.firstDataAt)
-	if span > speedWindow {
-		span = speedWindow
-	}
-	if span < speedMinSpan {
-		return 0
-	}
-	since := now.Add(-speedWindow)
-	var bytes uint64
-	for i := len(s.recent) - 1; i >= 0; i-- {
-		if s.recent[i].at.Before(since) {
-			break
-		}
-		bytes += s.recent[i].n
-	}
-	return float64(bytes) / (span.Seconds() * 1000)
 }
 
 // report：被问时现查快照。
 func (s *robotState) report() RobotReport {
 	now := time.Now()
-	busy := false
-	for _, c := range s.chans {
-		if c.State == chanBusy {
-			busy = true
-			break
-		}
-	}
-	speed := s.speed
-	if busy {
-		speed = s.liveSpeed(now)
-	}
 	rep := RobotReport{
 		Label:    s.label,
 		PanelKey: s.panelKey,
@@ -217,17 +156,11 @@ func (s *robotState) report() RobotReport {
 		Done:     s.done,
 		T1ms:     s.t1ms,
 		T2ms:     s.t2ms,
-		Speed:    speed,
 		Cooling:  s.cooling && now.Before(s.coolUntil),
 	}
 	for _, c := range s.chans {
-		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want}
-		if c.HasPiece {
-			if span := now.Sub(c.PieceAt); span >= ownRateMin {
-				r := float64(c.PieceBytes) / (span.Seconds() * 1000)
-				cr.OwnRate = &r
-			}
-		}
+		cr := ChanReport{ID: c.ID, State: c.State, InFlight: c.InFlight, Spans: append([]cache.Span(nil), c.Spans...), Want: c.Want, Cooldown: c.Cooldown}
+		cr.Trace = c.Trace
 		rep.Chans = append(rep.Chans, cr)
 	}
 	return rep
@@ -371,16 +304,17 @@ func spawnRobot(label0 string, kind sourceKind, saveDir string, cs *cancelState,
 	id := chanSeq.Add(1)
 	r.chan0, r.chan0Set = id, true
 	curEnd, alive := newChanAtoms()
+	tr := newTrace()
 	r.st.chans = append(r.st.chans, &ChanStat{
 		ID: id, State: chanDial, Spans: []cache.Span{{Start: 0, End: transport.ProbeLen}},
-		CurEnd: curEnd, Alive: alive,
+		CurEnd: curEnd, Alive: alive, Trace: tr,
 	})
 	h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
 	r.channels = append(r.channels, h)
 	env := *r.env
 	env.robotTx = r.msgs
 	go channelTask(chanParams{
-		id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive,
+		id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive, trace: tr,
 		env: &env, results: r.results, label: label0,
 	})
 	return r
@@ -549,9 +483,10 @@ func (r *robot) handleMsg(m robotMsg) bool {
 			} else {
 				length := m.sp.End - m.sp.Start
 				curEnd, alive := newChanAtoms()
+				tr := newTrace()
 				r.st.chans = append(r.st.chans, &ChanStat{
 					ID: id, State: chanDial, InFlight: length,
-					Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive,
+					Spans: []cache.Span{m.sp}, Want: length, CurEnd: curEnd, Alive: alive, Trace: tr,
 				})
 				h := chanHandle{id: id, jobs: make(chan spanJob, 16), open: true}
 				r.channels = append(r.channels, h)
@@ -559,7 +494,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 				env.robotTx = r.msgs
 				// 先建后给：只建空闲子任务（子任务自拨号），片等它报就绪（DialOK）再交付。
 				go channelTask(chanParams{
-					id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive,
+					id: id, baseURL: r.baseURL, jobs: h.jobs, curEnd: curEnd, alive: alive, trace: tr,
 					env: &env, results: r.results, label: r.st.label,
 				})
 				r.agg.Event("扩容", fmt.Sprintf("通道#%d %s 拨号中", id, r.st.label))
@@ -680,6 +615,7 @@ func (r *robot) handleMsg(m robotMsg) bool {
 				}
 			}
 			c.Spans = out
+			c.Cooldown = time.Now().Add(3 * time.Second) // 刚降速切尾：短暂不接新片
 		}
 		r.noteOrphan()
 	}
@@ -748,21 +684,17 @@ func (r *robot) handleTick() bool {
 		return false
 	}
 	now := time.Now()
-	busy := false
-	for _, c := range r.st.chans {
-		if c.State == chanBusy {
-			busy = true
-			break
+	// 起跑 3s 到点：有通道轨迹成形即对外说 ok（一次性日志）。
+	if !r.readyLogged && r.st.hasRun && now.Sub(r.st.runAt) >= 3*time.Second {
+		for _, c := range r.st.chans {
+			if c.Trace != nil {
+				if _, reliable := c.Trace.shape(now); reliable {
+					r.readyLogged = true
+					r.agg.Event("就绪", fmt.Sprintf("%s 起跑3s ok, 轨迹已成形", r.st.label))
+					break
+				}
+			}
 		}
-	}
-	live := r.st.liveSpeed(now)
-	if (busy && live > 0) || (r.st.speed == 0 && live > 0) {
-		r.st.speed = live
-	}
-	// 起跑 3s 到点：量到可信速度对外说 ok（一次性日志）。
-	if !r.readyLogged && live > 0 && r.st.hasRun && now.Sub(r.st.runAt) >= 3*time.Second {
-		r.readyLogged = true
-		r.agg.Event("就绪", fmt.Sprintf("%s 起跑3s ok, 来源速度 %.3f B/ms", r.st.label, live))
 	}
 	return true
 }

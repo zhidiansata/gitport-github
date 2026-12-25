@@ -1,11 +1,10 @@
-// 纯逻辑单测：区间均分、对账扣减、meter 斜率与折弯。
+// 纯逻辑单测：区间均分与对账扣减。
 // 从 src/tests/server/mitm/download_*.rs 逐条搬运（口径一致）。
 package engine
 
 import (
 	"go_downloader/internal/cache"
 	"testing"
-	"time"
 )
 
 func spansEq(a, b []cache.Span) bool {
@@ -132,63 +131,6 @@ func TestUnownedKeepsOnlyNobodyOwns(t *testing.T) {
 	want := []cache.Span{{Start: 0, End: 200}, {Start: 400, End: 600}, {Start: 700, End: 1000}}
 	if !spansEq(got, want) {
 		t.Fatalf("unowned 错: got %+v want %+v", got, want)
-	}
-}
-
-// meter.recentRate：窗口首尾累计相减 ÷ 跨度；样本不足不预测。
-func TestMeterRecentRateIsWindowSlope(t *testing.T) {
-	now := time.Now()
-	m := &meter{t0: now.Add(-2 * time.Second)}
-	m.samples = []sample{
-		{now.Add(-1500 * time.Millisecond), 0},
-		{now.Add(-1000 * time.Millisecond), 100},
-		{now.Add(-500 * time.Millisecond), 300},
-		{now, 500},
-	}
-	r := m.recentRate()
-	if r == nil || abs(*r-333.33) > 5 {
-		t.Fatalf("窗口斜率 ≈333 B/s: %v", r)
-	}
-	m2 := &meter{t0: now, samples: []sample{{now, 100}}}
-	if m2.recentRate() != nil {
-		t.Fatal("单样本不预测")
-	}
-}
-
-// meter.bent：前后半段斜率比 <0.5 = 折弯；匀速/加速/样本不足不弯。
-func TestMeterBentDetectsSlowdown(t *testing.T) {
-	mk := func(pts ...sample) *meter { return &meter{t0: pts[0].at, samples: pts} }
-	now := time.Now()
-	steady := mk(
-		sample{now.Add(-1500 * time.Millisecond), 0},
-		sample{now.Add(-1000 * time.Millisecond), 500},
-		sample{now.Add(-500 * time.Millisecond), 1000},
-		sample{now, 1500},
-	)
-	if steady.bent() {
-		t.Fatal("匀速线不弯")
-	}
-	bent := mk(
-		sample{now.Add(-1500 * time.Millisecond), 0},
-		sample{now.Add(-1000 * time.Millisecond), 1500},
-		sample{now.Add(-500 * time.Millisecond), 1520},
-		sample{now, 1530},
-	)
-	if !bent.bent() {
-		t.Fatal("后半变缓应判折弯")
-	}
-	faster := mk(
-		sample{now.Add(-1500 * time.Millisecond), 0},
-		sample{now.Add(-1000 * time.Millisecond), 100},
-		sample{now.Add(-500 * time.Millisecond), 900},
-		sample{now, 1500},
-	)
-	if faster.bent() {
-		t.Fatal("加速线不弯")
-	}
-	few := mk(sample{now.Add(-800 * time.Millisecond), 0}, sample{now, 500})
-	if few.bent() {
-		t.Fatal("样本 <4 不判")
 	}
 }
 

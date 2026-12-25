@@ -130,8 +130,8 @@ func (e *Engine) requeue(sp cache.Span) {
 	e.dsp.pending = append([]cache.Span{sp}, e.dsp.pending...)
 }
 
-// dispatchFree：待派队列按 ECT 竞标派给最快通道，返回是否真派出了一片。
-// ect(空闲)=片÷速度+T2；ect(忙碌)=(片+在途)÷速度+T2；ect(新建)=片÷速度+T1+T2。
+// dispatchFree：待派队列按通道轨迹投影竞标派给预计最早完工的通道。
+// ECT 不再用瞬时速度：直接把 (时刻, 累计字节) 轨迹按当前形态外推到「片 + 在途」。
 func (e *Engine) dispatchFree() bool {
 	if e.cs.cancel.Load() || e.cs.streaming.Load() {
 		return false
@@ -139,12 +139,13 @@ func (e *Engine) dispatchFree() bool {
 	if len(e.dsp.pending) == 0 {
 		return false
 	}
-	// 先弹后发：片在这一刻独占；派发途中记"有人负责"，免得对账重复回队。
+	// 先弹后发：片在这一刻独占；派发途中记有人负责，免得对账重复回队。
 	sp := e.dsp.pending[0]
 	e.dsp.pending = e.dsp.pending[1:]
 	e.dsp.inTransit = append(e.dsp.inTransit, sp)
 	piece := sp.End - sp.Start
 	reports := e.askRobots()
+	now := time.Now()
 
 	type pickT struct {
 		ect     float64
@@ -163,9 +164,6 @@ func (e *Engine) dispatchFree() bool {
 		if rep == nil || rep.Dying || rep.Cooling {
 			continue
 		}
-		if rep.Speed <= 0 {
-			continue // 没速度的来源不参选
-		}
 		dialing := false
 		for _, c := range rep.Chans {
 			if c.State == chanDial {
@@ -174,27 +172,46 @@ func (e *Engine) dispatchFree() bool {
 			}
 		}
 		for _, c := range rep.Chans {
-			var ect float64
-			switch c.State {
-			case chanDial:
+			if c.State == chanDial || c.Trace == nil || now.Before(c.Cooldown) {
 				continue
+			}
+			var need uint64
+			switch c.State {
 			case chanIdle:
 				if len(c.Spans) != 0 {
 					continue
 				}
-				ect = float64(piece)/rep.Speed + float64(rep.T2ms)
+				need = piece
 			case chanBusy:
 				if len(c.Spans) != 1 {
 					continue
 				}
-				ect = (float64(piece)+float64(c.InFlight))/rep.Speed + float64(rep.T2ms)
+				need = piece + c.InFlight
+			default:
+				continue
 			}
+			ect, ok := c.Trace.projectMS(need, now)
+			if !ok {
+				continue // 停滞：交给超时/冷却兜底
+			}
+			ect += float64(rep.T2ms)
 			if best == nil || ect < best.ect {
 				best = &pickT{ect: ect, robot: i, chanID: c.ID}
 			}
 		}
 		if !dialing && totalChans < maxK {
-			ect := float64(piece)/rep.Speed + float64(rep.T1ms+rep.T2ms)
+			// 新建通道：取该来源现有通道投影中的最优值（无则用中性兜底），
+			// 加通道数惩罚，避免高速源狂建连接触发 429。
+			base := float64(piece) / neutralBPerMS
+			for _, c := range rep.Chans {
+				if c.Trace == nil {
+					continue
+				}
+				if ect, ok := c.Trace.projectMS(piece, now); ok && ect < base {
+					base = ect
+				}
+			}
+			ect := base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans))*500
 			if best == nil || ect < best.ect {
 				best = &pickT{ect: ect, robot: i, newChan: true}
 			}
@@ -260,41 +277,58 @@ func (e *Engine) sweepGaps(reports []*RobotReport) int {
 	return len(pieces)
 }
 
-// accelerator：只切一轮——起跑 3 秒后全局再平衡：忙碌通道剩余 >2s 的切到只剩 0.9s，
-// 切下的尾段按均分公式拆成尽量 ≤N 片（settings 的 accelThreads），按 ECT（含模拟在途）重派后退场。
+// accelerator：周期性全局再平衡（每 2.5s）——按各通道轨迹投影的预计完工时刻对比，
+// 慢通道比最快通道晚超 2s 就按快通道节奏水平截断，切下的尾段按投影 ECT 重派。
 func (e *Engine) accelerator(nMax int) {
 	reports := e.askRobots()
+	now := time.Now()
 	type cutPlan struct {
 		robot         int
 		chanID        uint64
 		start, newEnd uint64
 	}
 	var plans []cutPlan
-	for i, rep := range reports {
-		if rep == nil || rep.Dying || rep.Speed <= 0 {
+	fastest := float64(1 << 62)
+	// 先找全场最快通道的预计在途完工时刻。
+	for _, rep := range reports {
+		if rep == nil || rep.Dying || rep.Cooling {
 			continue
 		}
 		for _, c := range rep.Chans {
-			if c.State != chanBusy || len(c.Spans) == 0 {
+			if c.State != chanBusy || c.Trace == nil || len(c.Spans) == 0 {
 				continue
 			}
-			own := rep.Speed
-			if c.OwnRate != nil {
-				own = *c.OwnRate
+			if ms, ok := c.Trace.projectMS(c.InFlight, now); ok && ms < fastest {
+				fastest = ms
 			}
-			if own <= 0 {
+		}
+	}
+	for i, rep := range reports {
+		if rep == nil || rep.Dying || rep.Cooling {
+			continue
+		}
+		for _, c := range rep.Chans {
+			if c.State != chanBusy || c.Trace == nil || len(c.Spans) == 0 || now.Before(c.Cooldown) {
+				continue
+			}
+			remainMS, ok := c.Trace.projectMS(c.InFlight, now)
+			if !ok || remainMS <= cutOverMS || fastest > remainMS {
+				continue
+			}
+			if remainMS-fastest < cutOverMS {
+				continue
+			}
+			keep, ok := c.Trace.capacityIn(keepMS, now)
+			if !ok || keep == 0 {
 				continue
 			}
 			start, end := c.Spans[0].Start, c.Spans[0].End
-			remainMS := float64(c.InFlight) / own
-			if remainMS <= cutOverMS {
-				continue
-			}
-			newEnd := cache.TheStore.CoveredRunEnd(start) + uint64(keepMS*own)
+			newEnd := cache.TheStore.CoveredRunEnd(start) + keep
 			if newEnd >= end {
 				continue
 			}
-			if float64(end-newEnd) < cutMinMS*own {
+			minCut, _ := c.Trace.capacityIn(cutMinMS, now)
+			if uint64(end-newEnd) < minCut/2 {
 				continue
 			}
 			plans = append(plans, cutPlan{robot: i, chanID: c.ID, start: start, newEnd: newEnd})
@@ -355,8 +389,14 @@ func (e *Engine) accelerator(nMax int) {
 		}
 		var best *pickT
 		totalChans := 0
+		for _, rep := range reports {
+			if rep == nil || rep.Dying || rep.Cooling {
+				continue
+			}
+			totalChans += len(rep.Chans)
+		}
 		for i, rep := range reports {
-			if rep == nil || rep.Dying || rep.Cooling || rep.Speed <= 0 {
+			if rep == nil || rep.Dying || rep.Cooling {
 				continue
 			}
 			dialing := false
@@ -364,29 +404,46 @@ func (e *Engine) accelerator(nMax int) {
 				if c.State == chanDial {
 					dialing = true
 				}
-				totalChans++
-				inFlight := float64(c.InFlight) + float64(sim[c.ID])
-				var ect float64
-				switch c.State {
-				case chanDial:
+			}
+			for _, c := range rep.Chans {
+				if c.State == chanDial || c.Trace == nil || now.Before(c.Cooldown) {
 					continue
+				}
+				var need uint64
+				switch c.State {
 				case chanIdle:
 					if len(c.Spans) != 0 {
 						continue
 					}
-					ect = float64(length)/rep.Speed + float64(rep.T2ms)
+					need = length
 				case chanBusy:
 					if len(c.Spans) != 1 {
 						continue
 					}
-					ect = (float64(length)+inFlight)/rep.Speed + float64(rep.T2ms)
+					need = length + c.InFlight + sim[c.ID]
+				default:
+					continue
 				}
+				ect, ok := c.Trace.projectMS(need, now)
+				if !ok {
+					continue
+				}
+				ect += float64(rep.T2ms)
 				if best == nil || ect < best.ect {
 					best = &pickT{ect: ect, robot: i, chanID: c.ID}
 				}
 			}
 			if !dialing && totalChans+simNew[i] < maxK {
-				ect := float64(length)/rep.Speed + float64(rep.T1ms+rep.T2ms)
+				base := float64(length) / neutralBPerMS
+				for _, c := range rep.Chans {
+					if c.Trace == nil {
+						continue
+					}
+					if ect, ok := c.Trace.projectMS(length, now); ok && ect < base {
+						base = ect
+					}
+				}
+				ect := base + float64(rep.T1ms+rep.T2ms) + float64(len(rep.Chans)+simNew[i])*500
 				if best == nil || ect < best.ect {
 					best = &pickT{ect: ect, robot: i, newChan: true}
 				}
@@ -494,7 +551,7 @@ func (e *Engine) mainLoop() error {
 	lastDone := uint64(0)
 	lastProgressAt := time.Now()
 	lastSweep := time.Now()
-	accelDone := false
+	lastAccel := e.startedAt
 	for {
 		select {
 		case <-ticker.C:
@@ -564,12 +621,12 @@ func (e *Engine) mainLoop() error {
 				}
 				chans = append(chans, cv)
 			}
-			e.agg.UpsertSource(rep.PanelKey, rep.Label, "", rep.Done, want, uint64(rep.Speed*1000), chans)
+			e.agg.UpsertSource(rep.PanelKey, rep.Label, "", rep.Done, want, 0, chans)
 		}
 
-		// 加速器（只切一轮）：起跑 3 秒后触发一次全局再平衡。
-		if !streaming && !accelDone && time.Since(e.startedAt) >= accelTrigger {
-			accelDone = true
+		// 加速器（周期性）：起跑 3 秒后每 2.5s 再平衡一次。
+		if !streaming && time.Since(e.startedAt) >= accelTrigger && time.Since(lastAccel) >= accelInterval {
+			lastAccel = time.Now()
 			e.accelerator(e.accelThreads)
 		}
 

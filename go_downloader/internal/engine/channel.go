@@ -1,5 +1,5 @@
 // 通道子任务（每通道一个 goroutine）：建立即自拨号、报就绪（DialOK）后领片（先建后给）；
-// 一条常驻 h1 连接收区间逐帧写盘；跟跳、切尾识别、meter 测速轴、自保切尾都在这一侧。
+// 一条常驻 h2 连接收区间逐帧写盘；跟跳、切尾识别、通道轨迹形态、自保切尾都在这一侧。
 // 对齐 src/server/mitm/download/channel.rs。
 package engine
 
@@ -45,6 +45,7 @@ type chanParams struct {
 	jobs    chan spanJob
 	curEnd  *atomic.Int64
 	alive   *atomic.Bool
+	trace   *trace
 	env     *chanEnv
 	results chan<- chanResult
 	label   string
@@ -100,120 +101,6 @@ func (p *probeState) settledTotal() *uint64 {
 	}
 	t := p.total
 	return &t
-}
-
-// meter：通道测速时间轴（每片一条，片完封板转只读）。
-type meter struct {
-	id      uint64
-	t0      time.Time
-	mu      sync.Mutex
-	samples []sample // (时刻, 本片累计写入)
-	done    bool
-}
-
-type sample struct {
-	at  time.Time
-	acc uint64
-}
-
-var meterSeq atomic.Uint64
-
-func newMeter() *meter {
-	return &meter{id: meterSeq.Add(1), t0: time.Now()}
-}
-
-func (m *meter) record(progress uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.done {
-		return
-	}
-	m.samples = append(m.samples, sample{time.Now(), progress})
-}
-
-func (m *meter) Seal() {
-	m.mu.Lock()
-	m.done = true
-	m.mu.Unlock()
-}
-
-func (m *meter) hasSamples() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.samples) > 0
-}
-
-// firstFrameMS：首帧延迟（无采样 = -1）。
-func (m *meter) firstFrameMS() int64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.samples) == 0 {
-		return -1
-	}
-	return m.samples[0].at.Sub(m.t0).Milliseconds()
-}
-
-// recentRate：最近 1.5s 窗口的实际速率 B/s（首尾累计相减 ÷ 跨度）；样本 <2 帧或跨度 <250ms = nil。
-func (m *meter) recentRate() *float64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.samples) < 2 {
-		return nil
-	}
-	last := m.samples[len(m.samples)-1]
-	cutoff := last.at.Add(-1500 * time.Millisecond)
-	var first *sample
-	for i := range m.samples {
-		if !m.samples[i].at.Before(cutoff) {
-			first = &m.samples[i]
-			break
-		}
-	}
-	if first == nil {
-		return nil
-	}
-	elapsed := last.at.Sub(first.at).Seconds()
-	if elapsed < 0.25 {
-		return nil
-	}
-	acc := last.acc - first.acc
-	r := float64(acc) / elapsed
-	return &r
-}
-
-// bent：曲线折弯检测——样本按时间中点分前后两段比斜率，K2 < 0.5×K1 = 后半明显变缓。
-// 样本 <4、总跨度 <1s、K1=0 → 不判。
-func (m *meter) bent() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.samples) < 4 {
-		return false
-	}
-	s0, sn := m.samples[0], m.samples[len(m.samples)-1]
-	total := sn.at.Sub(s0.at)
-	if total < time.Second {
-		return false
-	}
-	mid := s0.at.Add(total / 2)
-	var midS *sample
-	for i := range m.samples {
-		if !m.samples[i].at.Before(mid) {
-			midS = &m.samples[i]
-			break
-		}
-	}
-	if midS == nil {
-		return false
-	}
-	k1 := float64(midS.acc-s0.acc) / midS.at.Sub(s0.at).Seconds()
-	k2 := float64(sn.acc-midS.acc) / sn.at.Sub(midS.at).Seconds()
-	if k1 < 0.001 {
-		k1 = 0.001
-	}
-	if k2 < 0.001 {
-		k2 = 0.001
-	}
-	return k1 > 0 && k2 < 0.5*k1
 }
 
 // channelTask：通道子任务——建立即自拨号（拨号策略按 host 现判），拨好报就绪，
@@ -326,7 +213,6 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 		headBudget = probeHeadBudget
 	}
 	var resp *http.Response
-	m := newMeter()
 	hops := 0
 	for {
 		if hops >= maxHops {
@@ -480,10 +366,10 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 			return -1, nil // 败者：胜者已产生，自毁收场（探路期间没写过盘）
 		}
 		if written >= endNow-start {
-			return m.firstFrameMS(), nil // 写满当前（可能被切小过的）终点
+			return p.trace.firstFrameMS(), nil // 写满当前（可能被切小过的）终点
 		}
 		budget := time.Duration(ttfbBudget)
-		if m.hasSamples() {
+		if p.trace.hasSamples() {
 			budget = frameStall
 		}
 		var frame []byte
@@ -494,7 +380,7 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 				// 流尽：写满终点则完成，否则报提前结束。
 				eNow := uint64(p.curEnd.Load())
 				if written >= eNow-start {
-					return m.firstFrameMS(), nil
+					return p.trace.firstFrameMS(), nil
 				}
 				return -1, errors.New("流提前结束")
 			}
@@ -503,15 +389,14 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 			pumpErr = e
 			frame = nil
 		case <-time.After(budget):
-			m.Seal()
-			p.env.agg.Event("警报", fmt.Sprintf("通道#%d 测速轴#%d %s 静默超预算 %v", p.id, m.id, p.label, budget))
+			p.env.agg.Event("警报", fmt.Sprintf("通道#%d 轨迹#%d %s 静默超预算 %v", p.id, p.trace.id, p.label, budget))
 			return -1, fmt.Errorf("静默超预算 %v", budget)
 		}
 		if pumpErr != nil {
 			if errors.Is(pumpErr, io.EOF) {
 				eNow := uint64(p.curEnd.Load())
 				if written >= eNow-start {
-					return m.firstFrameMS(), nil
+					return p.trace.firstFrameMS(), nil
 				}
 				return -1, errors.New("流提前结束")
 			}
@@ -548,10 +433,10 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 			inFlight: endNow - (start + written + n),
 			first:    first,
 		}
-		m.record(written + n)
+		p.trace.record(n)
 		written += n
-		// 曲线折弯检测：首记后满 1s 复查仍折弯 = 确认降速，自主切尾重派。
-		if m.bent() {
+		// 轨迹形态分段：下凹衰减持续 1s 确认降速，按时间窗投影保留量自主切尾。
+		if sh, _ := p.trace.shape(time.Now()); sh == shapeDecay {
 			if !hasBent {
 				bentAt, hasBent = time.Now(), true
 			}
@@ -559,11 +444,10 @@ func downloadSpan(p chanParams, cc *transport.Conn, curURL *string, start, end u
 			hasBent = false
 		}
 		if hasBent && time.Since(bentAt) >= time.Second {
-			v := 0.0
-			if r := m.recentRate(); r != nil {
-				v = *r
+			keep, ok := p.trace.capacityIn(900, time.Now())
+			if !ok || keep == 0 {
+				keep = 1 << 20 // 停滞无投影：保守留 1MB，其余交快源
 			}
-			keep := uint64(v * 0.9)
 			newEnd := start + written + keep
 			if newEnd > endNow {
 				newEnd = endNow

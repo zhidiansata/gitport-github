@@ -10,17 +10,18 @@ import (
 
 // 调度常量（对齐 mod.rs）。
 const (
-	headBudgetConst = 8 * time.Second        // 单请求响应头预算
-	maxK            = 32                     // 全任务并发通道硬上限
-	cool            = 3 * time.Second        // 静默/拨号失败冷却期
-	sweepPiece      = 2 << 20                // 对账切片上限 2MB
-	accelTrigger    = 3 * time.Second        // 加速器起跑触发
-	cutOverMS       = 2000.0                 // 切尾门槛：剩余工作量 >2s
-	keepMS          = 900.0                  // 切尾保留 0.9s
-	cutMinMS        = 1100.0                 // 切出量下限 1.1s
-	sweepEvery      = 1 * time.Second        // 兜底对账间隔
-	askTimeout      = 200 * time.Millisecond // 机器人回执超时
-	noProgressTo    = 60 * time.Second       // 落盘零进展判失败
+	headBudgetConst = 8 * time.Second         // 单请求响应头预算
+	maxK            = 32                      // 全任务并发通道硬上限
+	cool            = 3 * time.Second         // 静默/拨号失败冷却期
+	sweepPiece      = 2 << 20                 // 对账切片上限 2MB
+	accelTrigger    = 3 * time.Second         // 加速器起跑触发
+	accelInterval   = 2500 * time.Millisecond // 加速器周期
+	cutOverMS       = 2000.0                  // 切尾门槛：剩余工作量 >2s
+	keepMS          = 900.0                   // 切尾保留 0.9s
+	cutMinMS        = 1100.0                  // 切出量下限 1.1s
+	sweepEvery      = 1 * time.Second         // 兜底对账间隔
+	askTimeout      = 200 * time.Millisecond  // 机器人回执超时
+	noProgressTo    = 60 * time.Second        // 落盘零进展判失败
 	mainTick        = 200 * time.Millisecond
 )
 
