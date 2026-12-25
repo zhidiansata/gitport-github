@@ -1,6 +1,6 @@
 [package]
 name = "gitport-github"
-version = "0.6.3"
+version = "0.6.5"
 edition = "2021"
 description = "GitHub 加速器 —— 路由二部图驱动的本地加速代理"
 license = "Apache-2.0"
@@ -20,6 +20,8 @@ h2 = "0.4"
 flate2 = "1"
 # br 解码（defuse 风控页窥探 / page_cache 门检）：纯 Rust 只解压，无 C 依赖链。
 brotli-decompressor = "4"
+# zstd 解压（同 br 选型：纯 Rust 只解压，无 C 依赖链；编码样本测试走 dev-dep zstd）。
+ruzstd = "0.8"
 tokio-util = "0.7"
 bytes = "1"
 futures-util = "0.3"
@@ -27,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 镜像模板 {url_enc} 的百分号编码；url→wry 传递已引入本 crate，升直依赖零编译成本。
 percent-encoding = "2"
+url = "2"
 axum = { version = "0.8", features = ["json"] }
 rcgen = { version = "0.14", features = ["x509-parser"] } # Issuer::from_ca_cert_der 需要，误删会构建失败
 time = { version = "0.3", features = ["macros", "local-offset"] }
@@ -62,6 +65,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 # 仅测试用 br 编码器造样本（解码走 brotli-decompressor），不进发布二进制。
 brotli = "7"
+# 仅测试用 zstd 编码器造样本（解码走 ruzstd），不进发布二进制。
+zstd = "0.13"
 
 [build-dependencies]
 embed-resource = "3.0"

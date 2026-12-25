@@ -1,5 +1,4 @@
-﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算。
-//! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
+﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算；通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
 use crate::robot::hands::Dialed;
 use crate::util::{lock, LogFn};
@@ -14,6 +13,39 @@ use std::time::{Duration, Instant};
 
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
+
+/// h1 连接句柄（复用型）：同一连接顺序发多个请求（HTTP/1.1 keep-alive）。
+pub(crate) type H1Sender = hyper::client::conn::http1::SendRequest<BoxBody>;
+
+/// h1 握手：拨好的连接升级为可发送句柄，连接任务自管（随响应体读完自灭）。
+pub(crate) async fn h1_connect(dialed: Dialed) -> Result<H1Sender, String> {
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
+        .await
+        .map_err(|e| format!("h1 握手失败: {e}"))?;
+    tokio::spawn(conn);
+    Ok(sender)
+}
+
+/// 在既有 h1 连接上发一个请求（keep-alive 复用；响应头预算由调用方包）。
+pub(crate) async fn h1_send_on(
+    sender: &mut H1Sender,
+    req: Request<BoxBody>,
+    budget: Duration,
+) -> Result<Response<BoxBody>, String> {
+    let req = h1_origin_form(req)?;
+    match tokio::time::timeout(budget, async {
+        sender.ready().await.map_err(|e| format!("h1 就绪: {e}"))?;
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("h1 发送: {e}"))
+    })
+    .await
+    {
+        Ok(r) => r.map(|resp| resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other)))),
+        Err(_) => Err(ERR_BUDGET_TIMEOUT.to_string()),
+    }
+}
 
 /// 门房开流：字节由 hyper 直接搬运，本层不加跳；顺带刷新连接空闲期。
 pub async fn stream_on(
@@ -244,16 +276,8 @@ pub(crate) async fn h1_send(
     dialed: Dialed,
     req: hyper::Request<BoxBody>,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    let req = h1_origin_form(req)?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
-        .await
-        .map_err(|e| format!("h1 握手失败: {e}"))?;
-    tokio::spawn(conn);
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("h1 发送: {e}"))?;
-    Ok(resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
+    let mut sender = h1_connect(dialed).await?;
+    h1_send_on(&mut sender, req, Duration::MAX).await
 }
 
 /// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
@@ -314,17 +338,27 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     false
 }
 
-/// 客户端是否接受 gzip：缓存分桶与强制压缩的判定之一。
-pub fn accepts_gzip<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "gzip")
+/// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)；单元不分大小写，总长 `*`（服务器不知长度）记 None，起点/区间不可读整体返回 None。
+pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = s.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    let (a, b) = range.trim().split_once('-')?;
+    Some((
+        a.trim().parse::<u64>().ok()?,
+        b.trim().parse::<u64>().ok()?,
+        total,
+    ))
 }
 
-/// 客户端是否接受 br（Brotli，比 gzip 小约 16%）。
-pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
-    accepts_token(req, "br")
-}
-
-/// 重写上游请求：绝对 URL 化 + 剥代理头；嗅探型 host 强制压缩协商。
+/// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商——标记来自总机查表，查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集），
+/// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
@@ -339,34 +373,75 @@ pub fn upstream_request<B>(
         .parse()
         .map_err(|_| format!("非法上游 URI: {host}{path}"))?;
     let mut out = hyper::Request::builder().method(method).uri(uri);
-    // 嗅探型 host（github.com/api.github.com）强制压缩协商。
-    let sniffed = host == "github.com" || host == "api.github.com";
+    // accept-encoding 一律由压缩标记决定，客户端原头剥掉；代理头恒剥。
     for (k, v) in req.headers() {
         let low = k.as_str().to_lowercase();
-        if (sniffed && low == "accept-encoding")
-            || low == "proxy-connection"
-            || low == "proxy-authorization"
-        {
+        if low == "accept-encoding" || low == "proxy-connection" || low == "proxy-authorization" {
             continue;
         }
         out = out.header(k, v);
     }
-    // 仅客户端声明接受时强制双档 br,gzip（curl/git 无解压能力）。
-    if sniffed {
-        let forced = if accepts_brotli(req) && accepts_gzip(req) {
-            Some("br, gzip")
-        } else if accepts_brotli(req) {
-            Some("br")
-        } else if accepts_gzip(req) {
-            Some("gzip")
-        } else {
-            None
-        };
-        if let Some(enc) = forced {
-            out = out.header("accept-encoding", enc);
-        }
+    let mark = crate::settings::encoding_of(host);
+    if let Some(enc) = mark.accept_value(
+        accepts_token(req, "br"),
+        accepts_token(req, "zstd"),
+        accepts_token(req, "gzip"),
+        accepts_token(req, "deflate"),
+    ) {
+        out = out.header("accept-encoding", enc);
     }
     out.body(empty_body()).map_err(|e| e.to_string())
+}
+
+/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）且上游回清单内明确编码才下正结论；"没回压缩头/identity"不下结论
+/// ——劣化窗口会剥编码，identity 不能证明上游不压缩（实证：viewscreen 被一条 identity 误记 None 后永远裸传 182KB，撞上饿死窗口 30s 装死；
+/// 同一服务器带 br 头实测 32KB/742ms 秒回）。错误 None 代价（裸传被饿死）远大于不记录的代价（多发全量头）。
+pub fn infer_encoding(
+    sent_accept: Option<&str>,
+    got_encoding: Option<&str>,
+) -> Option<crate::settings::Encoding> {
+    let sent = sent_accept?;
+    if !sent
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case("br"))
+    {
+        return None;
+    }
+    // 无 content-encoding 头 / identity：不下结论（见上），维持"未知=全发"状态。
+    let got = got_encoding?.trim();
+    if got.eq_ignore_ascii_case("identity") || got.is_empty() {
+        return None;
+    }
+    // 回的编码必须在我们发过的清单里（上游违反协商不下结论）。
+    if !sent
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case(got))
+    {
+        return None;
+    }
+    if got.eq_ignore_ascii_case("br") {
+        Some(crate::settings::Encoding::Br)
+    } else if got.eq_ignore_ascii_case("zstd") {
+        Some(crate::settings::Encoding::Zstd)
+    } else if got.eq_ignore_ascii_case("gzip") {
+        Some(crate::settings::Encoding::Gzip)
+    } else if got.eq_ignore_ascii_case("deflate") {
+        Some(crate::settings::Encoding::Deflate)
+    } else {
+        None
+    }
+}
+
+/// 观察上游实际用的压缩编码并记表：有结论才写。返回是否新记了一条。
+pub fn observe_encoding(
+    host: &str,
+    sent_accept: Option<&str>,
+    got_encoding: Option<&str>,
+) -> bool {
+    let Some(mark) = infer_encoding(sent_accept, got_encoding) else {
+        return false;
+    };
+    crate::settings::note_encoding(host, mark)
 }
 pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     use futures_util::StreamExt;

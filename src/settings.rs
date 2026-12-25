@@ -18,6 +18,54 @@ const CONNECTIONS_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 const CONN_SETTINGS_VALUE: &str = "DefaultConnectionSettings";
 
+/// 域名压缩能力：查表四档取值 + 未知(Any)。Any 不落盘，表示"没测过，全发 br,zstd,gzip,deflate 后观察"。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Encoding {
+    Br,
+    Zstd,
+    Gzip,
+    Deflate,
+    /// 上游不提供压缩（裸奔）。
+    None,
+    /// 未知：全发 br,zstd,gzip,deflate，拿到响应后观察记下。
+    Any,
+}
+
+impl Encoding {
+    /// 按标记与客户端解压能力取交集得 accept-encoding；无交集则不写头（上游回明文）；未知（Any）按 br, zstd, gzip, deflate 顺序拼出客户端支持的档位。
+    pub fn accept_value(
+        self,
+        client_br: bool,
+        client_zstd: bool,
+        client_gzip: bool,
+        client_deflate: bool,
+    ) -> Option<String> {
+        match self {
+            Encoding::Br => client_br.then(|| "br".to_string()),
+            Encoding::Zstd => client_zstd.then(|| "zstd".to_string()),
+            Encoding::Gzip => client_gzip.then(|| "gzip".to_string()),
+            Encoding::Deflate => client_deflate.then(|| "deflate".to_string()),
+            Encoding::None => None,
+            Encoding::Any => {
+                let mut got = Vec::new();
+                if client_br {
+                    got.push("br");
+                }
+                if client_zstd {
+                    got.push("zstd");
+                }
+                if client_gzip {
+                    got.push("gzip");
+                }
+                if client_deflate {
+                    got.push("deflate");
+                }
+                (!got.is_empty()).then(|| got.join(", "))
+            }
+        }
+    }
+}
+
 /// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（空=前缀拼接）。
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -37,13 +85,18 @@ fn on_by_default() -> bool {
     true
 }
 
+/// 加速器片数上限默认 32。
+fn default_accel_threads() -> u32 {
+    32
+}
+
 /// 首启内置镜像默认表：失败顺延，用户删后不再出现。
 fn default_worker_mirrors() -> Vec<WorkerMirror> {
     [
         ("https://gh-proxy.org", ""),
         ("https://gh-proxy.com", ""),
         ("https://ghgo.de5.net", ""),
-        ("https://gh.meali.top", ""),
+        ("https://gh.meali.top", "{mirror}/{url_noscheme}"),
         ("https://gh.dpik.top", ""),
         ("https://ghproxy.icu", ""),
         ("https://v4.gh-proxy.org", "{mirror}/{url}"),
@@ -106,11 +159,6 @@ pub fn set_github_pac(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().github_pac, |v| state().github_pac = v, on)
 }
 
-/// 下载器通道数上限（0=按文件大小自动，UI 档位封顶 32）；settings.json 手改生效。
-pub fn download_threads() -> u32 {
-    state().download_threads
-}
-
 pub fn download_path() -> String {
     state().download_path.clone()
 }
@@ -160,20 +208,16 @@ pub fn download_done_hide_window() -> bool {
     state().download_done_hide_window
 }
 
+/// 加速器片数上限（settings.json 手改 accelThreads，默认 32；下限 1）。
+pub fn accel_threads() -> u32 {
+    state().accel_threads.max(1)
+}
+
 pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
     save_with_rollback(
         || state().download_done_hide_window,
         |v| state().download_done_hide_window = v,
         on,
-    )
-}
-
-/// 线程数写入（0=自动）。
-pub fn set_download_threads(n: u32) -> Result<(), String> {
-    save_with_rollback(
-        || state().download_threads,
-        |v| state().download_threads = v,
-        n,
     )
 }
 
@@ -630,8 +674,6 @@ struct SettingsFile {
     win_rect: [i32; 4],
     #[serde(rename = "githubPAC", deserialize_with = "lenient")]
     github_pac: bool,
-    #[serde(deserialize_with = "lenient")]
-    download_threads: u32,
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,
@@ -641,6 +683,9 @@ struct SettingsFile {
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
     #[serde(deserialize_with = "lenient")]
     download_done_hide_window: bool,
+    /// 加速器片数上限（线程数）：切尾均分时最多拆多少片；只手改 settings.json，不走 UI。
+    #[serde(default = "default_accel_threads", deserialize_with = "lenient")]
+    accel_threads: u32,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -653,6 +698,9 @@ struct SettingsFile {
     /// 镜像注册表：settings.json 永久记录。
     #[serde(deserialize_with = "lenient_mirrors")]
     worker_mirrors: Vec<WorkerMirror>,
+    /// 域名压缩能力实测记忆："br"/"zstd"/"gzip"/"deflate"/"none"；查不到即"不知道"=全发后观察记下。
+    #[serde(deserialize_with = "lenient")]
+    encoding_table: HashMap<String, String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -1201,29 +1249,15 @@ fn git_save_entries(path: &Path, entries: &[GitEntry]) -> Result<(), String> {
         .map_err(|e| format!("写 .gitconfig 失败({e})"))
 }
 
-/// 写一个全局键（替换最后一次出现），改动才落盘。
-fn git_set_key(key: &str, value: &str) -> Result<(), String> {
+/// 写/删一个全局键（替换最后一次出现），改动才落盘；删键不存在不建文件。
+fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
     };
     let target =
         git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
     let mut entries = git_load_entries()?;
-    if git_apply(&mut entries, target, GitEdit::Set(value.to_string())) {
-        git_save_entries(&path, &entries)?;
-    }
-    Ok(())
-}
-
-/// 删全局键最后出现；改动才落盘，键不存在不建文件。
-fn git_unset_key(key: &str) -> Result<(), String> {
-    let Some(path) = git_config_path() else {
-        return Err("找不到 git 全局配置位置".into());
-    };
-    let target =
-        git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
-    let mut entries = git_load_entries()?;
-    if git_apply(&mut entries, target, GitEdit::Unset) {
+    if git_apply(&mut entries, target, edit) {
         git_save_entries(&path, &entries)?;
     }
     Ok(())
@@ -1264,7 +1298,7 @@ fn ensure_git_proxy() -> String {
         state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
-        let _ = git_set_key(key, &ours);
+        let _ = git_edit_key(key, GitEdit::Set(ours.to_string()));
     }
     let ca = exe_dir().join("ca.crt");
     if ca.exists() {
@@ -1273,7 +1307,7 @@ fn ensure_git_proxy() -> String {
             // 用户自己的 CA 信任不动。
             let cur = git_get(&map, key).unwrap_or_default();
             if cur.is_empty() || cur == ca_str {
-                let _ = git_set_key(key, &ca_str);
+                let _ = git_edit_key(key, GitEdit::Set(ca_str.clone()));
             }
         }
     }
@@ -1312,11 +1346,11 @@ fn remove_git_proxy() -> String {
         let backup = backups.get(i).map(|s| s.as_str()).unwrap_or("");
         match git_key_action(git_get(&map, key).as_deref(), &ours, backup) {
             GitKeyAction::Restore(v) => {
-                let _ = git_set_key(key, &v);
+                let _ = git_edit_key(key, GitEdit::Set(v));
                 touched = true;
             }
             GitKeyAction::Unset => {
-                let _ = git_unset_key(key);
+                let _ = git_edit_key(key, GitEdit::Unset);
                 touched = true;
             }
             GitKeyAction::Keep => {}
@@ -1325,7 +1359,7 @@ fn remove_git_proxy() -> String {
     let ca_str = exe_dir().join("ca.crt").to_string_lossy().to_string();
     for key in GIT_CA_KEYS {
         if git_get(&map, key).as_deref() == Some(ca_str.as_str()) {
-            let _ = git_unset_key(key);
+            let _ = git_edit_key(key, GitEdit::Unset);
             touched = true;
         }
     }
@@ -1485,6 +1519,68 @@ fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
         f(w);
     }
     save_logged();
+}
+
+/// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate"/"none" 五态；查不到即"不知道"（Any）。
+pub fn encoding_of(host: &str) -> Encoding {
+    let h = host.to_ascii_lowercase();
+    match state().encoding_table.get(&h).map(|s| s.as_str()) {
+        Some("br") => Encoding::Br,
+        Some("zstd") => Encoding::Zstd,
+        Some("gzip") => Encoding::Gzip,
+        Some("deflate") => Encoding::Deflate,
+        Some("none") => Encoding::None,
+        _ => Encoding::Any,
+    }
+}
+
+/// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
+fn record_encoding(host: &str, enc: Encoding) -> bool {
+    let value = match enc {
+        Encoding::Br => "br",
+        Encoding::Zstd => "zstd",
+        Encoding::Gzip => "gzip",
+        Encoding::Deflate => "deflate",
+        // None 只从旧 settings.json 读侧兼容（infer_encoding 恒不产出），写侧不记。
+        Encoding::None | Encoding::Any => return false,
+    };
+    let h = host.to_ascii_lowercase();
+    let mut g = state();
+    // 已有结论（含用户手填）不覆盖——既去重又防覆盖。
+    if g.encoding_table.contains_key(&h) {
+        return false;
+    }
+    g.encoding_table.insert(h, value.to_string());
+    true
+}
+
+/// 观察记表：内存写入后原子落盘。返回是否真的记了新值（供日志）。
+pub fn note_encoding(host: &str, enc: Encoding) -> bool {
+    if !record_encoding(host, enc) {
+        return false;
+    }
+    save_logged();
+    true
+}
+
+/// 测试专用：只改内存不落盘（避免测试写真实 settings.json）。
+#[cfg(test)]
+pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
+    record_encoding(host, enc)
+}
+
+/// 测试专用：清空压缩能力表（隔离用，不落盘）。
+#[cfg(test)]
+pub fn clear_encoding_table() {
+    state().encoding_table.clear();
+}
+
+/// 测试专用：写一条压缩能力（隔离用，不落盘）。
+#[cfg(test)]
+pub fn set_encoding_for_test(host: &str, value: &str) {
+    state()
+        .encoding_table
+        .insert(host.to_ascii_lowercase(), value.to_string());
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! 库存层：磁盘夹层 + 后台拉取合并，资产（githubassets/viewscreen）/图库/首页各一个夹层；同 URL 并发只拉一份（在途合并）。
-//! 时间戳唯一载体 = 条目文件自身的修改时间：入库自然生成，只有管"没失效"确认后重置，取只读它判过期。
+//! 时间戳唯一载体 = 索引表（见 index.rs）：入库登记、命中资产就地刷新、管"没失效"确认后刷新，淘汰/过期读它；文件 mtime 不再作权威。
 use super::entry;
+use super::index;
 use crate::fsx;
 use crate::server::mitm::{plain_502, UpstreamInfo};
 use crate::server::upstream::{BoxBody, Incoming};
@@ -10,9 +11,6 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::SystemTime;
 
 /// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 15MB，viewscreen 1.5MB，主站 worker 1MB。
 const GITHUB_ASSETS_CAP_BYTES: u64 = 15 * 1024 * 1024;
@@ -46,8 +44,7 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）：
-/// 这些是带内容哈希的静态 js，与首页快照性质完全不同，单独成行不混进首页 keep。
+/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）；带内容哈希的静态 js，与首页快照性质完全不同，不混进首页 keep。
 pub(in crate::server::mitm) fn is_worker_path(path: &str) -> bool {
     path.split('?').next().unwrap_or("").starts_with("/assets-cdn/worker/")
 }
@@ -60,26 +57,37 @@ fn path_of_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，
-/// 按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
+/// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
 fn is_media_asset(host: &str, path: &str) -> bool {
-    host == "github.githubassets.com" && super::takes(path)
+    host == "github.githubassets.com" && crate::server::mitm::intent::is_media_suffix(path)
+}
+
+/// 域分类单点：host+path → (Kind, 夹层名)。原 kind/shelf_of/asset_cap 三张平行表合成一张，加域名只改这里；量纲（上限/目录）从夹层名派生，杜绝多表漂移。
+fn classify(host: &str, path: &str) -> Option<(Kind, &'static str)> {
+    if is_media_asset(host, path) {
+        return Some((Kind::Media, "images"));
+    }
+    match host {
+        "github.githubassets.com" => Some((Kind::Assets, "assets/githubassets")),
+        "viewscreen.githubusercontent.com" => Some((Kind::Whole, "assets/viewscreen")),
+        "github.com" => Some(if is_worker_path(path) {
+            (Kind::Assets, "assets/github")
+        } else {
+            (Kind::Home, "keep")
+        }),
+        "camo.githubusercontent.com"
+        | "avatars.githubusercontent.com"
+        | "user-images.githubusercontent.com"
+        | "private-user-images.githubusercontent.com"
+        | "raw.githubusercontent.com" => Some((Kind::Content, "images")),
+        _ => None,
+    }
 }
 
 /// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
-/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；
-/// githubassets 的媒体后缀落 images（图库待遇）；图片/其余独立 images。
+/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；图片/其余落 images。
 fn shelf_of(host: &str, path: &str) -> &'static str {
-    if is_media_asset(host, path) {
-        return "images";
-    }
-    match host {
-        "github.com" if is_worker_path(path) => "assets/github",
-        "github.com" => "keep",
-        "github.githubassets.com" => "assets/githubassets",
-        "viewscreen.githubusercontent.com" => "assets/viewscreen",
-        _ => "images",
-    }
+    classify(host, path).map(|(_, s)| s).unwrap_or("images")
 }
 
 /// 分文件夹：夹层名拼到缓存根目录下；测试用单目录覆盖忽略分流。
@@ -109,9 +117,8 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、
-/// Whole 存函数自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、Home 首页随请求行、
-/// Media 是 githubassets 的媒体后缀（immutable）——复用图库整包拉法，落 images/，命中即刷新、永不核对。
+/// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、Whole 自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、
+/// Home 首页随请求行、Media 是 githubassets 的媒体后缀（immutable）——复用图库整包拉法，落 images/，命中即刷新、永不核对。
 pub(crate) enum Kind {
     Assets,
     Content,
@@ -120,27 +127,9 @@ pub(crate) enum Kind {
     Media,
 }
 
-/// 按 host + path 分域：githubassets 的媒体后缀走 Media（图库待遇、永不失效）；
-/// 主站 github.com 拆两行——worker 前缀走 Assets（分片），其余走 Home（首页随请求）。
+/// 按 host + path 分域（查 classify 单表；None = 非库存域）。
 pub(crate) fn kind(host: &str, path: &str) -> Option<Kind> {
-    if is_media_asset(host, path) {
-        return Some(Kind::Media);
-    }
-    match host {
-        "github.githubassets.com" => Some(Kind::Assets),
-        "viewscreen.githubusercontent.com" => Some(Kind::Whole),
-        "camo.githubusercontent.com"
-        | "avatars.githubusercontent.com"
-        | "user-images.githubusercontent.com"
-        | "private-user-images.githubusercontent.com"
-        | "raw.githubusercontent.com" => Some(Kind::Content),
-        "github.com" => Some(if is_worker_path(path) {
-            Kind::Assets
-        } else {
-            Kind::Home
-        }),
-        _ => None,
-    }
+    classify(host, path).map(|(k, _)| k)
 }
 
 /// 保鲜期（毫秒）：图库统一 24h（多久问一次 GitHub），首页 7 天；资产不过期不判定，唯一管理动作是超量淘汰。
@@ -167,10 +156,11 @@ fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
         })
 }
 
-// ---------- 总量台账：按目录惰性清点，写后增量、越界重清 ----------
+// 总量台账：按目录各记一笔（HashMap，不再只存最近一个目录）；写后锁内增量（+=），
+// 绝对覆盖式更新在同目录并发 put 时会互相覆盖丢增量，导致台账虚低、漏掉超限淘汰。
 
-static TOTALS: LazyLock<Mutex<Option<(std::path::PathBuf, u64)>>> =
-    LazyLock::new(|| Mutex::new(None));
+static TOTALS: LazyLock<Mutex<HashMap<std::path::PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn scan_total(dir: &std::path::Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -185,72 +175,75 @@ fn scan_total(dir: &std::path::Path) -> u64 {
 
 fn total_of(dir: &std::path::Path) -> u64 {
     let mut g = lock(&TOTALS);
-    match &*g {
-        Some((d, n)) if d == dir => *n,
-        _ => {
-            let n = scan_total(dir);
-            *g = Some((dir.to_path_buf(), n));
-            n
-        }
+    if let Some(&n) = g.get(dir) {
+        return n;
     }
+    let n = scan_total(dir);
+    g.insert(dir.to_path_buf(), n);
+    n
 }
 
-fn set_total(dir: &std::path::Path, n: u64) {
-    *lock(&TOTALS) = Some((dir.to_path_buf(), n));
+/// 台账锁内增量：并发 put 各自 += 不互覆（写文件在锁外，只记账进锁）。
+fn add_total(dir: &std::path::Path, delta: i64) {
+    let mut g = lock(&TOTALS);
+    let n = g.get(dir).copied().unwrap_or_else(|| scan_total(dir));
+    g.insert(dir.to_path_buf(), (n as i64 + delta).max(0) as u64);
 }
 
-/// 越界清点淘汰（存入库超量时事件驱动唤起）：按时间戳从旧到新删到留 1/8 余量，台账重算。
-pub(in crate::server::mitm) fn evict_if_over(dir: &std::path::Path, cap: u64) {
-    let mut total = total_of(dir);
+/// 越界清点淘汰（管函数执行）：按索引时间戳从旧到新删到留 1/8 余量，删文件的同时删索引记录，台账重算。
+pub(in crate::server::mitm) fn evict_if_over(host: &str, path: &str, cap: u64) {
+    let dir = dir_for(host, path);
+    let mut total = total_of(&dir);
     if total <= cap {
         return;
     }
     let floor = cap.saturating_sub(cap / 8);
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(SystemTime, std::path::PathBuf, u64)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some((m.modified().ok()?, e.path(), m.len()))
-        })
-        .collect();
-    files.sort_by_key(|(t, _, _)| *t);
-    for (_, p, len) in files {
+    // 从索引拿本板块全部条目，按时间戳升序（最旧先删）。
+    let mut rows = index::entries(shelf_of(host, path));
+    rows.sort_by_key(|(_, e)| e.ts);
+    let mut removed = 0u64;
+    for (url, ent) in rows {
         if total <= floor {
             break;
         }
+        let p = dir.join(&ent.name);
+        let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         if std::fs::remove_file(&p).is_ok() {
             total = total.saturating_sub(len);
+            removed += len;
+            index::remove(&url);
         }
     }
-    set_total(dir, total);
+    add_total(&dir, -(removed as i64));
 }
 
-// ---------- 读：秒回 ----------
+// 读：秒回
 
-/// 命中 = ((状态, 头快照, 体), 条目文件 mtime 毫秒)；键不符（碰撞）/损坏当 miss，坏条目删文件自愈。
-/// 取不判过期不摸新——判定与唤起在 take.rs，刷新只在管 304 确认"没失效"之后。
+/// 命中 = ((状态, 头快照, 体), 索引时间戳毫秒)，取统一查索引拿缓存名；键不符（碰撞）/损坏/索引缺失当 miss，坏条目删文件+删索引自愈；取不判过期不摸新——判定与唤起在 take.rs。
 pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     let host = url
         .parse::<http::Uri>()
         .ok()
         .and_then(|u| u.host().map(str::to_ascii_lowercase))
         .unwrap_or_default();
+    // 查索引拿缓存名和时间戳（索引只存在于内存，取是纯读、不写盘）。
+    let ent = index::get(url)?;
     let dir = dir_for(&host, &path_of_url(url));
-    let path = dir.join(crate::util::stable_hash16(url));
-    let ts_ms = std::fs::metadata(&path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let raw = std::fs::read(&path).ok()?;
-    let e = match entry::decode(&raw, url) {
+    let path = dir.join(&ent.name);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => Bytes::from(raw),
+        // 文件已不在（外部删除/盘异常）：清掉陈旧索引，返回 miss 走重拉自愈；其他 I/O 错误保留索引，下次再试。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            index::remove(url);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let e = match entry::decode_bytes(raw, url) {
         Ok(e) => e,
         Err(_) => {
             let _ = std::fs::remove_file(&path);
+            index::remove(url);
             return None;
         }
     };
@@ -267,47 +260,22 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
             hdrs,
             body: e.body,
         },
-        ts_ms,
+        ent.ts,
     ))
 }
 
-/// 刷新时间戳为现在（管向 GitHub 确认"没失效"（304）之后调——全缓存唯一的刷新点）。
-pub(crate) fn touch(url: &str, host: &str) {
-    let dir = dir_for(host, &path_of_url(url));
-    let path = dir.join(crate::util::stable_hash16(url));
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now())));
-}
+// 写：入库 + 越界淘汰
 
-// ---------- 写：入库 + 越界淘汰 ----------
-
-/// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
-/// 主站 worker（github.com + worker 前缀路径）按资产待遇，与 githubassets/viewscreen 同门。
-fn is_assets_line(host: &str, path: &str) -> bool {
-    if is_media_asset(host, path) {
-        return false; // 图片归图库待遇，不走资产类型门
-    }
-    matches!(
-        host,
-        "github.githubassets.com" | "viewscreen.githubusercontent.com"
-    ) || (host == "github.com" && is_worker_path(path))
-}
-
-/// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
+/// 资产行各自的总量上限（按夹层名派生，与分类同源）：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
 fn asset_cap(host: &str, path: &str) -> u64 {
-    if host == "github.com" && is_worker_path(path) {
-        GITHUB_WORKER_CAP_BYTES
-    } else if host == "viewscreen.githubusercontent.com" {
-        VIEWSCREEN_CAP_BYTES
-    } else {
-        GITHUB_ASSETS_CAP_BYTES
+    match shelf_of(host, path) {
+        "assets/github" => GITHUB_WORKER_CAP_BYTES,
+        "assets/viewscreen" => VIEWSCREEN_CAP_BYTES,
+        _ => GITHUB_ASSETS_CAP_BYTES,
     }
 }
 
-/// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）。单条无大小上限。
-/// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
+/// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）；单条无大小上限；台账写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
 pub(crate) fn put(
     url: &str,
     host: &str,
@@ -319,58 +287,59 @@ pub(crate) fn put(
         return Err(format!("非 200({status})"));
     }
     let url_path = path_of_url(url);
-    // 资产类过类型门（js/css/font）；图片/首页照单全收。
-    if is_assets_line(host, &url_path) && !storeable_hdrs(hdrs) {
+    // 资产行（Assets/Whole）过类型门（js/css/font）；图片/首页照单全收。分类以 kind() 为唯一源。
+    let is_assets = matches!(kind(host, &url_path), Some(Kind::Assets) | Some(Kind::Whole));
+    if is_assets && !storeable_hdrs(hdrs) {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
     let dir = dir_for(host, &url_path);
     if !ensure_dir(&dir) {
         return Err("缓存目录创建失败".to_string());
     }
-    let path = dir.join(crate::util::stable_hash16(url));
-    let pre = total_of(&dir);
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    // 写文件前先把账本建好（重扫不含即将写入的新文件）——写后 add 才是纯增量，不会双计。
+    let pre = total_of(&dir);
     let buf = entry::encode(url, hdrs, body);
     fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
-    set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    // 资产夹层超量：当场唤起淘汰（事件驱动，不等工作轮）。
-    if is_assets_line(host, &url_path) {
+    add_total(&dir, buf.len() as i64 - existed as i64);
+    debug_assert_eq!(total_of(&dir), pre.saturating_sub(existed) + buf.len() as u64);
+    // 登记索引（时间戳=现在，板块按 host/path 定死）；重名覆盖即刷新。
+    index::put(url, shelf_of(host, &url_path), name, crate::util::now_ms());
+    // 资产夹层超量：通知管函数按索引时间戳淘汰（事件驱动，不等工作轮）。
+    if is_assets {
         let limit = cap(asset_cap(host, &url_path));
         if total_of(&dir) > limit {
-            evict_if_over(&dir, limit);
+            evict_if_over(host, &url_path, limit);
         }
     }
     Ok(())
 }
 
-/// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管。
+/// 图库夹层清扫兜底（节流轮调）：只删 10 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管；图库板块在索引里是 images 一张表，按索引时间戳判。
 pub(in crate::server::mitm) fn sweep_images() {
-    sweep_dir_by_age(&dir_for("camo.githubusercontent.com", ""), 31 * 24 * 60 * 60 * 1000);
+    sweep_bucket_by_age("camo.githubusercontent.com", "", 10 * 24 * 60 * 60 * 1000);
 }
 
-/// mtime 超龄清扫：扫一目录，修改时间超 max_age_ms 的条目删。
-/// 用 Duration 原生比较：毫秒截断会把"刚超龄"误判成没超。
-fn sweep_dir_by_age(dir: &std::path::Path, max_age_ms: u64) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let max = std::time::Duration::from_millis(max_age_ms);
-    for e in rd.flatten() {
-        let expired = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d > max)
-            .unwrap_or(false);
-        if expired {
-            let _ = std::fs::remove_file(e.path());
+/// 索引时间戳超龄清扫：取该板块索引全部条目，ts 距今超 max_age_ms 的删文件+删索引。
+fn sweep_bucket_by_age(host: &str, path: &str, max_age_ms: u64) {
+    let dir = dir_for(host, path);
+    let now = crate::util::now_ms();
+    for (url, ent) in index::entries(shelf_of(host, path)) {
+        if ent.ts != 0 && now.saturating_sub(ent.ts) > max_age_ms {
+            // 文件成功删才清索引；文件本来就不存在清陈旧索引；其他删除错误（权限/占用）保留索引，下一轮再试——
+            // 无脑删索引会让删不掉的文件变成索引外的孤儿，重建索引时又冒出来。
+            match std::fs::remove_file(dir.join(&ent.name)) {
+                Ok(()) => index::remove(&url),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => index::remove(&url),
+                Err(_) => {}
+            }
         }
     }
 }
 
-// ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
+// 内容直答：同 URL 合并等一份，独立任务拉取入库
 
 /// 直答三兄弟（内容/资产/整包）共用外壳：begin 在途合并 → 未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库）→ 等结果组装。
 /// Ok = (响应, "store")；Err = 最终 502。fetch 只写怎么拉：返回拉取 future 或预检错误（预检失败当场摘牌回 502，不派任务）。
@@ -412,7 +381,7 @@ where
     };
     match res {
         Ok(c) => Ok((
-            response_from_strings(c.status, &c.hdrs, c.body, None),
+            response_from_strings(c.status, &c.hdrs, c.body),
             "store",
         )),
         Err(e) => {
@@ -479,7 +448,7 @@ pub(in crate::server::mitm) async fn serve_content(
     .await
 }
 
-// ---------- 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉 ----------
+// 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉
 
 /// 从头快照挑一个头的值（续期凭证提取用）。
 pub(crate) fn header_of(hdrs: &[Vec<String>], name: &str) -> Option<String> {
@@ -518,11 +487,6 @@ fn revalidate_conds(
     v
 }
 
-/// 304 续期：GitHub 确认"没失效"——把时间戳重置为现在（保鲜期重新起算），条目不动。
-fn touch_revalidate(url: &str, host: &str) {
-    touch(url, host);
-}
-
 /// 回退：无条件 GET 整包重拉，200 才落盘覆盖（非 200 条目不动，旧版继续顶上）。
 async fn fallback_pull(u: &str, h: &str, lg: &LogFn) -> Result<Cached, String> {
     let (up, _) = crate::pool::get_or_build(h, lg).await?;
@@ -559,7 +523,8 @@ pub(crate) fn revalidate(
             Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &conds).await {
                 Ok((st, _hdrs, _body)) => match classify_probe(st) {
                     ProbeAction::Revalidate => {
-                        touch_revalidate(&u, &h);
+                        // 304 续期：GitHub 确认"没失效"——时间戳重置为现在（保鲜期重新起算），条目不动。
+                        index::touch(&u);
                         Ok(Cached {
                             status: 304,
                             hdrs: Vec::new(),
@@ -585,14 +550,13 @@ pub(crate) fn revalidate(
         finish(&u, res);
     });
 }
-// ---------- 响应构造与首页随请求入库 ----------
+// 响应构造与首页随请求入库
 
-/// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器，tag=Some 打 x-gitport-cache 标。
+/// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器。
 pub(crate) fn response_from_strings(
     status: u16,
     hdrs: &[Vec<String>],
     body: Bytes,
-    tag: Option<&str>,
 ) -> axum::response::Response<BoxBody> {
     let pairs: Vec<_> = hdrs
         .iter()
@@ -612,22 +576,20 @@ pub(crate) fn response_from_strings(
         .body(crate::server::upstream::full_body(body))
         .unwrap();
     *resp.headers_mut() = hdrmap;
-    if let Some(tag) = tag {
-        resp.headers_mut().insert(
-            "x-gitport-cache",
-            hyper::header::HeaderValue::from_str(tag).unwrap(),
-        );
-    }
     resp
 }
 
-/// 正文压缩编码：gzip/br，其余 identity。
+/// 正文压缩编码：gzip/br/zstd/deflate，其余 identity。
 fn body_encoding(v: &str) -> &'static str {
     let t = v.trim();
     if t.eq_ignore_ascii_case("gzip") {
         "gzip"
     } else if t.eq_ignore_ascii_case("br") {
         "br"
+    } else if t.eq_ignore_ascii_case("zstd") {
+        "zstd"
+    } else if t.eq_ignore_ascii_case("deflate") {
+        "deflate"
     } else {
         "identity"
     }
@@ -777,95 +739,109 @@ pub(in crate::server::mitm) async fn store_home_response(
     hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected))
 }
 
-/// 删条目（管的随请求行过期处理）：直接删，下一次请求未命中随请求存新。
+/// 删条目（管的随请求行过期处理）：删文件的同时删索引记录，下一次请求未命中随请求存新。
 pub(crate) fn remove(url: &str, host: &str) {
-    let _ = std::fs::remove_file(dir_for(host, &path_of_url(url)).join(crate::util::stable_hash16(url)));
+    let ent = index::get(url);
+    let name = ent.map(|e| e.name).unwrap_or_else(|| crate::util::stable_hash16(url));
+    let _ = std::fs::remove_file(dir_for(host, &path_of_url(url)).join(name));
+    index::remove(url);
 }
 
-/// keep 夹层定时清扫（定时轮调）：mtime 超 7 天的清掉。
+/// keep 夹层定时清扫（定时轮调）：索引时间戳超 7 天的清掉。
 pub(in crate::server::mitm) fn sweep_keep() {
-    sweep_dir_by_age(&dir_for("github.com", ""), 7 * 24 * 60 * 60 * 1000);
+    sweep_bucket_by_age("github.com", "", 7 * 24 * 60 * 60 * 1000);
 }
 
-// ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
+// 资产行叫存：在途合并 + 独立任务拉取入库
 
-/// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
+/// 资产行直答共用外壳（githubassets）：未命中登记在途（同 URL 并发等一份），独立任务从池取通道 → 拉取（fetch 定方式）→ 入库（首条入库日志降噪）。
+async fn serve_pulled<F, Fut>(
+    log: &LogFn,
+    host: &str,
+    path: &str,
+    pull: F,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>>
+where
+    F: FnOnce(crate::pool::ledger::H2Upstream, String, String, LogFn) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(u16, Vec<Vec<String>>, Bytes), String>> + Send + 'static,
+{
+    serve_via(log, host, path, move |u, lg| {
+        let h = host.to_string();
+        let store_log = log.clone();
+        Ok(async move {
+            match crate::pool::get_or_build(&h, &lg).await {
+                Ok((up, _)) => match pull(up, u.clone(), h.clone(), lg.clone()).await {
+                    Ok((st, hdrs, body)) => {
+                        if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                            (store_log)(&format!("[库存] {u} 入库失败({e})"));
+                        }
+                        let p = u.split("//").nth(1).unwrap_or(&u).to_string();
+                        if super::super::quiet::first_time("storeput", &p) {
+                            (store_log)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
+                        }
+                        Ok(Cached {
+                            status: st,
+                            hdrs,
+                            body,
+                        })
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(format!("要通道失败: {e}")),
+            }
+        })
+    })
+    .await
+}
+
+/// 资产行（githubassets）叫存：独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
 pub(in crate::server::mitm) async fn serve_assets(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    serve_via(log, host, path, |u, lg| {
-        let referer = req
-            .headers()
-            .get("referer")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let h = host.to_string();
-        Ok(async move {
-            match crate::pool::get_or_build(&h, &lg).await {
-                Ok((up, _)) => match super::fetch::pull_on(up, &u, &h, referer.as_deref(), &lg).await
-                {
-                    Ok((st, hdrs, body)) => {
-                        let p = u.split("//").nth(1).unwrap_or(&u).to_string();
-                        match put(&u, &h, st, &hdrs, &body) {
-                            Ok(_) => {
-                                if super::super::quiet::first_time("storeput", &p) {
-                                    (lg)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
-                                }
-                            }
-                            Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
-                        }
-                        Ok(Cached {
-                            status: st,
-                            hdrs,
-                            body,
-                        })
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(format!("要通道失败: {e}")),
-            }
-        })
+    let referer = req
+        .headers()
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    serve_pulled(log, host, path, move |up, u, h, lg| async move {
+        super::fetch::fetch_retried(&up, &h, &u, referer.as_deref(), &[], &lg).await
     })
     .await
 }
 
-// ---------- 整包直答（viewscreen）：存函数自己取通道、自己拉、超时自己管 ----------
+// 整包直答（viewscreen 资产）：池通道整包拉取入库
 
-/// viewscreen 直答：自己从通道池取通道（get_or_build）、发不带 Range 的整包 GET（停滞界自管，不蹭 get_direct 的预算与记账），拉完入库。
+/// viewscreen 资产整包：池通道发不带 Range 的整包 GET（h2 复用池）；落盘判定：只有资产后缀（css/js/...）入库，总机行已限定 /*.{asset}，页面/埋点不进缓存腿。
+/// h1.1 独占拨号已撤——渲染失败的根因是编码标记错腿（br 标记用于不吃 br 的拉取腿 → identity 大体）× 超量淘汰死局，非连接方式。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
-    _req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
     serve_via(log, host, path, |u, lg| {
         let h = host.to_string();
         Ok(async move {
-            match crate::pool::get_or_build(&h, &lg).await {
-                Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await {
-                    Ok((st, hdrs, body)) => {
-                        if let Err(e) = put(&u, &h, st, &hdrs, &body) {
-                            (lg)(&format!("[库存] {u} 入库失败({e})"));
-                        }
-                        Ok(Cached {
-                            status: st,
-                            hdrs,
-                            body,
-                        })
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(format!("要通道失败: {e}")),
+            let (up, _fresh) = crate::pool::get_or_build(&h, &lg).await?;
+            let (st, hdrs, body) = super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await?;
+            if crate::server::mitm::intent::is_asset_suffix(&u) {
+                if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                    (lg)(&format!("[库存] {u} 入库失败({e})"));
+                }
             }
+            Ok(Cached {
+                status: st,
+                hdrs,
+                body,
+            })
         })
     })
     .await
 }
 
-// ---------- 在途合并：同 URL 并发等一份 ----------
+// 在途合并：同 URL 并发等一份
 
 type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;
 
@@ -888,8 +864,7 @@ pub(crate) fn begin(url: &str) -> Begin {
     Begin::Started(rx)
 }
 
-/// 任务收尾：发结果给全部订阅者并摘牌。
-/// 任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
+/// 任务收尾：发结果给全部订阅者并摘牌；任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
 pub(crate) fn finish(url: &str, res: Result<Cached, String>) {
     if let Some(tx) = lock(&PENDING).remove(url) {
         let _ = tx.send(Some(res));
@@ -911,12 +886,10 @@ pub(crate) async fn wait(
 }
 
 #[cfg(test)]
-pub(crate) fn backdate(dir: &std::path::Path, url: &str) {
-    let past = SystemTime::now() - Duration::from_secs(3600);
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join(crate::util::stable_hash16(url)))
-        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(past)));
+pub(crate) fn backdate(_dir: &std::path::Path, url: &str) {
+    // 时间戳权威已挪到索引表：把索引里该条改成一小时前，不再动文件 mtime。
+    let past = crate::util::now_ms().saturating_sub(3600 * 1000);
+    index::set_ts(url, past);
 }
 
 #[cfg(test)]

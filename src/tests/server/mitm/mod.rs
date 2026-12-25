@@ -1,21 +1,15 @@
-use super::*;
+﻿use super::*;
 
-/// 库存承接标记能穿透响应组装到出口：缓存门盖了章的响应读得到标记，直连腿响应读不到。
-/// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
+/// 库存承接标记能穿透响应组装到出口（缓存门盖章的响应读得到，直连腿读不到）；出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
 #[test]
 fn inventory_mark_survives_into_no_store_decision() {
-    let mut resp = crate::server::mitm::cache::store::response_from_strings(
-        200,
-        &[],
-        bytes::Bytes::new(),
-        None,
-    );
+    let mut resp = crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new());
     resp.extensions_mut().insert(InventoryBacked);
     let (parts, _) = resp.into_parts();
     assert!(parts.extensions.get::<InventoryBacked>().is_some());
 
     let plain =
-        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new(), None);
+        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new());
     let (parts, _) = plain.into_parts();
     assert!(parts.extensions.get::<InventoryBacked>().is_none());
 }
@@ -41,7 +35,9 @@ fn raw_redirect_log_suppression_boundaries() {
 
 #[test]
 fn telemetry_paths_intercepted_only() {
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     use crate::server::mitm::switchboard::is_telemetry;
+    crate::server::mitm::intent::install_fixture();
     assert!(is_telemetry(
         "api.github.com",
         "/_private/browser/rum?ddforward=x"
@@ -179,7 +175,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
 /// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断。
 #[test]
 fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
-    use crate::server::mitm::switchboard::reuse_failure_text;
+    use crate::server::mitm::quiet::reuse_failure_text;
     use crate::server::upstream::ERR_BUDGET_TIMEOUT;
     assert_eq!(
         reuse_failure_text(ERR_BUDGET_TIMEOUT, Duration::from_secs(4)),

@@ -5,7 +5,6 @@ mod certgen;
 mod config;
 mod desktop;
 mod fsx;
-mod intent;
 mod logger;
 mod pool;
 mod robot;
@@ -86,10 +85,7 @@ fn run() {
     let web_url = format!("http://127.0.0.1:{}", config::webui_port());
 
     let logs = Arc::new(logger::Logger::new(headless));
-    let log_fn: util::LogFn = {
-        let l = logs.clone();
-        Arc::new(move |msg: &str| l.log(msg))
-    };
+    let log_fn: util::LogFn = logs.log_fn();
     crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
@@ -125,12 +121,6 @@ fn run() {
     }
     let t_proxy = t0.elapsed();
 
-    // 远程种子重建（磁盘表缺失/坏损且拉取成功）→ 后台自动跑一次 IP 测速，
-    // 把 fresh 拓扑配上本机实测延迟；已有磁盘表则完全不动。
-    if crate::robot::route_store::REMOTE_SEED_REBUILT.load(std::sync::atomic::Ordering::SeqCst) {
-        crate::robot::probe::auto_probe_after_rebuild(log_fn.clone());
-    }
-
     // 启动打点：区分卡在路由表/CA/系统代理。
     log_fn(&format!(
         "[启动] 核心 {}ms（配置 {} / 路由表 {} / CA {} / 代理 {}）",
@@ -159,11 +149,14 @@ fn run() {
         let app = app.clone();
         let rt = rt.clone();
         let logs = logs.clone();
-        logger::spawn("webui", move || {
-            if let Err(e) = rt.block_on(webui::serve(app)) {
-                logs.log(&format!("管理界面未启动: {e}"));
-            }
-        });
+        std::thread::Builder::new()
+            .name("webui".to_string())
+            .spawn(move || {
+                if let Err(e) = rt.block_on(webui::serve(app)) {
+                    logs.log(&format!("管理界面未启动: {e}"));
+                }
+            })
+            .ok();
     }
 
     if headless {
@@ -173,8 +166,7 @@ fn run() {
     }
 
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        // 路由表平时只在内存，退出时立即落盘。
-        crate::robot::route_store::save_routes_now();
+        // 路由表不整表回写：磁盘为准，手改才不会被冲掉；只有 IP 测速(latency)变化时按需落盘，见 probe.rs / route_store.rs。
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let note = settings::remove_system_proxy();
         if note.contains("失败") {

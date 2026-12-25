@@ -17,23 +17,6 @@ fn file_name_from_url_strips_query() {
 }
 
 #[test]
-fn mirror_url_template_and_bare() {
-    let orig = "https://github.com/cli/cli/releases/download/v2.0.0/gh.zip";
-    assert_eq!(
-        mirror_url("https://gh-proxy.com", "", orig),
-        format!("https://gh-proxy.com/{orig}")
-    );
-    assert_eq!(
-        mirror_url("https://gh-proxy.com", "{mirror}/{url}", orig),
-        format!("https://gh-proxy.com/{orig}")
-    );
-    assert_eq!(
-        mirror_url("https://gh-proxy.com", "{mirror}/gh/{owner}/{repo}@{ref}/{path}", orig),
-        "https://gh-proxy.com/gh/cli/cli@releases/download/v2.0.0/gh.zip"
-    );
-}
-
-#[test]
 fn chunks_cover_remaining_by_source_count() {
     // 按来源数切：总 1MB+16KB，7 个来源，验证片区间首尾连续、末尾恰好吃到总长。
     let total = 1024 * 1024 + probe::PROBE_LEN;
@@ -54,22 +37,19 @@ fn chunks_cover_remaining_by_source_count() {
 }
 
 #[test]
+fn probe_range_is_512kb() {
+    // 探路片固定 512KB：胜者整片跑完落 part(0)，就是文件开头，不浪费。
+    assert_eq!(probe::PROBE_LEN, 512 * 1024);
+}
+
+#[test]
 fn single_source_takes_all_remaining() {
     // 只有一个来源：一片吃下全部剩余。
-    let total = 500_000u64;
+    let total = 2_000_000u64;
     let remaining = total - probe::PROBE_LEN;
     let chunk = remaining.div_ceil(1).max(1);
     assert_eq!(chunk, remaining);
     assert_eq!(probe::PROBE_LEN + chunk, total);
-}
-
-#[test]
-fn follow_allowed_only_same_or_subdomain() {
-    assert!(follow_allowed("gh-proxy.org", "gh-proxy.org"));
-    assert!(follow_allowed("gh-proxy.org", "cdn.gh-proxy.org"));
-    assert!(!follow_allowed("gh-proxy.org", "evil.com"));
-    assert!(!follow_allowed("gh-proxy.org", "gh-proxy.org.evil.com"));
-    assert!(!follow_allowed("gh-proxy.org", "evilgh-proxy.org"));
 }
 
 #[test]
@@ -84,7 +64,7 @@ fn target_path_never_overwrites_existing_file() {
     let url = "https://github.com/a/b/releases/download/v1/app.exe";
     std::fs::write(dir.join("app.exe"), b"old").expect("写原文件");
 
-    let p = target_path(dir.to_str().expect("utf8 路径"), url).expect("取保存路径");
+    let p = target_path_named(dir.to_str().expect("utf8 路径"), &file_name_of(url)).expect("取保存路径");
     assert_eq!(
         p.file_name().and_then(|s| s.to_str()),
         Some("app (1).exe"),

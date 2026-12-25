@@ -1,12 +1,12 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
 use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
-use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
+use super::super::upstream::stream_on;
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 简单请求判定：GET/HEAD 才有缓存语义。
@@ -17,13 +17,18 @@ fn is_simple(method: &Method) -> bool {
 /// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。仅测试钉子用；生产分诊直接查表。
 #[cfg(test)]
 pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
-    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Intercept)
+    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Intercept)
 }
 
 /// 缓存门的行限定：查表命中"缓存"键即归缓存机构。仅测试钉子用；生产分诊直接查表。
 #[cfg(test)]
 fn cache_row_open(host: &str, path: &str) -> bool {
-    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
+    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Cache)
+}
+
+/// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
+fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
+    method == Method::GET && !headers.contains_key("range")
 }
 
 /// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
@@ -31,13 +36,13 @@ enum Route {
     Telemetry,
     DlHandoff,
     Cache,
+    Shard,
     Direct,
 }
 
-/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
-/// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
+/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；下载转交还要求 GET、无 Range、已配置下载目录，缓存还要求过缓存门，任一不满足落直连。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
-    use crate::intent::{intent_of, Intent};
+    use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
         Some(Intent::Intercept) => Route::Telemetry,
         Some(Intent::Download)
@@ -48,6 +53,8 @@ fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str)
             Route::DlHandoff
         }
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
+        // 通用分片：过分片门即走（GET、无 Range），不查库存不落盘。
+        Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => Route::Shard,
         _ => Route::Direct,
     }
 }
@@ -114,8 +121,7 @@ pub(super) async fn dispatch(
                     Ok((resp, route))
                 }
                 Some(Err(bail)) => Err(bail),
-                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走。
-                // 查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
+                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走；查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
                 None => {
                     let resp = direct_full(log, req, out_body, host, path, info, replay).await;
                     resp.map(|mut r| {
@@ -125,6 +131,8 @@ pub(super) async fn dispatch(
                 }
             }
         }
+        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
+        Route::Shard => cache::fetch::deliver(log, req, host, path).await,
         // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
         Route::Direct => {
             let resp = direct_full(log, req, out_body, host, path, info, replay).await;
@@ -190,66 +198,6 @@ fn request_budget(host: &str) -> Duration {
     }
 }
 
-/// 复用失败分断链（连接已没）与超时（对端不答，烧满预算）；不可混为一谈。
-pub(super) fn reuse_failure_text(why: &str, budget: Duration) -> String {
-    if why == ERR_BUDGET_TIMEOUT {
-        format!("响应超时({}s) 放弃复用", budget.as_secs())
-    } else {
-        format!("连接已断({why})")
-    }
-}
-
-/// 复用失败首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
-fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
-    struct Acc {
-        n: u32,
-        timeouts: u32,
-        last_ip: String,
-        last_text: String,
-        since: std::time::Instant,
-    }
-    static ACC: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Acc>>> =
-        std::sync::OnceLock::new();
-
-    let timeout = why == ERR_BUDGET_TIMEOUT;
-    let text = reuse_failure_text(why, budget);
-    let mut g = ACC
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if g.len() >= 128 {
-        g.clear();
-    }
-    let e = g.entry(host.to_string()).or_insert_with(|| Acc {
-        n: 0,
-        timeouts: 0,
-        last_ip: String::new(),
-        last_text: String::new(),
-        since: std::time::Instant::now(),
-    });
-    e.n += 1;
-    if timeout {
-        e.timeouts += 1;
-    }
-    e.last_ip = ip.to_string();
-    e.last_text = text.clone();
-
-    if e.n == 1 {
-        (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
-        return;
-    }
-    if e.since.elapsed() >= Duration::from_secs(60) {
-        let (n, t, last_ip, last_text) = (e.n, e.timeouts, e.last_ip.clone(), e.last_text.clone());
-        (log)(&format!(
-            "[MITM] {host} 60s 内复用失败 {n} 次(超时 {t} / 断开 {}), 最近: {last_text}, IP {last_ip}",
-            n - t
-        ));
-        e.n = 0;
-        e.timeouts = 0;
-        e.since = std::time::Instant::now();
-    }
-}
-
 /// 直连腿：发请求与记账；复用失败与新通道首流失败各给一次重试（失败 IP 记账暂缓），全败才认输。
 pub(super) async fn get_direct(
     log: &LogFn,
@@ -279,9 +227,26 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
+                // 顺便观察压缩能力：读本次实际发出的 accept-encoding 与上游回的 content-encoding，只在全发(未知)首次拿到结论时记表；已有结论不覆盖。失败响应(421/风控)不观察。
+                if resp.status().is_success() {
+                    let sent = out
+                        .headers()
+                        .get("accept-encoding")
+                        .and_then(|v| v.to_str().ok());
+                    let got = resp
+                        .headers()
+                        .get("content-encoding")
+                        .and_then(|v| v.to_str().ok());
+                    if super::super::upstream::observe_encoding(host, sent, got) {
+                        (log)(&format!(
+                            "[压缩] {host} 实测 {}, 已记入 settings.json",
+                            got.unwrap_or("identity")
+                        ));
+                    }
+                }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。
-                pool::cursor_note(host, &ip, true);
+                pool::cursor_note(host, &ip);
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
                 } else {
@@ -298,7 +263,7 @@ pub(super) async fn get_direct(
                         up.ip
                     ));
                 } else {
-                    note_reuse_failure(log, host, &up.ip, &e, budget);
+                    quiet::note_reuse_failure(log, host, &up.ip, &e, budget);
                 }
                 let quota_left = if fresh { !fresh_retried } else { !retried };
                 if !quota_left {
@@ -342,7 +307,7 @@ fn meter_body(
         first_frame: std::sync::Mutex<Option<std::time::Instant>>,
     }
     impl WatchInner {
-        fn on_frame(&self, _n: usize) {
+        fn on_frame(&self) {
             let mut g = self.first_frame.lock().unwrap();
             if g.is_none() {
                 *g = Some(std::time::Instant::now());
@@ -382,8 +347,8 @@ fn meter_body(
     }
     // 闭包持有 inner，生命周期跟 body 走。
     let body = http_body_util::BodyExt::map_frame(body, move |frame| {
-        if let Some(d) = frame.data_ref() {
-            inner.on_frame(d.len());
+        if frame.data_ref().is_some() {
+            inner.on_frame();
         }
         frame
     });

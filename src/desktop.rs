@@ -67,7 +67,6 @@ const WM_TRAY_NOTIFY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 1
 const ID_TRAY_SHOW: usize = 1;
 const ID_TRAY_QUIT: usize = 2;
 
-static TRAY_PROXY: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>> = Mutex::new(None);
 static TRAY_MENU: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static TRAY_ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// WebView2 建失败不自愈重建（避免无限重建循环）。
@@ -79,9 +78,8 @@ static TRAY_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn tray_send(ev: AppEvent) {
-    if let Some(p) = TRAY_PROXY.lock().unwrap().as_ref() {
-        let _ = p.send_event(ev);
-    }
+    // 同一个事件代理（EVENT_PROXY 在主线程建循环后即就位，托盘菜单点击随到随投）。
+    let _ = proxy_send(ev);
 }
 
 /// 挂图标，返回 (成功, GetLastError)。
@@ -255,10 +253,7 @@ unsafe extern "system" fn tray_proc(
 }
 
 /// 托盘独立线程：建窗、挂图标、泵消息；注册结果经回执通道立即发回。
-fn spawn_tray(
-    proxy: tao::event_loop::EventLoopProxy<AppEvent>,
-    log: LogFn,
-) -> std::sync::mpsc::Receiver<(bool, u32)> {
+fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_log = log.clone();
     let spawned = std::thread::Builder::new()
@@ -279,7 +274,6 @@ fn spawn_tray(
                     tray_log(&s);
                 }
             };
-            *TRAY_PROXY.lock().unwrap() = Some(proxy);
             unsafe {
                 let Ok(hmod) = GetModuleHandleW(None) else {
                     note("[启动] 托盘: 取模块句柄失败".to_string());
@@ -319,6 +313,19 @@ fn spawn_tray(
                         return;
                     }
                 };
+                // 系统默认图标兜底：重试用 LR_SHARED 共享句柄。
+                let sys_icon = |shared: bool| {
+                    LoadImageW(
+                        None,
+                        IDI_APPLICATION,
+                        IMAGE_ICON,
+                        32,
+                        32,
+                        if shared { LR_SHARED } else { LR_DEFAULTCOLOR },
+                    )
+                    .map(|h| HICON(h.0))
+                    .unwrap_or_default()
+                };
                 // 图标取 exe 内嵌资源 1（assets/app.rc），失败退系统默认。
                 let hicon: HICON = match LoadImageW(
                     Some(hinst),
@@ -329,19 +336,13 @@ fn spawn_tray(
                     LR_DEFAULTCOLOR,
                 ) {
                     Ok(h) => HICON(h.0),
-                    Err(_) => {
-                        LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
-                            .map(|h| HICON(h.0))
-                            .unwrap_or_default()
-                    }
+                    Err(_) => sys_icon(false),
                 };
                 TRAY_ICON.store(hicon.0 as isize, Ordering::Relaxed);
                 let (mut ok, mut err) = tray_add(hwnd, hicon);
                 if !ok {
                     // 图标句柄有问题时换系统默认图标再试。
-                    let sys_icon = LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, 32, 32, LR_SHARED)
-                        .map(|h| HICON(h.0))
-                        .unwrap_or_default();
+                    let sys_icon = sys_icon(true);
                     let (ok2, err2) = tray_add(hwnd, sys_icon);
                     if ok2 {
                         TRAY_ICON.store(sys_icon.0 as isize, Ordering::Relaxed);
@@ -676,14 +677,19 @@ fn show_or_open(
     }
 }
 
-/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
-fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
-    save_window_rect(slot);
-    tray_hidden.store(true, Ordering::SeqCst);
+/// 清窗槽：释放 WebView2 与窗口句柄，熄窗标记（收托盘/退出/外部销毁共用）。
+fn clear_slot(slot: &Mutex<WinSlot>) {
     let mut g = slot.lock().unwrap();
     g.wv = None;
     g.win = None;
     WIN_ALIVE.store(false, Ordering::SeqCst);
+}
+
+/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
+fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
+    save_window_rect(slot);
+    tray_hidden.store(true, Ordering::SeqCst);
+    clear_slot(slot);
 }
 
 pub struct DesktopArgs {
@@ -701,7 +707,7 @@ pub fn run(args: DesktopArgs) -> ! {
 
     let event_loop: EventLoop<AppEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let _ = EVENT_PROXY.set(proxy.clone());
+    let _ = EVENT_PROXY.set(proxy);
     let slot = Rc::new(Mutex::new(WinSlot {
         win: None,
         wv: None,
@@ -717,12 +723,7 @@ pub fn run(args: DesktopArgs) -> ! {
         if !quitting2.swap(true, Ordering::SeqCst) {
             save_window_rect(&slot2);
             // 先释放 WebView2，浏览器退出后用户数据目录才解锁。
-            {
-                let mut g = slot2.lock().unwrap();
-                g.wv = None;
-                g.win = None;
-                WIN_ALIVE.store(false, Ordering::SeqCst);
-            }
+            clear_slot(&slot2);
             (on_quit2)(); // 撤系统代理 + 停代理核心
             *cf = ControlFlow::Exit;
         }
@@ -731,7 +732,7 @@ pub fn run(args: DesktopArgs) -> ! {
     let mut created_once = false;
     // 不删 WebView2 数据目录（残缺 profile 会 0x80070005）；托盘先挂再建窗（WebView2 起来后注册被拒 err=5）。
     let t_desktop = std::time::Instant::now();
-    let tray_rx = spawn_tray(proxy.clone(), log.clone());
+    let tray_rx = spawn_tray(log.clone());
     // 只兜"线程根本没回话"。
     match tray_rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok((ok, _)) => (log)(&format!(
@@ -801,12 +802,7 @@ pub fn run(args: DesktopArgs) -> ! {
                 event: WindowEvent::Destroyed,
                 ..
             } => {
-                {
-                    let mut g = slot.lock().unwrap();
-                    g.win = None;
-                    g.wv = None;
-                    WIN_ALIVE.store(false, Ordering::SeqCst);
-                }
+                clear_slot(&slot);
                 if !WV_FAILED.load(Ordering::SeqCst)
                     && !quitting.load(Ordering::SeqCst)
                     && !tray_hidden.swap(false, Ordering::SeqCst)

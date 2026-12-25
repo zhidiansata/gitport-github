@@ -125,7 +125,7 @@ pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
 }
 
 /// 同上，但 ALPN 只报 http/1.1（镜像试探 h1 腿用，覆盖上下文的 h2 默认）。
-pub(crate) fn client_ssl_h1() -> std::io::Result<Ssl> {
+fn client_ssl_h1() -> std::io::Result<Ssl> {
     let mut ssl = client_ssl()?;
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
@@ -149,7 +149,7 @@ pub(crate) async fn tls_handshake(
 }
 
 /// 核对协商出的 ALPN 协议，不符即 fail-fast（who 进文案区分上游/镜像）。
-pub(crate) fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
+fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto == expected {
         return Ok(());
@@ -174,7 +174,7 @@ async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
 static DIAL_GATE: tokio::sync::OnceCell<Arc<tokio::sync::Semaphore>> =
     tokio::sync::OnceCell::const_new();
 
-pub(crate) async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
+async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
     let gate = DIAL_GATE
         .get_or_init(|| async {
             Arc::new(tokio::sync::Semaphore::new(crate::config::DIAL_GATE_SIZE))
@@ -207,7 +207,7 @@ pub fn set_dial_port(p: u16) {
 }
 
 /// 限时 TCP 连接（nodelay），超时时长与文案由调用方定。
-pub(crate) async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
+async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
     addrs: A,
     ms: u64,
     label: &str,
@@ -243,26 +243,6 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
 pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     dial_one_inner(ip, tls_handshake).await
-}
-
-/// 拨一条带真 SNI 的 TLS（表外镜像专用：SNI=host，证书不校验），ALPN 核对归调用方。
-pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<BoringTls> {
-    let _permit = gate_acquire().await;
-    let tcp = tcp_connect(ip).await?;
-    let mut ssl = client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
-    tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await
-}
-
-/// 协商结果核对：必须是 h2（空 = 服务器无视 ALPN，按 h1 论，杀）。
-pub(crate) fn require_alpn_h2(tls: &BoringTls, ip: &str) -> Result<(), String> {
-    require_alpn(tls, b"h2", "上游").map_err(|_| {
-        format!(
-            "{ip} 协商出非 h2 协议: {:?}（固定 h2，该源出局）",
-            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or_default())
-        )
-    })
 }
 
 /// ECH 拨号原语：双信封 TLS（真名锁内层，GFW 只见外层），拒收内层即作废钥匙重拉；不走会话缓存。
@@ -313,6 +293,15 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     Ok(tls)
 }
 
+/// 表内 IP 拨一条纯 h1（表内直连防干扰配方 3b0bef8：无SNI，干扰入口不存在；ALPN 只报 http/1.1，服务器无视 ALPN 时按 HTTP 默认即 h1.1，故不硬校验）。证书不校验。
+pub async fn dial_ip_h1(ip: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let tcp = tcp_connect(ip).await?;
+    let ssl = client_ssl_h1()?;
+    let tls = tls_handshake(ssl, tcp, "直连 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    Ok(Dialed::Tls(tls))
+}
+
 // ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------
 
 use crate::robot::route;
@@ -338,28 +327,21 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 结果回写游标：成功驻留；失败作废（清游标 + 延迟沉底），零写盘；内容域不记游标但延迟照沉。
-pub fn cursor_note(host: &str, ip: &str, ok: bool) {
-    if ok {
-        let Some(row) = route::route_for(host) else {
-            return;
-        };
-        if row.content {
-            return;
-        }
-        let key = row.key.clone();
-        if let Some(t) = lock(&SERIAL).as_mut() {
-            t.insert(key, ip.to_string());
-        }
+/// 成功回写游标：驻留，零写盘；内容域不记游标。失败记账走 pool::note_failure（清游标 + 延迟沉底）。
+pub fn cursor_note(host: &str, ip: &str) {
+    let Some(row) = route::route_for(host) else {
+        return;
+    };
+    if row.content {
         return;
     }
-    // 失败：与统一三清同一套语义（清游标 + 延迟沉底）。
-    cursor_clear(host);
-    route::set_latency(ip, 0);
+    let key = row.key.clone();
+    if let Some(t) = lock(&SERIAL).as_mut() {
+        t.insert(key, ip.to_string());
+    }
 }
 
-/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记；不碰延迟。
-/// 先放 SERIAL 锁再取 TABLE 锁：别处是 TABLE→SERIAL（serial_install），这里避免锁序反转。
+/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记不碰延迟；先放 SERIAL 锁再取 TABLE 锁（别处是 TABLE→SERIAL），避免锁序反转。
 pub fn cursor_clear(host: &str) {
     let Some(row) = route::route_for(host) else {
         return;

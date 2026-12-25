@@ -1,5 +1,4 @@
-//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 摸新 / TTL。
-//! 目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 摸新 / TTL；目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::*;
 use super::super::entry;
@@ -12,6 +11,7 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     let guard = tmpdir::dir_guard();
     let dir = tmpdir::fresh_dir("gitport_store_", tag);
     *STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
+    super::index::init_test(&dir);
     (dir, guard)
 }
 
@@ -131,6 +131,8 @@ fn collision_never_serves_wrong_url() {
     let foreign = entry::encode("https://evil/other.js", &js_hdrs(), b"wrong");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, &foreign).unwrap();
+    // 索引登记 victim → 该文件名，取时才能走到键校验并自愈。
+    super::index::put(victim, "images", crate::util::stable_hash16(victim), crate::util::now_ms());
     assert!(take(victim).is_none(), "键不符必须当 miss");
     assert!(!path.exists(), "坏条目应被删（自愈）");
     let _ = std::fs::remove_dir_all(&dir);
@@ -181,20 +183,20 @@ async fn pending_merge_and_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 摸新钉子：取命中永不碰时间戳，只有管 304 确认"没失效"后 touch 刷到现在。
+/// 摸新钉子：取命中永不碰索引时间戳，只有管 304 确认"没失效"后 touch 刷到现在。
 #[test]
-fn touch_refreshes_mtime() {
+fn touch_refreshes_ts() {
     let (dir, _g) = own_dir("touch");
-    let _ = put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
-    backdate(&dir, "https://x/t.js");
-    let path = dir.join(crate::util::stable_hash16("https://x/t.js"));
-    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
-    take("https://x/t.js").expect("应命中");
-    let untouched = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let url = "https://x/t.js";
+    let _ = put(url, "github.githubassets.com", 200, &js_hdrs(), b"t");
+    backdate(&dir, url);
+    let before = super::index::get(url).unwrap().ts;
+    take(url).expect("应命中");
+    let untouched = super::index::get(url).unwrap().ts;
     assert_eq!(untouched, before, "取命中不许碰时间戳（刷新只在管 304 后）");
-    touch("https://x/t.js", "github.githubassets.com");
-    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(after >= untouched, "管确认没失效后必须把时间戳刷到现在");
+    super::index::touch(url);
+    let after = super::index::get(url).unwrap().ts;
+    assert!(after > untouched, "管确认没失效后必须把时间戳刷到现在");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -218,26 +220,21 @@ fn ttl_boundaries() {
 fn take_returns_file_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");
     let url = "https://avatars.githubusercontent.com/u/1?s=40&v=4";
-    let path = dir.join(crate::util::stable_hash16(url));
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, entry::encode(url, &js_hdrs(), b"img")).unwrap();
-    // 拨旧 25h（头像保鲜期 24h，已过期）。
-    let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(stale))
-        .unwrap();
+    // 索引时间戳拨旧 25h（头像保鲜期 24h，已过期）。
+    let stale_ms = crate::util::now_ms().saturating_sub(25 * 3600 * 1000);
+    super::index::put(url, "images", name, stale_ms);
     let (hit, ts) = take(url).expect("过期条目照样交旧（先顶上）");
     assert_eq!(hit.body, &b"img"[..]);
     let ts_ms = ts as i64;
-    let stale_ms = stale.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    assert!((ts_ms - stale_ms).abs() < 5000, "返回的时间戳应等于文件修改时间");
+    assert!((ts_ms - stale_ms as i64).abs() < 5000, "返回的时间戳应等于索引时间戳");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------- 续期钉子 ----------
+// 续期钉子
 
 /// 分类钉子：304 走续期、200 走覆盖、其余（404/403/500）回退整包重拉。
 #[test]
@@ -270,4 +267,15 @@ fn revalidate_conds_builds() {
 fn header_of_case_insensitive() {
     let hdrs = vec![vec!["ETag".to_string(), "\"x\"".to_string()]];
     assert_eq!(super::header_of(&hdrs, "etag").as_deref(), Some("\"x\""));
+}
+
+/// 正文编码识别：四档压缩各归各位，其余（含 identity/bogus）当明文。
+#[test]
+fn body_encoding_maps_four_codecs() {
+    assert_eq!(super::body_encoding("gzip"), "gzip");
+    assert_eq!(super::body_encoding("BR"), "br");
+    assert_eq!(super::body_encoding(" zstd "), "zstd");
+    assert_eq!(super::body_encoding("Deflate"), "deflate");
+    assert_eq!(super::body_encoding("identity"), "identity");
+    assert_eq!(super::body_encoding("bogus"), "identity");
 }

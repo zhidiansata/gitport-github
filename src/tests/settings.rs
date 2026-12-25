@@ -8,15 +8,14 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
-/// 旧档 parse 往返不得丢 downloadThreads 与 workerMirrors。
+/// 旧档 parse 往返不得丢 workerMirrors 与其余字段。
 #[test]
-fn parse_keeps_download_threads_and_mirrors() {
+fn parse_keeps_mirrors() {
     let raw = r#"{
   "closeToTray": true,
   "mitm": true,
   "winRect": [523, 388, 1784, 1271],
   "githubPAC": true,
-  "downloadThreads": 32,
   "downloadPath": "D:\\下载\\Programs",
   "downloadPopup": true,
   "downloadDoneHideWindow": true,
@@ -30,7 +29,6 @@ fn parse_keeps_download_threads_and_mirrors() {
   ]
 }"#;
     let f = parse(raw);
-    assert_eq!(f.download_threads, 32, "线程数不得在解析中丢失");
     assert_eq!(f.worker_mirrors.len(), 2, "镜像条目不得丢失");
     assert!(f.worker_mirrors.iter().any(|m| m.url.contains("187920")));
 }
@@ -211,11 +209,11 @@ fn save_emits_full_schema_in_canonical_order() {
         mitm: false,
         win_rect: [1, 2, 3, 4],
         github_pac: false,
-        download_threads: 0,
         download_path: String::new(),
         download_popup: true,
-        download_done_hide_window: false,
-        proxy_backup: String::new(),
+            download_done_hide_window: false,
+            accel_threads: 32,
+            proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),
         last_ip: LastIpTable::from_marks(vec![(first.clone(), "140.82.114.6".to_string())]),
@@ -225,6 +223,7 @@ fn save_emits_full_schema_in_canonical_order() {
             template: String::new(),
             invalid: false,
         }],
+        encoding_table: std::collections::HashMap::new(),
     };
     let json = serde_json::to_string_pretty(&f).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -561,4 +560,84 @@ fn git_byte_scrub_clears_ours_in_gbk_config() {
 
     let _ = cfg;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- 压缩能力表：三态查表、申请交集、观察去重 ----------
+
+#[test]
+fn encoding_table_states_and_unknown() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    super::clear_encoding_table();
+    use crate::settings::Encoding;
+    assert_eq!(super::encoding_of("unknown.example"), Encoding::Any);
+    super::set_encoding_for_test("a.example", "br");
+    super::set_encoding_for_test("b.example", "zstd");
+    super::set_encoding_for_test("c.example", "gzip");
+    super::set_encoding_for_test("d.example", "deflate");
+    super::set_encoding_for_test("e.example", "none");
+    assert_eq!(super::encoding_of("A.EXAMPLE"), Encoding::Br);
+    assert_eq!(super::encoding_of("b.example"), Encoding::Zstd);
+    assert_eq!(super::encoding_of("c.example"), Encoding::Gzip);
+    assert_eq!(super::encoding_of("d.example"), Encoding::Deflate);
+    assert_eq!(super::encoding_of("e.example"), Encoding::None);
+    // 坏值/未知字符串按"不知道"处理。
+    super::set_encoding_for_test("f.example", "br;q=1");
+    assert_eq!(super::encoding_of("f.example"), Encoding::Any);
+    super::clear_encoding_table();
+}
+
+#[test]
+fn encoding_accept_intersects_client_ability() {
+    use crate::settings::Encoding;
+    // 五态按标记申请；客户端不支持则不硬塞。
+    assert_eq!(
+        Encoding::Br.accept_value(true, true, true, true),
+        Some("br".to_string())
+    );
+    assert_eq!(Encoding::Br.accept_value(false, true, true, true), None);
+    assert_eq!(
+        Encoding::Zstd.accept_value(true, true, true, true),
+        Some("zstd".to_string())
+    );
+    assert_eq!(
+        Encoding::Gzip.accept_value(true, true, true, true),
+        Some("gzip".to_string())
+    );
+    assert_eq!(
+        Encoding::Deflate.accept_value(true, true, true, true),
+        Some("deflate".to_string())
+    );
+    assert_eq!(Encoding::None.accept_value(true, true, true, true), None);
+    // 未知全发 br,zstd,gzip,deflate，仅客户端支持的进交集。
+    assert_eq!(
+        Encoding::Any.accept_value(true, true, true, true),
+        Some("br, zstd, gzip, deflate".to_string())
+    );
+    assert_eq!(
+        Encoding::Any.accept_value(true, false, true, false),
+        Some("br, gzip".to_string())
+    );
+    assert_eq!(
+        Encoding::Any.accept_value(false, true, false, false),
+        Some("zstd".to_string())
+    );
+    assert_eq!(Encoding::Any.accept_value(false, false, false, false), None);
+}
+
+#[test]
+fn note_encoding_records_once_and_never_overwrites() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    super::clear_encoding_table();
+    use crate::settings::Encoding;
+    // 首次记下；重复记不覆盖；Any 不记；已有值不被别的结论改写。
+    assert!(super::note_encoding_in_memory("x.example", Encoding::Br));
+    assert!(!super::note_encoding_in_memory("x.example", Encoding::Gzip));
+    assert!(!super::note_encoding_in_memory("y.example", Encoding::Any));
+    assert_eq!(super::encoding_of("x.example"), Encoding::Br);
+    assert_eq!(super::encoding_of("y.example"), Encoding::Any);
+    super::clear_encoding_table();
 }

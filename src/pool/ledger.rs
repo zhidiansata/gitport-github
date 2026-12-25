@@ -25,6 +25,20 @@ pub struct H2Upstream {
 /// 通道 id 发号器：进程内唯一，驱动按它自摘出池。
 pub(crate) static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+impl H2Upstream {
+    /// 新通道凭据：id 进程内自增，在途计数清零，关闭钟新起。
+    pub(crate) fn new(ip: String, hosts: Vec<String>, send: SendRequest<Bytes>) -> Self {
+        Self {
+            ip,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            hosts,
+            inflight: Arc::new(AtomicU32::new(0)),
+            close: Arc::new(tokio::sync::Notify::new()),
+            send,
+        }
+    }
+}
+
 /// 一条连接 + 最近使用时刻。
 pub(crate) struct ConnSlot {
     pub(crate) up: H2Upstream,
@@ -42,9 +56,7 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：给一个 host，遍历池内通道，使用说明命中即返回；不看 IP。
-/// 使用说明是节点声明原文（带括号排除），逐条按完整规则判 host 命中——
-/// 括号里的排除项在此真正生效；表外纯 host 走精确相等，照常复用。
+/// 门房：给一个 host，遍历池内通道，使用说明命中即返回，不看 IP；使用说明是节点声明原文（带括号排除）逐条按完整规则判命中，括号排除项在此真正生效，表外纯 host 走精确相等照常复用。
 pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
     for c in g.values() {

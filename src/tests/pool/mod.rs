@@ -1,4 +1,4 @@
-﻿// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
+// TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
 use std::path::PathBuf;
@@ -187,6 +187,35 @@ fn unreadable_routes_triggers_rebuild_and_write() {
     assert!(!doc.ips.is_empty() && !doc.content.is_empty());
 }
 
+/// 分诊表真源在 routes.json：种子可解析、回写不丢，非法行丢弃不污染表。
+#[test]
+fn intent_table_lives_in_routes_json() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let seed = crate::robot::route_store::seed_db();
+    assert_eq!(seed.intent_table.len(), 4, "种子应带四键分诊表");
+    assert_eq!(seed.intent_table[0].intent, "intercept");
+
+    // 非法行（键名不对 / patterns 空）应被丢弃，合法行保留。
+    let raw = r#"{
+      "ips": [],
+      "intentTable": {
+        "intercept": ["collector.github.com"],
+        "bogus": ["x.com"],
+        "cache": []
+      }
+    }"#;
+    let (doc, _) = parse_routes_tolerant(raw, None).expect("坏行只丢该行, 整段仍可解析");
+    assert_eq!(doc.intent_table.len(), 1, "只保留合法行");
+    assert_eq!(doc.intent_table[0].intent, "intercept");
+
+    // 回写：装载种子表后写盘，intentTable 段应带出、且再解析回同样四行。
+    crate::robot::route_store::install_seed_routes();
+    let out = encode_routes();
+    assert!(out.contains("\"intentTable\""), "回写应带 intentTable 段: {out}");
+    let (re, _) = parse_routes_tolerant(&out, None).expect("回写表应可解析");
+    assert_eq!(re.intent_table, seed.intent_table, "回写往返分诊表应一致");
+}
+
 #[test]
 fn encode_routes_roundtrip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -346,7 +375,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     let target = base[2].clone();
     assert_ne!(head_before, target, "测试前提: 目标条目不在表头");
     let file_before = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    cursor_note("github.com", &target, true);
+    cursor_note("github.com", &target);
     // 表序冻结:成功驻留只动内存游标,不动物理顺序、不触发写盘
     assert_eq!(target_ips("github.com")[0], head_before, "表序冻结");
     assert_eq!(
@@ -361,8 +390,8 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     );
 }
 
-#[test]
-fn cursor_cleared_on_failure_then_park_on_success() {
+#[tokio::test]
+async fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
@@ -375,7 +404,7 @@ fn cursor_cleared_on_failure_then_park_on_success() {
     let next = base[1].clone();
 
     // 先驻留 head、并给它一条非零延迟，才能看出失败时是否被清 0。
-    cursor_note("github.com", &head, true);
+    cursor_note("github.com", &head);
     route::set_latency(&head, 500);
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
@@ -383,8 +412,8 @@ fn cursor_cleared_on_failure_then_park_on_success() {
         "前提: 游标驻留 head"
     );
 
-    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选。
-    cursor_note("github.com", &head, false);
+    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选（统一记账 note_failure）。
+    crate::pool::note_failure("github.com", &head, None).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
         Some(""),
@@ -399,7 +428,7 @@ fn cursor_cleared_on_failure_then_park_on_success() {
     assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
 
     // 成功:记号驻留;表序全程未变
-    cursor_note("github.com", &next, true);
+    cursor_note("github.com", &next);
     assert_eq!(crate::robot::hands::cursor_of(&key).as_deref(), Some(next.as_str()));
     let now = target_ips("github.com");
     assert!(
@@ -421,7 +450,7 @@ fn content_host_success_never_parks_cursor() {
         .expect("内容域应有路由")
         .key
         .clone();
-    cursor_note(host, &ip, true);
+    cursor_note(host, &ip);
     assert_eq!(
         crate::robot::hands::cursor_of(&key),
         None,
@@ -460,6 +489,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
+            h1: false,
         },
         None,
     )
@@ -478,6 +508,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
+            h1: false,
         },
         None,
     )

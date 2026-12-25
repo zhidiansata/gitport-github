@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use time::macros::format_description;
 use time::OffsetDateTime;
 
@@ -48,6 +48,12 @@ impl Logger {
                 echo_stdout,
             })),
         }
+    }
+
+    /// 转 LogFn 闭包（多任务共享同一把环形缓冲锁）。
+    pub fn log_fn(&self) -> crate::util::LogFn {
+        let l = self.clone();
+        Arc::new(move |msg: &str| l.log(msg))
     }
 
     pub fn log(&self, msg: &str) {
@@ -140,21 +146,6 @@ pub fn install_panic_hook() {
         crash(&format!("[panic] {info}"));
         default(info);
     }));
-}
-
-/// 长驻任务护栏：panic 只断该任务并取证，进程必须活着。
-fn guard(name: &'static str, f: impl FnOnce()) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        crash(&format!("[panic] {name} 护栏捕获(进程不受影响)"));
-    });
-}
-
-/// 生成一个带护栏的后台任务：代理流量路径的所有后台任务必须经此派生。
-pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || guard(name, f))
-        .ok();
 }
 
 #[cfg(test)]

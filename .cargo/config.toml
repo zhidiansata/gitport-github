@@ -1,4 +1,5 @@
 # Windows-only 项目的构建约定：把 BoringSSL 的 MSVC 坑一次固化，免去每次手动 export。
+# 路径用 TOML 单引号字面量（不转义，单反斜杠原样写）。
 
 [env]
 # 0) C 编译器统一指到 clang-cl（自行定位 MSVC 头文件与库）。原因：
@@ -10,16 +11,16 @@
 #    b) 2026-11-07 的 VS 更新把 v145(14.51) 更新残了（cl.exe 新、include/lib 大半缺失），
 #       修复也没补回来；v143(14.44) 完整，INCLUDE/LIB 下方统一指向它。
 #    切回原生 MSVC 的条件：项目子树的文件监控消失 + v145 修复完好，删掉本段四行即验。
-CC = "D:\\Runtimelibrary\\Visual Studio\\LLVM\\bin\\clang-cl.exe"
-CXX = "D:\\Runtimelibrary\\Visual Studio\\LLVM\\bin\\clang-cl.exe"
-CC_x86_64_pc_windows_msvc = "D:\\Runtimelibrary\\Visual Studio\\LLVM\\bin\\clang-cl.exe"
-CXX_x86_64_pc_windows_msvc = "D:\\Runtimelibrary\\Visual Studio\\LLVM\\bin\\clang-cl.exe"
+CC = 'D:\Runtimelibrary\Visual Studio\LLVM\bin\clang-cl.exe'
+CXX = 'D:\Runtimelibrary\Visual Studio\LLVM\bin\clang-cl.exe'
+CC_x86_64_pc_windows_msvc = 'D:\Runtimelibrary\Visual Studio\LLVM\bin\clang-cl.exe'
+CXX_x86_64_pc_windows_msvc = 'D:\Runtimelibrary\Visual Studio\LLVM\bin\clang-cl.exe'
 
 # 1) 头文件与库路径统一指向完好的 v143 工具集 + Windows SDK 10.0.26100.0。
 #    用途：clang-cl / libclang(bindgen) 的自动探测、rustc 拉起的 link.exe 库解析，
 #    避免它们探测到被更新残了的 v145 空目录。换 SDK/工具集版本时同步改这里。
-INCLUDE = "D:\\Runtimelibrary\\Visual Studio\\buildtools\\VC\\Tools\\MSVC\\14.44.35207\\include;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\ucrt;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\um;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\shared;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\winrt;C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.26100.0\\cppwinrt"
-LIB = "D:\\Runtimelibrary\\Visual Studio\\buildtools\\VC\\Tools\\MSVC\\14.44.35207\\lib\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\ucrt\\x64;C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64"
+INCLUDE = 'D:\Runtimelibrary\Visual Studio\buildtools\VC\Tools\MSVC\14.44.35207\include;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\ucrt;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\winrt;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\cppwinrt'
+LIB = 'D:\Runtimelibrary\Visual Studio\buildtools\VC\Tools\MSVC\14.44.35207\lib\x64;C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\ucrt\x64;C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64'
 
 # 2) VS 生成器的 nasm.targets 在 MSBuild 18 上会报
 #    "XamlTaskFactory ... 客户端没有所需的特权"，BoringSSL 编译中断。

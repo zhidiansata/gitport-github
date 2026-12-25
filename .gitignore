@@ -56,6 +56,7 @@ diag*.txt
 deliverables
 /dist/*.exe.old*
 /dist/*.exe.running-*
+/dist/test-out/
 *.tmp
 *.bin
 logs.json

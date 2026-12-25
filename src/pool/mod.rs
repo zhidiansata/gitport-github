@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::robot::route;
-use crate::robot::route_store::{memo_evict, memo_ips, memo_put};
 pub use crate::robot::hands::cursor_note;
 
 /// 测试专用串行锁：路由表/串发表为进程级全局态。
@@ -47,6 +46,11 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// 建造等待超时统一文案：同一句换尾巴（在途等待/总窗两处超时共用开头）。
+fn build_timeout_err(host: &str, tail: &str) -> String {
+    format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")
+}
+
 /// 排队等建造锁：窗口已尽/等锁超时统一报错；成功返回守卫，持锁期间才准拨号。
 async fn wait_turn<'a>(
     host: &str,
@@ -55,12 +59,13 @@ async fn wait_turn<'a>(
     tail: &str,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
     let wait = deadline.saturating_duration_since(Instant::now());
+    // 窗口已尽（含恰好归零）不再等锁——宁可不拨也不越过硬窗。
     if wait.is_zero() {
-        return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}"));
+        return Err(build_timeout_err(host, tail));
     }
     match tokio::time::timeout(wait, gate.lock()).await {
         Ok(g) => Ok(g),
-        Err(_) => Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")),
+        Err(_) => Err(build_timeout_err(host, tail)),
     }
 }
 
@@ -69,14 +74,7 @@ pub async fn get_or_build(
     host: &str,
     log: &LogFn,
 ) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
-    let Some(targets) = route::dial_targets(host) else {
-        return Err(format!("域名不在路由表({host})"));
-    };
-    if targets.is_empty() {
-        return Err(format!("{host} 候选 IP 全部在边冷却中"));
-    }
-
-    // 池里按 host 使用说明找到通道就复用（含满载，h2 会在服务端配额上排队）。
+    // 池里按 host 使用说明找到通道就复用（含满载，h2 会在服务端配额上排队）；表内有无候选由 dial_upstream 自查自报（"域名不在路由表"/"表内没有可用候选 IP"）。
     if let Some(up) = ledger::cached_for_host(host) {
         return Ok((up, false));
     }
@@ -96,7 +94,7 @@ pub async fn get_or_build(
         // 建造（内容域竞速/其余串发）也受同一硬窗；串发超窗只影响本请求。
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
-            return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底"));
+            return Err(build_timeout_err(host, ", 走兜底"));
         }
         match tokio::time::timeout(remain, crate::robot::dial_upstream(host, log)).await {
             Ok(Err(e)) if e == crate::robot::ERR_ALL_CLAIMED => {
@@ -115,58 +113,14 @@ pub async fn get_or_build(
     }
 }
 
-/// 统一失败记账：三清并发执行、各自独立——摘通道（有 id 才摘）+ 清游标 + 该 IP 延迟清 0 沉底。
-/// 握手失败没有通道对象传 id=None，摘通道那清自动跳过，另外两清照常；任一清缺对象都不牵连其余。
-/// 三清都是瞬时同步写，并发只为表达并列独立、无性能含义。
+/// 统一失败记账：摘通道（有 id 才摘）+ 清游标 + 该 IP 延迟清 0 沉底；三步顺序执行。
 pub async fn note_failure(host: &str, ip: &str, id: Option<u64>) {
-    tokio::join!(
-        async {
-            if let Some(id) = id {
-                ledger::drop_h2_id(id);
-            }
-        },
-        async { crate::robot::hands::cursor_clear(host) },
-        async { route::set_latency(ip, 0) }
-    );
+    if let Some(id) = id {
+        ledger::drop_h2_id(id);
+    }
+    crate::robot::hands::cursor_clear(host);
+    route::set_latency(ip, 0);
 }
-
-/// 表外域名（镜像站）通道统一入口：memo 记忆直取 → 建造锁去重 → robot by-name 建。
-pub async fn get_or_build_by_name(
-    host: &str,
-    log: &LogFn,
-) -> Result<crate::pool::ledger::H2Upstream, String> {
-    if let Some(up) = ledger::cached_for_host(host) {
-        return Ok(up);
-    }
-    // 建造锁去重：同 host 并发申请只放一个进拨号，等锁者骑现成的。
-    let gate = build_lock(host);
-    let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
-    let _guard = wait_turn(host, &gate, deadline, "").await?;
-    let ips = memo_ips(host);
-    // 双检：轮到我时前一位可能刚建成。
-    if let Some(up) = ledger::cached_for_host(host) {
-        return Ok(up);
-    }
-    // 让 robot 建（memo 候选先拨，全灭 DoH 现取）；成败簿记回 memo。
-    let remain = deadline.saturating_duration_since(Instant::now());
-    if remain.is_zero() {
-        return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s)"));
-    }
-    match tokio::time::timeout(remain, crate::robot::dial_by_name(host, &ips, log)).await {
-        Ok(Ok((up, used, failed))) => {
-            for ip in &failed {
-                memo_evict(host, ip);
-            }
-            if ips.is_empty() || used != ips {
-                memo_put(host, used);
-            }
-            Ok(up)
-        }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s), 串发后台继续")),
-    }
-}
-
 
 #[cfg(test)]
 #[path = "../tests/pool/dial_tests.rs"]

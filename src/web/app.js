@@ -55,7 +55,7 @@ function route() {
 }
 window.onhashchange = route;
 
-/* ---------- 状态轮询 ---------- */
+/* 状态轮询 */
 function badge(id, on, onText, offText) {
   const b = $(id);
   b.textContent = on ? onText : offText;
@@ -85,7 +85,7 @@ async function refreshStatus() {
   $('sPoolCount').style.color = total ? 'var(--green)' : '';
 }
 
-/* ---------- 日志增量 ---------- */
+/* 日志增量 */
 /* 日志行着色：按关键字分级（纯前端，零额外请求） */
 function logTone(l) {
   // 顺序即优先级：降级类（冷却/垫底/拦截）先判黄——红先判则黄永远走不到。
@@ -175,12 +175,12 @@ async function clearLogs() {
   document.getElementById('logsBox').textContent = '';
 }
 
-/* ---------- 开关 ---------- */
+/* 开关 */
 async function postJSON(url, body) {
   return (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-GitPort-Request':'1'}, body: JSON.stringify(body || {})})).json();
 }
 
-/* ---------- 孤岛下载器 ---------- */
+/* 孤岛下载器 */
 let dlTimer = null;
 function fmtBytes(n) {
   if (n < 1024) return n + 'B';
@@ -233,9 +233,15 @@ function renderDl(s) {
   $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)
     + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
   const chans = s.channels || [];
-  $('dlChannels').innerHTML = chans.map(c =>
-    '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + (c.alive ? ' · 进行中' : ' · 已停') + '</div>'
-  ).join('');
+  $('dlChannels').innerHTML = chans.map(c => {
+    // 失败来源已由后端从列表移除，这里剩下的：建连中 / 下载中 / 完成。一来源一行。
+    const state = c.reason || (c.alive ? '进行中' : '段完');
+    const want = c.want ? ' / ' + fmtBytes(c.want) : '';
+    const n = c.chan_count ? ' · ' + c.chan_count + ' 通道' : '';
+    const spd = c.speed ? ' · ' + fmtBytes(c.speed) + '/s' : '';
+    return '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + want
+      + n + spd + ' · ' + state + '</div>';
+  }).join('');
 }
 // 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
 $('dlPick').onclick = async () => {
@@ -249,6 +255,18 @@ $('dlPick').onclick = async () => {
   } catch (e) { msg.textContent = '选择失败: ' + e; }
 };
 
+// 打开保存文件夹：用资源管理器打开当前填的路径。
+$('dlOpen').onclick = async () => {
+  const msg = $('dlMsg');
+  const path = $('dlPath').value.trim();
+  if (!path) { msg.textContent = '请先填写保存文件夹'; return; }
+  try {
+    const r = await postJSON('/api/download/open-folder', {path});
+    if (!r.ok) msg.textContent = r.error || '打开失败';
+    else msg.textContent = '';
+  } catch (e) { msg.textContent = '打开失败: ' + e; }
+};
+
 $('dlStart').onclick = async () => {
   // 运行中同一颗按钮 = 取消。
   if ($('dlStart').classList.contains('danger')) {
@@ -258,12 +276,10 @@ $('dlStart').onclick = async () => {
   }
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
-  const thr = parseInt($('dlThreads') && $('dlThreads').value, 10);
   const msg = $('dlMsg');
   if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
   msg.textContent = '启动中…';
   const body = {url, path};
-  if (thr > 0) body.threads = thr; // 留空 = 自动，不覆盖已存值
   let r;
   try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
   if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
@@ -274,17 +290,6 @@ $('dlStart').onclick = async () => {
 /* URL 框悬停 ×：一键清空并聚焦，方便贴下一条。 */
 $('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
 
-/* 线程数下拉（8/16/32，禁手输）：选中即保存；旧档缺值或不在档位上落成 16。 */
-{
-  const sel = $('dlThreads');
-  for (const v of [8, 16, 32]) sel.add(new Option(String(v), String(v)));
-  sel.onchange = async () => {
-    const threads = parseInt(sel.value, 10) || 16;
-    try { await postJSON('/api/settings/downloadThreads', {threads}); }
-    catch (e) { toast('线程数保存失败: ' + e); }
-  };
-}
-
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
   if (!r.ok) alert('操作失败: ' + (r.error || ''));
@@ -293,7 +298,7 @@ async function toggleMitm(on) {
 }
 $('mitmBtn').onclick = () => toggleMitm(!S.mitm);
 
-/* ---------- 设置页 ---------- */
+/* 设置页 */
 function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
@@ -303,18 +308,8 @@ function applySettings(s) {
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
-  // 下载区回填上次的保存目录与线程数。
+  // 下载区回填上次的保存目录。
   if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
-  if ($('dlThreads')) {
-    const allowed = ['8', '16', '32'];
-    if (allowed.includes(String(s.downloadThreads))) {
-      $('dlThreads').value = String(s.downloadThreads);
-    } else {
-      // 旧档 0(自动) 或档位外的值：落成 16 并存盘，一次性迁移。
-      $('dlThreads').value = '16';
-      postJSON('/api/settings/downloadThreads', {threads: 16});
-    }
-  }
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表 */
@@ -335,7 +330,7 @@ $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked
 if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
 if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 
-/* ---------- 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 ---------- */
+/* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */
 let MIRRORS = [];
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
 
@@ -414,7 +409,7 @@ $('mirrorRows').addEventListener('input', e => {
   }
 });
 
-/* ---------- IP 串发测速 ---------- */
+/* IP 串发测速 */
 // 点击 → 全部 IP 串发建通道（TCP+TLS）实测延迟，写排序基线（routes.json）并清空游标；此后顺序由 latency 升序+同 IP 互避接管。
 async function runProbe(btn) {
   const box = $('probeResult');
@@ -444,7 +439,7 @@ async function runProbe(btn) {
 }
 $('probeBtn').onclick = () => runProbe($('probeBtn'));
 
-/* ---------- 启动 ---------- */
+/* 启动 */
 route(); refreshStatus(); refreshLogs(); refreshSettings(); refreshDownload();
 // 页面在后台(挂托盘/切走)时完全停轮询 —— 后台零请求
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 2000);

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `ips` 块一条：IP + 支持的路由键。
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct IpSpec {
     #[serde(default)]
     pub ip: String,
@@ -58,9 +58,8 @@ pub struct NodeIp {
     pub ech: Option<String>,
 }
 
-/// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空。
-/// 裸键保留 `*.` 前缀（做行键/索引键用）；排除项是相对裸键的子域标签，如 viewscreen。
-/// 排除项支持前导 `*`（后缀匹配），如 `*-asset` 命中 `foo-asset`。
+/// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空；裸键保留 `*.` 前缀（做行键/索引键用）。
+/// 排除项是相对裸键的子域标签（如 viewscreen），支持前导 `*`（后缀匹配，如 `*-asset` 命中 `foo-asset`）。
 pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     let raw = raw.trim().trim_end_matches('.');
     let (base, inside) = match raw.find('(') {
@@ -107,8 +106,7 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     })
 }
 
-/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配。
-/// 表内带括号说明的排除项在此真正生效；表外纯 host 走精确相等，照常命中。
+/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配；括号排除项在此真正生效，表外纯 host 走精确相等照常命中。
 pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     let (key, excludes) = split_rule(raw);
     let Ok(row) = RouteRow::build(key, false, excludes) else {
@@ -117,7 +115,7 @@ pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     row.hits(&host.to_ascii_lowercase())
 }
 
-/// host 侧路由行；裸键含自身+子域，`*.` 仅子域，最长键胜。
+/// host 侧路由行；裸键只认自身，`*.` 认子域，括号排除把子域让给自己的显式行。
 pub struct RouteRow {
     /// 裸键（保留 `*.`，无括号）：与 host_index 键一致，落盘/展示用 raw_rule 原文。
     pub key: String,
@@ -125,10 +123,8 @@ pub struct RouteRow {
     pub content: bool,
     /// 去掉 `*.` 的裸域名，全小写。
     bare: String,
-    /// `*.` 前缀：只认子域，裸域不命中。
+    /// `*.` 前缀：认子域，裸域不命中。
     sub_only: bool,
-    /// 具体度 = bare 的字符数；多条同时命中时长的胜。
-    rank: usize,
     /// 括号排除项：命中泛化键但落在这些子域标签上时，本行不命中。
     excludes: Vec<String>,
 }
@@ -166,7 +162,6 @@ impl RouteRow {
             return Err(format!("key {key:?} 不像域名（至少一个点）"));
         }
         Ok(Self {
-            rank: bare.len(),
             key,
             content,
             bare,
@@ -175,60 +170,55 @@ impl RouteRow {
         })
     }
 
-    /// host 命中要求点分隔边界（evilgithub.com 不命中 github.com），且不在括号排除里。
+    /// 裸键只认自身，`*.` 认子域且要求点分隔边界；命中子域时再看括号排除。
     #[inline]
     fn hits(&self, host_lower: &str) -> bool {
-        let base_hit = if host_lower.len() > self.bare.len() && host_lower.ends_with(&self.bare) {
-            host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] == b'.'
+        if self.sub_only {
+            // 通配只认子域：比裸域长、以裸域结尾、边界是点，且不在括号排除里。
+            if host_lower.len() <= self.bare.len()
+                || !host_lower.ends_with(&self.bare)
+                || host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] != b'.'
+            {
+                return false;
+            }
+            !excluded_by(&self.excludes, host_lower, &self.bare)
         } else {
-            !self.sub_only && host_lower == self.bare
-        };
-        if !base_hit || host_lower == self.bare {
-            return base_hit;
+            // 裸键只认精确相等，不再向下覆盖子域。
+            host_lower == self.bare
         }
-        !excluded_by(&self.excludes, host_lower, &self.bare)
     }
 }
 
-/// content 规则：裸键 + 裸域 + 是否仅子域 + 排除项。
+/// content 规则：裸键 + 裸域 + 排除项。
 struct ContentRule {
     key: String,
     bare: String,
-    sub_only: bool,
     excludes: Vec<String>,
 }
 
-/// 一行裸键是否落在某条 content 规则内（含通配覆盖子域，排除项除外）。
+/// 一行裸键是否落在某条 content 规则内（裸键/裸域相等或通配覆盖子域，排除项除外）。
 fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
     rules.iter().any(|r| {
         if key == r.key || key == r.bare {
             return true;
         }
-        let hit = if key.len() > r.bare.len()
+        // 走到这里 key 必不等于裸域（上面已判），只剩子域边界一种命中。
+        let hit = key.len() > r.bare.len()
             && key.ends_with(&r.bare)
-            && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.'
-        {
-            true
-        } else {
-            !r.sub_only && key == r.bare
-        };
+            && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.';
         hit && !excluded_by(&r.excludes, key, &r.bare)
     })
 }
 
-/// 路由行派生：节点 hosts ∪ content 名单裸键，裸键相同处合并排除项；
-/// content 标志按规则命中判定（通配覆盖子域、排除项除外），坏键跳过。
+/// 路由行派生：节点 hosts ∪ content 名单裸键，裸键相同处合并排除项；content 标志按规则命中判定（通配覆盖子域、排除项除外），坏键跳过。
 fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
     let rules: Vec<ContentRule> = content_keys
         .iter()
         .map(|raw| {
             let (key, excludes) = split_rule(raw);
             let lower = key.to_ascii_lowercase();
-            let (sub_only, bare) = match lower.strip_prefix("*.") {
-                Some(rest) => (true, rest.to_string()),
-                None => (false, lower),
-            };
-            ContentRule { key, bare, sub_only, excludes }
+            let bare = lower.strip_prefix("*.").unwrap_or(&lower).to_string();
+            ContentRule { key, bare, excludes }
         })
         .collect();
 
@@ -338,25 +328,9 @@ pub fn route_for(host: &str) -> Option<Hit> {
     let idx = match memo.get(host) {
         Some(v) => *v,
         None => {
-            // 转小写；每个 host 只算一次，结果进 memo。
+            // 转小写；每个 host 只算一次，结果进 memo；括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。
             let lower = host.to_ascii_lowercase();
-            let mut best: Option<usize> = None;
-            for (i, r) in topo.rows.iter().enumerate() {
-                if !r.hits(&lower) {
-                    continue;
-                }
-                // 同 rank 时更具体的声明胜（避免靠表内顺序）。
-                let better = match best {
-                    None => true,
-                    Some(b) => {
-                        let cur = &topo.rows[b];
-                        r.rank > cur.rank || (r.rank == cur.rank && r.sub_only && !cur.sub_only)
-                    }
-                };
-                if better {
-                    best = Some(i);
-                }
-            }
+            let best = topo.rows.iter().position(|r| r.hits(&lower));
             if memo.len() < 4096 {
                 memo.insert(host.to_string(), best);
             }
@@ -366,26 +340,35 @@ pub fn route_for(host: &str) -> Option<Hit> {
     Some(Hit { topo, idx })
 }
 
+/// 迭代器 → 去重展开 NodeIp（ip/latency/ech），来源序。
+fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
+    let mut out: Vec<NodeIp> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for node in it {
+        if !seen.insert(node.ip.as_str()) {
+            continue;
+        }
+        out.push(NodeIp {
+            ip: node.ip.clone(),
+            latency: node.latency.load(Ordering::Relaxed),
+            ech: node.ech.clone(),
+        });
+    }
+    out
+}
+
 /// 查询管线：host → 邻接节点展开 IP → 去重；None = 不在表，Some(空) = 表坏。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = route_for(host)?.idx;
     let key = &topo.rows[row_idx].key;
-    let mut out: Vec<NodeIp> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for &ni in topo.host_index.get(key).into_iter().flatten() {
-        let node = &topo.nodes[ni];
-        let ip = &node.ip;
-        if !seen.insert(ip.as_str()) {
-            continue;
-        }
-        out.push(NodeIp {
-            ip: ip.clone(),
-            latency: node.latency.load(Ordering::Relaxed),
-            ech: node.ech.clone(),
-        });
-    }
-    Some(out)
+    let nodes = topo
+        .host_index
+        .get(key)
+        .into_iter()
+        .flatten()
+        .map(|&ni| &topo.nodes[ni]);
+    Some(collect_nodes(nodes))
 }
 
 /// 按 IP 反查节点声明的全部路由键（通道使用说明）；不在表内返回 None。
@@ -413,19 +396,7 @@ pub fn probe_targets() -> Vec<NodeIp> {
         Some(t) => t.clone(),
         None => return Vec::new(),
     };
-    let mut out: Vec<NodeIp> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for node in &topo.nodes {
-        if !seen.insert(node.ip.as_str()) {
-            continue;
-        }
-        out.push(NodeIp {
-            ip: node.ip.clone(),
-            latency: node.latency.load(Ordering::Relaxed),
-            ech: node.ech.clone(),
-        });
-    }
-    out
+    collect_nodes(topo.nodes.iter())
 }
 
 /// 受管（会进代理、有路由行）的域名？

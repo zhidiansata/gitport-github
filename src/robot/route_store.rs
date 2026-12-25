@@ -1,9 +1,7 @@
-//! 路由表装载与落盘：读 routes.json、容错解析、种子重建、节点构造、表外域名候选记忆。
-//! 归属机器人：路由表是拨号拓扑，种子与实测延迟都由这里读写。
+//! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造；归属机器人，路由表是拨号拓扑，实测延迟由这里读写。
 
 use crate::util::{lock, LogFn};
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,137 +11,54 @@ use crate::robot::route;
 /// 路由表文件名：ips 节点实测数据，手改入口。
 const ROUTES_FILE: &str = "routes.json";
 
-/// 本次启动是否由远程种子重建（磁盘表读不到/坏损且拉取成功）。
-/// serial_load 发生在 tokio runtime 之前，用标志传给启动后触发 IP 测速。
-pub static REMOTE_SEED_REBUILT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 远程种子源：磁盘 routes.json 读不到/坏损时才拉，平时零联网。
-#[cfg(not(test))]
-const SEED_URL: &str = "https://save.187920.xyz/json/routes.json";
-
-/// 同步拉取远程种子（WinINET 直连；发生在 tokio runtime 建立之前，不能 async）。
-/// 返回原始 JSON 文本；失败一律 None，由调用方决定降级。
-#[cfg(not(test))]
-fn fetch_remote_seed(log: Option<&LogFn>) -> Option<String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Networking::WinInet::{
-        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
-        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_OPTION_CONNECT_TIMEOUT,
-        INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPEN_TYPE_DIRECT,
-    };
-
-    let url: Vec<u16> = SEED_URL.encode_utf16().chain(std::iter::once(0)).collect();
-    let agent: Vec<u16> = "gitport-seed\0".encode_utf16().collect();
-    unsafe {
-        // DIRECT：不读系统 PAC（上一轮可能把 PAC 指向本代理），避免自循环。
-        let root = InternetOpenW(
-            PCWSTR(agent.as_ptr()),
-            INTERNET_OPEN_TYPE_DIRECT.0,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if root.is_null() {
-            return None;
-        }
-        let timeout = 8000u32;
-        let _ = InternetSetOptionW(
-            Some(root as *const _),
-            INTERNET_OPTION_CONNECT_TIMEOUT,
-            Some(&timeout as *const _ as *const std::ffi::c_void),
-            4,
-        );
-        let _ = InternetSetOptionW(
-            Some(root as *const _),
-            INTERNET_OPTION_RECEIVE_TIMEOUT,
-            Some(&timeout as *const _ as *const std::ffi::c_void),
-            4,
-        );
-        let handle = InternetOpenUrlW(
-            root,
-            PCWSTR(url.as_ptr()),
-            None,
-            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE,
-            None,
-        );
-        if handle.is_null() {
-            let _ = InternetCloseHandle(root);
-            return None;
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
-        let mut got = 0u32;
-        loop {
-            if InternetReadFile(
-                handle,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
-                &mut got,
-            )
-            .is_err()
-            {
-                break;
-            }
-            if got == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..got as usize]);
-            if out.len() > 2 * 1024 * 1024 {
-                break; // 异常超大响应止步，不当种子
-            }
-        }
-        let _ = InternetCloseHandle(handle);
-        let _ = InternetCloseHandle(root);
-        match String::from_utf8(out) {
-            Ok(s) if !s.trim().is_empty() => Some(s),
-            _ => {
-                if let Some(l) = log {
-                    l("[串发] 远程种子响应为空或非 UTF-8");
-                }
-                None
-            }
-        }
-    }
-}
-
-/// 种子来源：生产拉远程，测试读离线夹具（不联网、可重复）。
-#[cfg(not(test))]
-fn rebuild_seed(log: Option<&LogFn>) -> TopoDoc {
-    let Some(raw) = fetch_remote_seed(log) else {
-        return TopoDoc::default();
-    };
-    parse_routes_tolerant(&raw, log)
-        .map(|(d, _)| d)
-        .unwrap_or_default()
-}
-
+/// 测试离线夹具种子（不联网、可重复）；生产无内置种子，routes.json 随发布包提供。
 #[cfg(test)]
 const TEST_SEED: &str = include_str!("../tests/fixtures/routes_seed.json");
 
+/// 测试专用：用离线夹具装基线表。
 #[cfg(test)]
-fn rebuild_seed(_log: Option<&LogFn>) -> TopoDoc {
+pub(crate) fn seed_db() -> TopoDoc {
     parse_routes_tolerant(TEST_SEED, None)
         .map(|(d, _)| d)
         .unwrap_or_default()
 }
 
-/// 测试专用：用离线夹具种子装基线表。
+/// 坏表兜底：生产无内置种子 → 空表启动不写盘；测试读离线夹具重建（可重复）。
+#[cfg(not(test))]
+fn recover_broken(log: Option<&LogFn>) -> (TopoDoc, bool) {
+    if let Some(l) = log {
+        l("[串发] 无内置种子, 空表启动, 磁盘文件不动");
+    }
+    (TopoDoc::default(), false)
+}
+
 #[cfg(test)]
-pub(crate) fn seed_db() -> TopoDoc {
-    rebuild_seed(None)
+fn recover_broken(log: Option<&LogFn>) -> (TopoDoc, bool) {
+    let doc = parse_routes_tolerant(TEST_SEED, log)
+        .map(|(d, _)| d)
+        .unwrap_or_default();
+    let seeded = !doc.ips.is_empty();
+    (doc, seeded)
 }
 
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 路由表文档：ips 实测数据 + content 名单 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
+/// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单；真源在 routes.json 人手可改，settings.json 不再持有此表。
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub(crate) struct IntentRow {
+    pub(crate) intent: String,
+    pub(crate) patterns: Vec<String>,
+}
+
+/// 路由表文档：ips 实测数据 + content 名单 + intentTable 分诊表（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
 pub(crate) struct TopoDoc {
     pub(crate) ips: Vec<route::IpSpec>,
     pub(crate) content: Vec<String>,
-    /// 运行记忆：表外域名 → 候选 IP（DoH 解析结果落盘，拨号直用）。
-    pub(crate) memo: Vec<(String, Vec<String>)>,
+    /// 总机分诊表：四键去向各自的网址模式清单，随 routes.json 分发、人手可改。
+    pub(crate) intent_table: Vec<IntentRow>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
@@ -199,39 +114,42 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
         }
     }
 
-    // memo：运行记忆，host 为键、ip 数组为值；坏行丢弃，单 host 封顶 8 个 IP。
-    if let Some(serde_json::Value::Object(map)) = obj.get("memo") {
-        for (host, ips) in map {
-            let host = host.trim();
-            if host.is_empty() {
-                salvaged = true;
-                continue;
+    // intentTable 总机分诊表（人手可改）：对象形式，键=去向四键、值=模式数组；坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺 = 空表（全部请求落直连）。
+    if let Some(value) = obj.get("intentTable") {
+        if let Some(map) = value.as_object() {
+            // 先收合法行，再按固定四键顺序输出：serde_json::Map 无序，直接遍历会让表顺序（及写回顺序）随字母序漂移，影响分诊优先级。
+            let mut found: Vec<(String, Vec<String>)> = Vec::new();
+            for (intent, pats) in map {
+                let intent = intent.trim();
+                let patterns: Vec<String> = match pats.as_array() {
+                    Some(a) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(str::to_string)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if !matches!(intent, "intercept" | "download" | "cache" | "shard")
+                    || patterns.is_empty()
+                {
+                    say("[串发] routes[intentTable] 非法行丢弃".into());
+                    continue;
+                }
+                found.push((intent.to_string(), patterns));
             }
-            let Some(list) = ips.as_array() else {
-                salvaged = true;
-                say(format!("[串发] memo[{host}] 格式不对, 该行丢弃"));
-                continue;
-            };
-            let ips: Vec<String> = list
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                .take(8)
-                .collect();
-            if ips.is_empty() {
-                salvaged = true;
-                continue;
+            for intent in ["intercept", "download", "cache", "shard"] {
+                if let Some((_, patterns)) = found.iter().find(|(k, _)| k == intent) {
+                    doc.intent_table.push(IntentRow {
+                        intent: intent.to_string(),
+                        patterns: patterns.clone(),
+                    });
+                }
             }
-            doc.memo.push((host.to_ascii_lowercase(), ips));
+        } else {
+            say("[串发] routes[intentTable] 段写坏(应为对象), 该段丢弃(空表直连)".into());
         }
-        doc.memo.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    // mirrors* 段全停读：镜像唯一真源是 settings.workerMirrors 注册表。
-    for k in obj.keys() {
-        if k.starts_with("mirrors") {
-            say(format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
-        }
-    }
     Some((doc, salvaged))
 }
 
@@ -268,17 +186,17 @@ pub(crate) fn encode_routes() -> String {
         parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
     }
 
-    // memo 运行记忆：host 为键一行一 host（与 ips 段逐字段排版区分），人手可编辑。
-    let memo = memo_snapshot();
-    if !memo.is_empty() {
-        let lines: Vec<String> = memo
+    // intentTable 总机分诊表：对象形式，键=去向、值=模式数组；从内存当前表写回，空表不写键（缺键=空表直连）。
+    let intents = crate::server::mitm::intent::rows_snapshot();
+    if !intents.is_empty() {
+        let rows: Vec<String> = intents
             .iter()
-            .map(|(host, ips)| {
-                let list: Vec<String> = ips.iter().map(json_of).collect();
-                format!("    {}: [{}]", json_of(host), list.join(", "))
+            .map(|r| {
+                let pats: Vec<String> = r.patterns.iter().map(json_of).collect();
+                format!("    {}: [{}]", json_of(&r.intent), pats.join(", "))
             })
             .collect();
-        parts.push(format!("  \"memo\": {{\n{}\n  }}", lines.join(",\n")));
+        parts.push(format!("  \"intentTable\": {{\n{}\n  }}", rows.join(",\n")));
     }
 
     format!("{{\n{}\n}}\n", parts.join(",\n"))
@@ -290,61 +208,6 @@ fn json_of<T: Serialize>(v: &T) -> String {
 
 /// routes.json 写盘互斥。
 static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
-
-/* ---------- memo 运行记忆（表外域名 → 候选 IP）---------- */
-
-/// memo 内存态：加载时从 routes.json memo 段播种。
-static MEMO: std::sync::OnceLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
-
-fn memo_lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<String>>> {
-    lock(MEMO.get_or_init(|| Mutex::new(HashMap::new())))
-}
-
-/// 单 host 候选封顶（与解析段一致）。
-const MEMO_IPS_CAP: usize = 8;
-/// memo 总量上限（host 数）：下载来源 = 镜像注册表，自然有界，这里只防失控。
-const MEMO_HOSTS_CAP: usize = 64;
-
-fn memo_snapshot() -> Vec<(String, Vec<String>)> {
-    let mut v: Vec<(String, Vec<String>)> = memo_lock().iter().map(|(k, i)| (k.clone(), i.clone())).collect();
-    v.sort_by(|a, b| a.0.cmp(&b.0));
-    v
-}
-
-/// 记忆查询：无记录返回空。
-pub(crate) fn memo_ips(host: &str) -> Vec<String> {
-    memo_lock().get(host).cloned().unwrap_or_default()
-}
-
-/// 写入/更新一个 host 的候选（变化才写盘）。
-pub(crate) fn memo_put(host: &str, ips: Vec<String>) {
-    let mut g = memo_lock();
-    if g.get(host) == Some(&ips) {
-        return;
-    }
-    if g.len() >= MEMO_HOSTS_CAP && !g.contains_key(host) {
-        g.clear(); // 纯加速用途，满则整表重来
-    }
-    g.insert(host.to_string(), ips.into_iter().take(MEMO_IPS_CAP).collect());
-    drop(g);
-    save_routes_now();
-}
-
-/// 淘汰一个拨败 IP；剔空整条移除（变化才写盘）。
-pub(crate) fn memo_evict(host: &str, ip: &str) {
-    let mut g = memo_lock();
-    let Some(list) = g.get_mut(host) else { return };
-    let before = list.len();
-    list.retain(|x| x != ip);
-    if list.len() == before {
-        return;
-    }
-    if list.is_empty() {
-        g.remove(host);
-    }
-    drop(g);
-    save_routes_now();
-}
 
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -382,14 +245,10 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     // 健康 = ips 非空即可：content 名单缺失也能装表，不因此重建抹掉手调节点。
     let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| !*salvaged && !d.ips.is_empty());
 
-    // memo 与表健康无关：先取出（无论表坏不坏，解析出的记忆照单全收）。
-    let parsed_memo = parsed.as_ref().map(|(d, _)| d.memo.clone()).unwrap_or_default();
-    // 远程种子拉取失败时只装空表，不写盘——绝不把磁盘上未损坏的旧表抹成空表。
-    let mut seed_failed = false;
+    let mut seeded = false;
     let mut doc = if healthy {
         parsed.expect("healthy 已确认有解析结果").0
     } else {
-        // 读不到（文件缺失/IO 失败/解析失败/段坏或缺）：备份原文件，按内置种子重建并写盘。
         let why = match (&raw, &parsed) {
             (None, _) => "文件读不到",
             (Some(_), None) => "解析失败",
@@ -397,32 +256,17 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             (Some(_), Some(_)) => "无 ips 节点",
         };
         if let Some(l) = log.as_ref() {
-            l(&format!("[串发] routes.json {why}, 拉远程种子重建并写盘"));
+            l(&format!("[串发] routes.json {why}"));
         }
         if raw.is_some() && std::fs::copy(&path, path.with_extension("json.bak")).is_ok() {
             if let Some(l) = log.as_ref() {
                 l("[串发] 原文件已备份为 routes.json.bak");
             }
         }
-        let seeds = rebuild_seed(log.as_ref());
-        if seeds.ips.is_empty() {
-            // 拉不到远程种子：保留空表不写盘，别把磁盘上的旧表抹成空的。
-            seed_failed = true;
-            if let Some(l) = log.as_ref() {
-                l("[串发] 远程种子拉取失败, 本次以空表启动, 磁盘文件不动");
-            }
-            TopoDoc::default()
-        } else {
-            // 远程种子重建成功：标记本次启动需要跑一次 IP 测速（runtime 起来后触发）。
-            REMOTE_SEED_REBUILT.store(true, std::sync::atomic::Ordering::SeqCst);
-            TopoDoc {
-                ips: seeds.ips,
-                content: seeds.content,
-                memo: Vec::new(),
-            }
-        }
+        let (seeds, ok) = recover_broken(log.as_ref());
+        seeded = ok;
+        seeds
     };
-    doc.memo = parsed_memo;
 
     let mut nodes = Vec::with_capacity(doc.ips.len());
     let mut dropped = 0usize;
@@ -446,15 +290,11 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             }
         }
     }
-    let need_write = (!healthy || dropped > 0) && !seed_failed;
+    let need_write = seeded || dropped > 0;
     route::install(nodes, doc.content);
+    // 分诊表：磁盘读到就用；缺段/全坏 = 空表（全部请求落直连），修好 routes.json 重启即恢复。
+    crate::server::mitm::intent::install_rows(doc.intent_table);
     crate::robot::hands::serial_install(&last_ip);
-    {
-        let mut g = memo_lock();
-        for (host, ips) in doc.memo {
-            g.insert(host, ips);
-        }
-    }
     // 只有读不到/内容坏才写盘；健康启动一个字节都不动。
     if need_write {
         write_routes_file(&path);
@@ -501,4 +341,5 @@ pub(crate) fn install_seed_routes() {
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
     route::install(nodes, seeds.content);
+    crate::server::mitm::intent::install_rows(seeds.intent_table);
 }

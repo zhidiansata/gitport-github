@@ -3,7 +3,7 @@ use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
 use crate::settings;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,6 @@ use std::sync::Arc;
 const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLE_CSS: &str = include_str!("web/style.css");
 const APP_JS: &str = include_str!("web/app.js");
-/// 部署教程截图（五步图，编译期内嵌 WebP q=75）。
-const GUIDE_IMAGES: [&[u8]; 5] = [
-    include_bytes!("web/guide/step1.webp"),
-    include_bytes!("web/guide/step2.webp"),
-    include_bytes!("web/guide/step3.webp"),
-    include_bytes!("web/guide/step4.webp"),
-    include_bytes!("web/guide/step5.webp"),
-];
 
 #[derive(Clone)]
 pub struct App {
@@ -32,8 +24,7 @@ pub struct App {
 impl App {
     /// LogFn 拼装的唯一出口。
     fn log_fn(&self) -> crate::util::LogFn {
-        let logs = self.logs.clone();
-        Arc::new(move |m: &str| logs.log(m))
+        self.logs.log_fn()
     }
 }
 
@@ -87,7 +78,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route("/", axum::routing::get(index))
         .route("/style.css", axum::routing::get(style))
         .route("/app.js", axum::routing::get(app_js))
-        .route("/guide/{file}", axum::routing::get(guide_img))
         .route("/proxy.pac", axum::routing::get(proxy_pac))
         .route("/api/status", axum::routing::get(api_status))
         .route("/api/logs", axum::routing::get(api_logs))
@@ -111,10 +101,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_download_done_hide),
         )
         .route(
-            "/api/settings/downloadThreads",
-            axum::routing::post(api_download_threads),
-        )
-        .route(
             "/api/settings/workerMirrors",
             axum::routing::post(api_worker_mirrors),
         )
@@ -126,6 +112,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route(
             "/api/download/pick-folder",
             axum::routing::post(api_pick_folder),
+        )
+        .route(
+            "/api/download/open-folder",
+            axum::routing::post(api_open_folder),
         )
         .route("/api/download", axum::routing::post(api_download).get(api_download_status))
         .route(
@@ -200,19 +190,6 @@ async fn style() -> Response {
 
 async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
-}
-
-/// /guide/stepN.webp → GUIDE_IMAGES[n-1]；其余 404。
-async fn guide_img(Path(file): Path<String>) -> Response {
-    let n = file
-        .strip_prefix("step")
-        .and_then(|s| s.strip_suffix(".webp"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| (1..=GUIDE_IMAGES.len()).contains(n));
-    match n {
-        Some(n) => static_asset(GUIDE_IMAGES[n - 1], "image/webp"),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
 }
 /// 分流 PAC：host 名单来自路由表；统计信标拉黑（DNS 污染域直连挂死拖页面，命中回必败代理秒死）。
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
@@ -367,12 +344,9 @@ struct OnBody {
 struct DownloadBody {
     url: String,
     path: String,
-    /// 线程数（并发通道上限）；缺省/0 = 自动，不覆盖已存值。
-    #[serde(default)]
-    threads: Option<u32>,
 }
 
-/// 启动下载：URL + 本地保存路径 + 线程数交给孤岛下载器。
+/// 启动下载：URL + 本地保存路径交给孤岛下载器。
 async fn api_download(
     State(st): State<Arc<App>>,
     axum::Json(body): axum::Json<DownloadBody>,
@@ -384,12 +358,6 @@ async fn api_download(
     }
     if path.is_empty() {
         return err_json("请填写保存路径");
-    }
-    if let Some(t) = body.threads {
-        let t = t.min(crate::server::mitm::download::MAX_K as u32);
-        if let Err(e) = settings::set_download_threads(t) {
-            return err_json(format!("线程数保存失败: {e}"));
-        }
     }
     // 路径记忆：下次打开页面回填。
     if let Err(e) = settings::set_download_path(path.clone()) {
@@ -488,7 +456,6 @@ struct SettingsResp {
     close_to_tray: bool,
     #[serde(rename = "githubPAC")]
     github_pac: bool,
-    download_threads: u32,
     download_path: String,
     download_popup: bool,
     download_done_hide_window: bool,
@@ -500,7 +467,6 @@ async fn api_settings() -> Response {
         autostart: settings::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
-        download_threads: settings::download_threads(),
         download_path: settings::download_path(),
         download_popup: settings::download_popup(),
         download_done_hide_window: settings::download_done_hide_window(),
@@ -508,8 +474,7 @@ async fn api_settings() -> Response {
     })
 }
 
-/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）。
-/// 选完立即落盘记住，不必等点“开始下载”。
+/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）；选完立即落盘记住，不必等点“开始下载”。
 async fn api_pick_folder() -> Response {
     let picked = tokio::task::spawn_blocking(pick_folder_blocking)
         .await
@@ -521,6 +486,26 @@ async fn api_pick_folder() -> Response {
             Err(e) => err_json(e),
         },
         None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenFolderBody {
+    path: String,
+}
+
+/// 用资源管理器打开保存文件夹。路径不存在直接报错，不替用户建目录。
+async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
+    let path = body.path.trim().to_string();
+    if path.is_empty() {
+        return err_json("请先填写保存文件夹");
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return err_json(format!("文件夹不存在: {path}"));
+    }
+    match std::process::Command::new("explorer").arg(&path).spawn() {
+        Ok(_) => ok_json(),
+        Err(e) => err_json(format!("打开失败: {e}")),
     }
 }
 
@@ -587,18 +572,6 @@ async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
-}
-
-#[derive(Deserialize)]
-struct ThreadsBody {
-    /// 0 = 自动。
-    threads: u32,
-}
-
-/// 下载线程数（下拉选中即存，不必等开始下载）。
-async fn api_download_threads(axum::Json(body): axum::Json<ThreadsBody>) -> Response {
-    let t = body.threads.min(crate::server::mitm::download::MAX_K as u32);
-    on_flag_response(settings::set_download_threads(t))
 }
 
 async fn api_github_pac(

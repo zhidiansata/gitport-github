@@ -12,7 +12,7 @@ use crate::settings;
 use crate::util::{lock, LogFn};
 use hands::Dialed;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
@@ -25,8 +25,7 @@ pub(crate) enum HostClass {
     Session,
 }
 
-/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发。
-/// 总机的拦截/下载/缓存分诊与此处无关，不查那张表。
+/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发；总机的拦截/下载/缓存分诊与此无关，不查那张表。
 pub(crate) fn host_class(host: &str) -> HostClass {
     if route::is_content(host) {
         HostClass::Race
@@ -37,8 +36,7 @@ pub(crate) fn host_class(host: &str) -> HostClass {
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
-/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序。
-/// 游标不在这里插队——有游标走 serial_dial_skip 的第一段单独拨，候选表只在无游标时才加载。
+/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序；游标不在此插队——有游标走 serial_dial_skip 第一段单独拨，候选表只在无游标时才加载。
 fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..circle.len()).collect();
     order.sort_by_key(|&i| {
@@ -52,6 +50,8 @@ fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
+    /// h1 腿（download 专用）：表内无SNI + ALPN 只报 http/1.1（3b0bef8 配方），不选 ECH。
+    pub h1: bool,
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -84,18 +84,47 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
-/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后，
-/// 才加载候选按延迟从低到高串发。成功驻留游标，候选全试完仍败才报错。
+/// 串发腿共用段：认领（仅 TLS/池腿；被别的 host 占着返回 None）→ 计时拨号 → 放认领。
+/// 拨法：h1 走无SNI 配方（不选 ECH），TLS 腿带 ech 走双信封否则普通握手；日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
+async fn try_leg(
+    ip: &str,
+    host: &str,
+    tls_handshake: bool,
+    h1: bool,
+    ech: Option<&str>,
+) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
+    use hands::{claim_dial, dial_one, dial_one_ech, release_dial};
+    // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
+    let claim = tls_handshake;
+    if claim && !claim_dial(ip) {
+        return None;
+    }
+    let t0 = Instant::now();
+    let result = if h1 {
+        hands::dial_ip_h1(ip).await
+    } else {
+        match (tls_handshake, ech) {
+            (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
+            _ => dial_one(ip, tls_handshake).await,
+        }
+    };
+    if claim {
+        release_dial(ip);
+    }
+    Some((result, t0.elapsed()))
+}
+
+/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后才加载候选按延迟从低到高串发，成功驻留游标，候选全试完仍败才报错。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
     use crate::pool::note_failure;
-    use hands::{claim_dial, cursor_commit, cursor_for, dial_one,
-        dial_one_ech, release_dial};
+    use hands::{cursor_commit, cursor_for};
     let DialSkip {
         host,
         tls_handshake,
+        h1,
     } = req;
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
@@ -104,17 +133,10 @@ pub async fn serial_dial_skip(
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
 
-    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表 ——
-    // 游标只存 IP，不带该 IP 的 ech 配置：游标腿走普通拨号，失败作废后第二段会带完整信息重试。
+    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表；游标只存 IP 不带 ech 配置走普通拨号，失败作废后第二段带完整信息重试 ——
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
-            let claim = tls_handshake;
-            if !claim || claim_dial(&cursor_ip) {
-                let t0 = Instant::now();
-                let result = dial_one(&cursor_ip, tls_handshake).await;
-                if claim {
-                    release_dial(&cursor_ip);
-                }
+            if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, h1, None).await {
                 match result {
                     Ok(conn) => {
                         return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
@@ -125,7 +147,7 @@ pub async fn serial_dial_skip(
                                 log(&format!(
                                     "[串发] {host} 游标 {cursor_ip} 失败({}) {}ms, 作废转候选串发",
                                     brief_err(&e.to_string()),
-                                    t0.elapsed().as_millis()
+                                    dt.as_millis()
                                 ));
                             }
                         }
@@ -148,22 +170,12 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for &ci in order.iter() {
         let p = &circle[ci];
-        // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
-        let claim = tls_handshake;
-        if claim && !claim_dial(&p.ip) {
+        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。h1 腿走无SNI 配方，不选 ECH。
+        let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, h1, p.ech.as_deref()).await
+        else {
             continue;
-        }
-        tried += 1;
-        let t0 = Instant::now();
-        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
-        let result = match (tls_handshake, &p.ech) {
-            (true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
-            _ => dial_one(&p.ip, tls_handshake).await,
         };
-        if claim {
-            release_dial(&p.ip);
-        }
-        let dt = t0.elapsed();
+        tried += 1;
         // 失败才留行（限速）；成功腿必有 [上游] 行。
         if let (Some(log), Err(e)) = (log, &result) {
             if serial_try_allowed(host) {
@@ -209,23 +221,29 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。
-pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
-    use hands::dial_one;
+/// 内容域竞速内核：全部候选 IP 同时拨（每条腿由 leg 决定拨成什么），首个成功的胜出，其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
+async fn race_dial<F, Fut>(host: &str, mut leg: F) -> Result<(Dialed, String), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Dialed>> + Send + 'static,
+{
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
     for node in cands {
         let tx2 = tx.clone();
+        let ip = node.ip;
+        let fut = leg(ip.clone());
         tokio::spawn(async move {
-            match dial_one(&node.ip, false).await {
+            match fut.await {
                 Ok(conn) => {
-                    let _ = tx2.send(Ok((conn, node.ip.clone()))).await;
+                    let _ = tx2.send(Ok((conn, ip))).await;
                 }
                 Err(e) => {
-                    let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
+                    let _ = tx2.send(Err(format!("{ip} 拨号失败({e})"))).await;
                 }
             }
         });
@@ -235,13 +253,25 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     let mut last: Option<String> = None;
     loop {
         match rx.recv().await {
-            Some(Ok((conn, ip))) => return Ok((conn, ip)),
+            Some(Ok(won)) => return Ok(won),
             Some(Err(e)) => last = Some(e),
             None => {
                 return Err(last.unwrap_or_else(|| format!("{host} TCP 竞速全败")));
             }
         }
     }
+}
+
+/// 内容域 TCP 竞速（仅 MITM 关隧道用）：每条腿拨到裸 TCP；会话域不进。
+pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
+    use hands::dial_one;
+    race_dial(host, |ip| async move { dial_one(&ip, false).await }).await
+}
+
+/// 内容域 h1 竞速（下载器直连腿用）：每条腿拨 TCP 后接着做无 SNI 的 h1 握手（表内直连配方 3b0bef8）。
+pub(crate) async fn race_h1(host: &str) -> Result<(Dialed, String), String> {
+    use hands::dial_ip_h1;
+    race_dial(host, |ip| async move { dial_ip_h1(&ip).await }).await
 }
 
 /* ---------- h2 通道诞生 ---------- */
@@ -253,7 +283,6 @@ pub async fn h2_from_dialed(
     ip: &str,
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
-    use ledger::NEXT_ID;
     // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度不预分配内存，连接级须一次给足。
     let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
     let mut cb = h2::client::Builder::new();
@@ -279,26 +308,17 @@ pub async fn h2_from_dialed(
     } else {
         vec![host.to_string()]
     };
-    // id 建连时定下，驱动据此精确自摘。
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let close = Arc::new(tokio::sync::Notify::new());
-    // 连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
+    // id 建连时定下，驱动据此精确自摘；连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
+    let up = H2Upstream::new(ip.to_string(), hosts, send);
     ledger::spawn_conn_driver(ledger::ConnDriver {
-        ip: ip.to_string(),
-        id,
+        ip: up.ip.clone(),
+        id: up.id,
         conn,
         session,
-        close: close.clone(),
+        close: up.close.clone(),
         log: log.clone(),
     });
-    Ok(H2Upstream {
-        ip: ip.to_string(),
-        id,
-        hosts,
-        inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        close,
-        send,
-    })
+    Ok(up)
 }
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
@@ -310,6 +330,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         DialSkip {
             host,
             tls_handshake: true,
+            h1: false,
         },
         Some(log),
     )
@@ -317,7 +338,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
     .map_err(|e| e.to_string())?;
     let dial_ms = t_dial.elapsed().as_millis();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 先入库再交付：一条通道一个坑，按 id 收录。
+    // 默认先入库再交付；detach 通道交给 download 副本池，不进公共池（不受 20s 闲置焚毁）。
     let up = ledger::store_h2(up);
     // ECH 腿按候选实况打标，不冒充无SNI。
     let via_ech = route::dial_targets(host)
@@ -464,84 +485,29 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     dial_h2_race(host, log).await
 }
 
-/// 表外镜像站建通道：真 SNI + 证书不校验 + 固定 h2，先拨 memo 候选，全灭 DoH 现取重拨一轮。
-/// 返回 (入池通道, 实际参拨候选, 拨败 IP)，记忆簿记归池子。
-pub(crate) async fn dial_by_name(
-    host: &str,
-    ips: &[String],
-    log: &LogFn,
-) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
-    if !ips.is_empty() {
-        match dial_name_race(host, ips, log).await {
-            Ok((up, failed)) => return Ok((up, ips.to_vec(), failed)),
-            Err((failed, e)) => {
-                (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
-            }
-        }
+/// h1.1 拨号统一入口（viewscreen 类单流域用）：内容域全候选并发竞速（每条腿无 SNI 的 h1 连接）；会话域走无SNI 串发（游标/候选照旧，3b0bef8 配方）。
+/// 表外走 SNI=host 现成 h1 拨号；返回 (裸 TLS 连接, 端点描述)，hyper http1 握手交调用方（upstream::h1_connect）。
+pub(crate) async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
+    if route::is_content(host) {
+        // 内容域（如 release-assets）：候选并发拨，谁先通用谁；走串发每个死 IP 干等 1.5s 超时，且被 h2 池认领跳过候选（实测 4 个候选只试 1 个就判死）。
+        return race_h1(host).await;
     }
-    // 全灭 → 点名要 IP（系统 DNS + 三家 DoH 四路并发现取），封顶 8 个重拨一轮。
-    let fresh: Vec<String> = resolve::ips(host)
-        .await
-        .into_iter()
-        .map(|a| a.ip().to_string())
-        .take(8)
-        .collect();
-    if fresh.is_empty() {
-        return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
-    }
-    (log)(&format!("[建连] {host} DoH 现取 {} 个候选", fresh.len()));
-    match dial_name_race(host, &fresh, log).await {
-        Ok((up, failed)) => Ok((up, fresh, failed)),
-        Err((failed, e)) => {
-            (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
-            Err(e)
-        }
-    }
-}
-
-/// 并发拨一组候选（真 SNI），首个建成的入池即胜；失败 IP 收集返回。
-async fn dial_name_race(
-    host: &str,
-    ips: &[String],
-    log: &LogFn,
-) -> Result<(H2Upstream, Vec<String>), (Vec<String>, String)> {
-    use futures_util::future::select_all;
-    let mut futs: Vec<_> = ips
-        .iter()
-        .map(|ip| {
-            let ip = ip.clone();
-            let host = host.to_string();
-            let log = log.clone();
-            Box::pin(async move {
-                let tls = hands::dial_one_sni(&ip, &host)
-                    .await
-                    .map_err(|e| (ip.clone(), format!("{ip} 拨号失败({e})")))?;
-                hands::require_alpn_h2(&tls, &ip).map_err(|e| (ip.clone(), e))?;
-                let up = h2_from_dialed(&host, hands::Dialed::Tls(tls), &ip, &log)
-                    .await
-                    .map_err(|e| (ip.clone(), format!("{ip} h2 失败({e})")))?;
-                Ok((ip, up))
-            })
-        })
-        .collect();
-    let mut failed: Vec<String> = Vec::new();
-    loop {
-        let (res, _idx, rest) = select_all(futs).await;
-        match res {
-            Ok((won_ip, up)) => {
-                (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
-                let up = ledger::store_h2(up);
-                return Ok((up, failed));
-            }
-            Err((ip, e)) => {
-                (log)(&format!("[建连] {host} 候选 {ip} 拨号失败: {e}"));
-                failed.push(ip);
-                futs = rest;
-                if futs.is_empty() {
-                    return Err((failed, e));
-                }
-            }
-        }
+    if route::dial_targets(host).is_some() {
+        let (d, ip) = serial_dial_skip(
+            DialSkip {
+                host,
+                tls_handshake: true,
+                h1: true,
+            },
+            Some(log),
+        )
+        .await?;
+        Ok((d, ip))
+    } else {
+        let tls = hands::dial_host_h1(host)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Dialed::Tls(tls), host.to_string()))
     }
 }
 

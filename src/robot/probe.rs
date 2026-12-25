@@ -64,41 +64,27 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                 }
                 route::set_latency(&t.ip, ms);
                 ok += 1;
-                rows.push(format!("{} 通，{}ms", t.ip, ms));
-                (log)(&format!("[IP 测速] {} 通，{}ms", t.ip, ms));
+                let line = format!("{} 通，{}ms", t.ip, ms);
+                rows.push(line.clone());
+                (log)(&format!("[IP 测速] {line}"));
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
                 fail += 1;
-                rows.push(format!("{} 不通（{e}）", t.ip));
-                (log)(&format!("[IP 测速] {} 不通（{e}）", t.ip));
+                let line = format!("{} 不通（{e}）", t.ip);
+                rows.push(line.clone());
+                (log)(&format!("[IP 测速] {line}"));
             }
         }
     }
     save_results();
-    let summary = format!(
-        "完成：{ok} 通 / {fail} 不通；latency 已写 routes.json，游标已清空"
-    );
+    let summary = format!("完成：{ok} 通 / {fail} 不通；latency 已写 routes.json，游标已清空");
     (log)(&format!("[IP 测速] {summary}"));
     format!(
         "IP 串发测速报告（{} 个 IP）\n{}\n{summary}",
         targets.len(),
         rows.join("\n")
     )
-}
-
-/// 远程种子重建后的自动测速：走同一套守卫，跑完写报告。
-/// 在 tokio runtime 内 spawn；返回是否真正获得执行权。
-pub fn auto_probe_after_rebuild(log: LogFn) -> bool {
-    if !probe_begin() {
-        return false;
-    }
-    tokio::spawn(async move {
-        let _done = ProbeGuard;
-        let report = probe_serial_domains(&log).await;
-        set_probe_report(Some(report));
-    });
-    true
 }
 
 /// 测速结果落盘：latency 回流 routes.json，游标全清（内存 + settings.json）。

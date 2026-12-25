@@ -21,7 +21,8 @@ fn route_table_rows_all_valid() {
     assert_eq!(
         keys,
         [
-            "*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
+            "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,render)",
+            "*.githubassets.com",
             "githubassets.com",
             "*.pximg.net",
             "codeload.github.com"
@@ -29,33 +30,52 @@ fn route_table_rows_all_valid() {
     );
 }
 
-/// 多条命中取最长键：api.github.com 压过 github.com 父域兜底。
+/// content 里的通配行必须在节点 hosts 有声明，否则子域命中后拨号空（githubassets 裸奔根因）。
 #[test]
-fn longest_key_wins() {
+fn content_wildcard_must_have_node_declaration() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // 节点同时声明裸键 + 通配：裸域与子域都要能拨出 IP。
+    install_nodes(&[
+        r#"{"ip":"9.9.9.9","hosts":["githubassets.com","*.githubassets.com"]}"#,
+    ]);
+    let naked = dial_targets("githubassets.com").expect("裸域应命中");
+    let sub = dial_targets("github.githubassets.com").expect("子域应命中通配行");
+    assert_eq!(naked[0].ip, "9.9.9.9", "裸域必须有出口");
+    assert_eq!(sub[0].ip, "9.9.9.9", "子域命中通配行也必须有出口");
+    assert!(!sub.is_empty(), "通配行拨号不能为空(否则 CSS 资源拉不下来)");
+}
+
+/// 括号排除把专属子域让给精确行：api 落到自己那条，不再靠最长键裁决。
+#[test]
+fn wildcard_exclusion_lets_detail_win() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
-        r#"{"ip":"2.2.2.2","hosts":["github.com","*.github.com"]}"#,
+        r#"{"ip":"2.2.2.2","hosts":["github.com","*.github.com(api)"]}"#,
         r#"{"ip":"1.1.1.1","hosts":["api.github.com"]}"#,
     ]);
     assert_eq!(
         dial_targets("api.github.com").expect("精确键应命中")[0].ip,
         "1.1.1.1",
-        "长键必须压过父域"
+        "通配括号排除 api，只剩精确行命中"
     );
     assert_eq!(
-        dial_targets("www.github.com").expect("父域兜底")[0].ip,
+        dial_targets("www.github.com").expect("通配兜底")[0].ip,
         "2.2.2.2"
     );
     assert_eq!(
         dial_targets("github.com").expect("裸域命中")[0].ip,
         "2.2.2.2"
     );
+    // 裸键只认自己，不再向下覆盖子域。
+    assert!(route_for("github.com").is_some());
 }
 
 
-/// `*.x` 与裸 `x` 同 rank：子域必须落到 `*.x`，裸域仍走 `x`。
+/// 裸键只认自己、`*.` 只认子域：两者各管一层，不再靠裁决分胜负。
 #[test]
 fn star_row_wins_subdomains_on_tie() {
     let _g = crate::pool::TEST_LOCK
@@ -68,7 +88,7 @@ fn star_row_wins_subdomains_on_tie() {
     assert_eq!(
         dial_targets("maintainers.github.com").expect("子域应命中")[0].ip,
         "1.1.1.1",
-        "同 rank 时 *. 行压过裸键"
+        "子域只命中 *.，裸键不罩子域"
     );
     assert_eq!(
         dial_targets("github.com").expect("裸域应命中")[0].ip,
@@ -76,7 +96,7 @@ fn star_row_wins_subdomains_on_tie() {
     );
 }
 
-/// 裸域名键 = 自己 + 任意级子域；`*.` 键只认子域，裸域不命中。
+/// 裸键只认自己；`*.` 认任意级子域、不认裸域。
 #[test]
 fn key_covers_self_and_subdomains() {
     let _g = crate::pool::TEST_LOCK
@@ -106,7 +126,7 @@ fn detail_key_beats_parent_wildcard() {
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
     assert!(
-        !is_content("objects-origin.githubusercontent.com"),
+        !is_content("render.githubusercontent.com"),
         "资产域明细行压过内容通配"
     );
     assert!(
@@ -125,15 +145,15 @@ fn wildcard_exclusion_keeps_detail_rows_session() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
-        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(viewscreen,copilot-*)"]}"#,
-        r#"{"ip":"1.1.1.1","hosts":["viewscreen.githubusercontent.com"]}"#,
+        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(experiments,copilot-*)"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["experiments.githubusercontent.com"]}"#,
     ]);
     // 通配本身仍是内容域，未点名的子域被它覆盖。
     assert!(is_content("avatars.githubusercontent.com"));
     // 点名排除的子域：通配不认，落到自己的显式行（会话域）。
-    assert!(!is_content("viewscreen.githubusercontent.com"));
+    assert!(!is_content("experiments.githubusercontent.com"));
     assert_eq!(
-        dial_targets("viewscreen.githubusercontent.com").expect("应有显式行")[0].ip,
+        dial_targets("experiments.githubusercontent.com").expect("应有显式行")[0].ip,
         "1.1.1.1"
     );
     // `copilot-*` 后缀通配：copilot-proxy 命中排除，落到通配自己的 IP（此处无显式行）。
@@ -289,8 +309,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    const FAMILY: [&str; 6] = [
-        "notebooks.githubusercontent.com",
+    const FAMILY: [&str; 5] = [
         "render.githubusercontent.com",
         "cloud-camo.githubusercontent.com",
         "github-production-user-asset-6210df1e.githubusercontent.com",
@@ -327,10 +346,11 @@ fn render_family_dials_k8s_edge_not_fastly() {
             "{h} 不得混入 k8s 边"
         );
     }
-    // viewscreen/objects-origin 仍拨 k8s 边。
+    // viewscreen/objects-origin/notebooks 归内容域，但仍拨 k8s 边。
     for h in [
         "viewscreen.githubusercontent.com",
         "objects-origin.githubusercontent.com",
+        "notebooks.githubusercontent.com",
     ] {
         let targets = dial_targets(h).expect("既有渲染域应有拨号边");
         assert!(

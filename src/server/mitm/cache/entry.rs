@@ -23,11 +23,8 @@ pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: 
     buf
 }
 
-/// 解码单条目：校验长度/截断/元数据/键。
-pub(in crate::server::mitm) fn decode(
-    raw: &[u8],
-    want_key: &str,
-) -> Result<DiskEntry, &'static str> {
+/// 文件头段解析（共用）：`[4B 头长][json]` 校验长度/截断/溢出；错误文案与 decode 契约一致（文件过短/头部长度溢出/条目截断）。
+fn header_bounds(raw: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
     }
@@ -36,7 +33,29 @@ pub(in crate::server::mitm) fn decode(
     if raw.len() < end {
         return Err("条目截断"); // miss 自愈
     }
-    let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).map_err(|_| "元数据损坏")?;
+    Ok(4..end)
+}
+
+/// 解码单条目（Bytes 版）：校验长度/截断/元数据/键；正文从原始缓冲切片零拷贝，命中路径少一次大块复制。
+pub(in crate::server::mitm) fn decode_bytes(
+    raw: Bytes,
+    want_key: &str,
+) -> Result<DiskEntry, &'static str> {
+    let bounds = header_bounds(&raw)?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&raw[bounds.clone()]).map_err(|_| "元数据损坏")?;
+    let headers = parse_headers(&header, want_key)?;
+    Ok(DiskEntry {
+        headers,
+        body: raw.slice(bounds.end..),
+    })
+}
+
+/// 头 JSON → 规范化响应头；键不符（哈希碰撞）/字段损坏在此拦。
+fn parse_headers(
+    header: &serde_json::Value,
+    want_key: &str,
+) -> Result<Vec<(HeaderName, HeaderValue)>, &'static str> {
     if header.get("key").and_then(|k| k.as_str()) != Some(want_key) {
         return Err("哈希碰撞"); // 不服务错页
     }
@@ -58,8 +77,22 @@ pub(in crate::server::mitm) fn decode(
             headers.push((name, val));
         }
     }
-    Ok(DiskEntry {
-        headers,
-        body: Bytes::copy_from_slice(&raw[end..]),
-    })
+    Ok(headers)
+}
+
+/// 只读文件头的 key(url)：索引重建用——只读 4B 头长 + 头 JSON，不把正文读进内存；坏文件返回 None。
+pub(in crate::server::mitm) fn key_of_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf).ok()?;
+    let hlen = u32::from_be_bytes(len_buf) as usize;
+    // 头长上限（防御坏文件；正常头 = url + 响应头字段，远小于此）。
+    if hlen == 0 || hlen > 256 * 1024 {
+        return None;
+    }
+    let mut hbuf = vec![0u8; hlen];
+    f.read_exact(&mut hbuf).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&hbuf).ok()?;
+    header.get("key")?.as_str().map(str::to_string)
 }
