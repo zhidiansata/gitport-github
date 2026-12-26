@@ -215,5 +215,4 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
            padding:2px 5px;opacity:0;transition:opacity .12s}
 .url-wrap:hover .url-clear,.url-clear:focus{opacity:1}
 .url-clear:hover{color:var(--txt)}
-.dl-checks{margin-left:auto}
 .dl-start-row{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}

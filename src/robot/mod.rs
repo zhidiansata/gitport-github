@@ -262,6 +262,39 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
 
 /* ---------- h2 通道诞生 ---------- */
 
+/// h2 客户端握手统一配置（生产连接池与下载镜像共用）：窗口顶到 2^31−1（默认 64KB 太窄，仅是在途额度不预分配内存，连接级须一次给足）+ 限时防对端装死。
+pub(crate) async fn h2_handshake<T>(
+    io: T,
+    tag: &str,
+) -> Result<
+    (
+        h2::client::SendRequest<bytes::Bytes>,
+        h2::client::Connection<T, bytes::Bytes>,
+    ),
+    String,
+>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
+    let mut cb = h2::client::Builder::new();
+    cb.initial_window_size(h2_window)
+        .initial_connection_window_size(h2_window);
+    let (send, conn) = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
+        cb.handshake(io),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "h2 握手超时({}s): {tag}",
+            crate::config::H2_HANDSHAKE_TIMEOUT_SECS
+        )
+    })?
+    .map_err(|e| format!("h2 握手失败({tag}): {e}"))?;
+    Ok((send, conn))
+}
+
 /// 通道诞生：h2 握手 + 交给池子看护任务；返回句柄（尚未入库）。
 pub async fn h2_from_dialed(
     host: &str,
@@ -269,24 +302,7 @@ pub async fn h2_from_dialed(
     ip: &str,
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
-    // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度不预分配内存，连接级须一次给足。
-    let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
-    let mut cb = h2::client::Builder::new();
-    cb.initial_window_size(h2_window)
-        .initial_connection_window_size(h2_window);
-    // h2 握手限时，防对端装死持有 per-host 拨号锁。
-    let (send, conn) = tokio::time::timeout(
-        std::time::Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        cb.handshake(conn_io),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "h2 握手超时({}s): {host}",
-            crate::config::H2_HANDSHAKE_TIMEOUT_SECS
-        )
-    })?
-    .map_err(|e| format!("h2 握手失败: {e}"))?;
+    let (send, conn) = h2_handshake(conn_io, host).await?;
     let session = host_class(host) == HostClass::Session;
     // 使用说明：表内域名取该 IP 节点声明的全部 host，表外只有本次拨号的 host。
     let hosts = if route::route_for(host).is_some() {

@@ -85,11 +85,6 @@ fn on_by_default() -> bool {
     true
 }
 
-/// 加速器片数上限默认 32。
-fn default_accel_threads() -> u32 {
-    32
-}
-
 /// 首启内置镜像默认表：失败顺延，用户删后不再出现。
 fn default_worker_mirrors() -> Vec<WorkerMirror> {
     [
@@ -121,11 +116,10 @@ static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
-    // load 前的兜底初值：cmd 日志窗口默认关、镜像表铺内置默认。
+    // load 前的兜底初值：镜像表铺内置默认。
     SETTINGS
         .get_or_init(|| {
             Mutex::new(SettingsFile {
-                download_popup: false,
                 worker_mirrors: default_worker_mirrors(),
                 ..SettingsFile::default()
             })
@@ -192,15 +186,6 @@ fn normalize_dir(p: &str) -> String {
         out.pop();
     }
     out
-}
-
-/// 是否弹 CLI 的 cmd 日志窗口（开=弹窗显示滚动日志，关=隐藏窗口后台跑）。
-pub fn download_popup() -> bool {
-    state().download_popup
-}
-
-pub fn set_download_popup(on: bool) -> Result<(), String> {
-    save_with_rollback(|| state().download_popup, |v| state().download_popup = v, on)
 }
 
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
@@ -672,15 +657,9 @@ struct SettingsFile {
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,
-    /// 是否弹 CLI 的 cmd 日志窗口。
-    #[serde(deserialize_with = "lenient")]
-    download_popup: bool,
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
     #[serde(deserialize_with = "lenient")]
     download_done_hide_window: bool,
-    /// 加速器片数上限（线程数）：切尾均分时最多拆多少片；只手改 settings.json，不走 UI。
-    #[serde(default = "default_accel_threads", deserialize_with = "lenient")]
-    accel_threads: u32,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -1451,12 +1430,12 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
         let mut guard = state();
         let old_snapshot = guard.worker_mirrors.clone();
         for w in list {
-            let u = w.url.trim().trim_end_matches('/');
-            if u.is_empty() {
+            if w.url.trim().is_empty() {
                 continue;
             }
-            let Some(u) = sanitize_mirror_url(u) else {
-                return Err(format!("镜像地址须以 https:// 开头且不含空格: {u}"));
+            // sanitize_mirror_url 自带同一套 trim，外层只挡空串。
+            let Some(u) = sanitize_mirror_url(&w.url) else {
+                return Err(format!("镜像地址项以 https:// 开头且不含空格: {}", w.url));
             };
             if norm.iter().any(|x| x.url == u) {
                 continue;

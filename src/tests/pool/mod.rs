@@ -1,6 +1,9 @@
 // TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
+use crate::robot::route_store::{
+    build_node, encode_routes, install_seed_routes, parse_routes_tolerant, seed_db, serial_load,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -143,9 +143,7 @@ pub(super) async fn gh_defuse(
             return Ok(resp);
         }
         let (ip, id) = info.lock().unwrap().clone();
-        if !crate::robot::route::is_managed(host) {
-            return Ok(resp); // 非受管域名：无表可换，透传
-        }
+        // 调用侧只认 github.com/api.github.com（proxy_http 已挡非受管域），host 恒在表内。
         if ip.is_empty() {
             empty_ip_retries += 1;
             if !defuse_retry(true, empty_ip_retries, tried) {

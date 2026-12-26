@@ -68,14 +68,18 @@ fn index_persists_and_reloads() {
 fn index_rebuilds_from_files() {
     let (dir, _g) = own("rebuild");
     let url = "https://x/r.js";
-    let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"r");
-    let name = index::get(url).unwrap().name;
+    let name = crate::util::stable_hash16(url);
+    // 缓存文件直接写进真实夹层子目录（生产布局）；根目录不再被扫（生产根无缓存文件）。
+    let shelf = dir.join("assets/githubassets");
+    std::fs::create_dir_all(&shelf).unwrap();
+    std::fs::write(shelf.join(&name), super::super::entry::encode(url, &js_hdrs(), b"r")).unwrap();
     // 删索引文件 + 清内存，重建应扫目录读文件头 key 找回。
     let _ = std::fs::remove_file(dir.join("cache_index.json"));
     index::init_test(&dir);
     index::init(&dir, std::sync::Arc::new(|_| {}));
     let rebuilt = index::get(url).expect("应从文件头 key 重建");
     assert_eq!(rebuilt.name, name);
+    assert_eq!(rebuilt.shelf, "assets/githubassets");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

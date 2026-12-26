@@ -1,7 +1,13 @@
-﻿//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 与 githubassets 资产后缀；图片域归分片。查询串先剥掉再匹配。
+﻿//! 总机钉子：缓存门的行限定——直查 intent 静态表（与生产 route_of 同一判据）：github.com 首页/worker 前缀、viewscreen 与 githubassets 资产后缀；图片域归分片。查询串先剥掉再匹配。
 
-use crate::server::mitm::switchboard::{cache_row_open, shard_gate_open};
+use crate::server::mitm::intent::{intent_of, Intent};
+use crate::server::mitm::switchboard::shard_gate_open;
 use http::{HeaderMap, Method};
+
+/// 缓存门的行限定（测试本地助手）：查表命中"缓存"键即归缓存机构。
+fn cache_row_open(host: &str, path: &str) -> bool {
+    intent_of(host, path) == Some(Intent::Cache)
+}
 
 /// 分片门：普通 GET 过分片门；带 Range 的续传请求与非 GET 都不过，落直连。
 #[test]

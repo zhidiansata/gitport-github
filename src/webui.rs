@@ -123,10 +123,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_download_done_hide),
         )
         .route(
-            "/api/settings/downloadPopup",
-            axum::routing::post(api_download_popup),
-        )
-        .route(
             "/api/settings/downloadPath",
             axum::routing::post(api_download_path),
         )
@@ -356,7 +352,7 @@ async fn api_logs(State(st): State<Arc<App>>, Query(q): Query<LogsQuery>) -> Res
 
 async fn api_logs_clear(State(st): State<Arc<App>>) -> Response {
     st.logs.clear();
-    write_json(&serde_json::json!({ "ok": true }))
+    ok_json()
 }
 
 #[derive(Deserialize)]
@@ -441,7 +437,6 @@ struct SettingsResp {
     #[serde(rename = "githubPAC")]
     github_pac: bool,
     download_path: String,
-    download_popup: bool,
     download_done_hide_window: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
@@ -452,7 +447,6 @@ async fn api_settings() -> Response {
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
         download_path: settings::download_path(),
-        download_popup: settings::download_popup(),
         download_done_hide_window: settings::download_done_hide_window(),
         worker_mirrors: settings::worker_mirrors(),
     })
@@ -552,11 +546,6 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
-}
-
-/// 下载页「显示 cmd 日志窗口」开关：开=拉起 CLI 时弹控制台看滚动日志，关=隐藏窗口。
-async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
-    on_flag_response(settings::set_download_popup(body.on))
 }
 
 /// 设置页改默认下载目录（内置下载器读 settings.json 的 downloadPath）。

@@ -242,7 +242,7 @@ fn invalid_rows_are_rejected() {
 #[test]
 fn latency_note_and_sink_semantics() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    install(vec![crate::pool::build_node(
+    install(vec![crate::robot::route_store::build_node(
         serde_json::from_str::<IpSpec>(
             r#"{"ip":"9.9.9.9","hosts":["github.com"]}"#,
         )
@@ -268,10 +268,10 @@ fn latency_note_and_sink_semantics() {
 #[test]
 fn build_node_rejects_non_single_ip() {
     let spec = |ip: &str| serde_json::from_str::<IpSpec>(&format!(r#"{{"ip":"{ip}","hosts":["github.com"]}}"#)).unwrap();
-    assert!(crate::pool::build_node(spec("1.2.3.4")).is_ok(), "单点分地址应通过");
-    assert!(crate::pool::build_node(spec("1.2.3.9-7")).is_err(), "范围段拒绝");
-    assert!(crate::pool::build_node(spec("1.2.3.0-999")).is_err(), "超 255 拒绝");
-    assert!(crate::pool::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
+    assert!(crate::robot::route_store::build_node(spec("1.2.3.4")).is_ok(), "单点分地址应通过");
+    assert!(crate::robot::route_store::build_node(spec("1.2.3.9-7")).is_err(), "范围段拒绝");
+    assert!(crate::robot::route_store::build_node(spec("1.2.3.0-999")).is_err(), "超 255 拒绝");
+    assert!(crate::robot::route_store::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
 }
 
 /// dial_targets：按路由键汇边、去重。

@@ -15,13 +15,16 @@ fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
-/// 表外媒体拉取入口（取的资格表分支调）：提取 referer 与条件头，骑池通道拉整包；组装与 502 在调用方。
-pub(in crate::server::mitm) async fn pull(
+/// 分片整包交付（总机 Shard 路由）：提取 referer 与条件头，骑池通道拉整包→组装；失败记日志回 502。
+pub(in crate::server::mitm) async fn deliver(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let path = super::super::path_of(req.uri());
+    path: &str,
+) -> Result<
+    (axum::response::Response<BoxBody>, &'static str),
+    axum::response::Response<BoxBody>,
+> {
     let url = format!("https://{host}{path}");
     let referer = req
         .headers()
@@ -37,21 +40,12 @@ pub(in crate::server::mitm) async fn pull(
                 .map(|v| (*c, v.to_string()))
         })
         .collect();
-    let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
-    fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
-}
-
-/// 分片整包交付（取的资格表分支/总机 Shard 路由共用）：拉取→组装，失败记日志回 502。
-pub(in crate::server::mitm) async fn deliver(
-    log: &LogFn,
-    req: &hyper::Request<Incoming>,
-    host: &str,
-    path: &str,
-) -> Result<
-    (axum::response::Response<BoxBody>, &'static str),
-    axum::response::Response<BoxBody>,
-> {
-    match pull(log, req, host).await {
+    let pulled = async {
+        let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
+        fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
+    }
+    .await;
+    match pulled {
         Ok((st, hdrs, body)) => Ok((
             super::store::response_from_strings(st, &hdrs, body),
             "shard",
@@ -97,7 +91,17 @@ async fn pull_whole_on(
     // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
     let resp = retry_on_refused(
         || async {
-            let req = whole_request(url, host)?;
+            // 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力，有值才写头）。
+            let mut b = hyper::Request::builder()
+                .uri(url)
+                .header("accept", "*/*")
+                .header("user-agent", upstream::BROWSER_UA);
+            if let Some(enc) = background_accept(host) {
+                b = b.header("accept-encoding", enc);
+            }
+            let req = b
+                .body(upstream::empty_body())
+                .map_err(|e| format!("请求构造失败({e})"))?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
                 upstream::h2_send(up, &req, &None::<Bytes>),
@@ -125,14 +129,6 @@ fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
-/// 带 accept-encoding 的 builder：后台拉取统一入口，有值才写头（none/未知且不支持时不写）。
-fn with_accept(mut b: http::request::Builder, host: &str) -> http::request::Builder {
-    if let Some(enc) = background_accept(host) {
-        b = b.header("accept-encoding", enc);
-    }
-    b
-}
-
 /// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
 fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
     let got = headers
@@ -142,17 +138,6 @@ fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &Log
         let text = got.unwrap_or("identity");
         (log)(&format!("[压缩] {host} 实测 {text}, 已记入 settings.json"));
     }
-}
-
-/// 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力）。
-fn whole_request(url: &str, host: &str) -> Result<hyper::Request<BoxBody>, String> {
-    let mut b = hyper::Request::builder()
-        .uri(url)
-        .header("accept", "*/*")
-        .header("user-agent", upstream::BROWSER_UA);
-    b = with_accept(b, host);
-    b.body(upstream::empty_body())
-        .map_err(|e| format!("请求构造失败({e})"))
 }
 
 fn path_of_url(url: &str) -> &str {
@@ -469,25 +454,19 @@ async fn pull_range(
     Err(format!("段{a}-{b} 两拨皆败: {why}"))
 }
 
-/// 分片连续性校验：起点必须等于期望位置（缺口/重叠都报具体字节数）。
-fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
-    if start != expect {
-        return Err(format!(
-            "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {}, 重叠 {})",
-            start.saturating_sub(expect),
-            expect.saturating_sub(start)
-        ));
-    }
-    Ok(())
-}
-
-/// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err。
+/// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err（起点必须等于期望位置）。
 fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Vec<u8>, String> {
     segments.sort_by_key(|(s, _)| *s);
     let mut pos = 0u64;
     let mut out = Vec::with_capacity(expected_total.min(u64::from(u32::MAX)) as usize);
     for (start, data) in segments {
-        check_sequential(start, pos)?;
+        if start != pos {
+            return Err(format!(
+                "分片不连续: 期望起点 {pos}, 实得 {start} (缺口 {}, 重叠 {})",
+                start.saturating_sub(pos),
+                pos.saturating_sub(start)
+            ));
+        }
         pos += data.len() as u64;
         out.extend_from_slice(&data);
     }

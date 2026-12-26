@@ -44,11 +44,6 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）；带内容哈希的静态 js，与首页快照性质完全不同，不混进首页 keep。
-pub(in crate::server::mitm) fn is_worker_path(path: &str) -> bool {
-    path.split('?').next().unwrap_or("").starts_with("/assets-cdn/worker/")
-}
-
 /// 从完整 URL 取 path_and_query（含 query），供按路径分流用。
 fn path_of_url(url: &str) -> String {
     url.parse::<http::Uri>()
@@ -58,15 +53,18 @@ fn path_of_url(url: &str) -> String {
 }
 
 /// 域分类单点：host+path → (Kind, 夹层名)。只收资产（js/css/font）与 github.com 首页快照；图片/媒体全在 routes.json 归 shard，不进库存。
+/// github.com 域下 /assets-cdn/worker/ 前缀（剥 query 后看前缀）按资产待遇（分片拉取、类型门、独立夹层）；带内容哈希的静态 js，与首页快照性质完全不同，不混进首页 keep。
 fn classify(host: &str, path: &str) -> Option<(Kind, &'static str)> {
     match host {
         "github.githubassets.com" => Some((Kind::Assets, "assets/githubassets")),
         "viewscreen.githubusercontent.com" => Some((Kind::Whole, "assets/viewscreen")),
-        "github.com" => Some(if is_worker_path(path) {
-            (Kind::Assets, "assets/github")
-        } else {
-            (Kind::Home, "keep")
-        }),
+        "github.com" => Some(
+            if path.split('?').next().unwrap_or("").starts_with("/assets-cdn/worker/") {
+                (Kind::Assets, "assets/github")
+            } else {
+                (Kind::Home, "keep")
+            },
+        ),
         _ => None,
     }
 }
@@ -400,30 +398,6 @@ fn body_encoding(v: &str) -> &'static str {
     }
 }
 
-/// 从响应头读实际编码。
-fn response_encoding(headers: &http::HeaderMap) -> &'static str {
-    headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(body_encoding)
-        .unwrap_or("identity")
-}
-
-/// 解压后取前 8KB 转小写（闸门页嗅探用）。
-fn plain_prefix(bytes: &[u8], enc: &str) -> String {
-    let plain = super::super::defuse::decompress_partial(bytes, enc, 8192);
-    String::from_utf8_lossy(&plain).to_lowercase()
-}
-
-/// HTML 完整性：末 2KB 有 </html>。
-fn html_complete(bytes: &[u8], enc: &str) -> bool {
-    let full = super::super::defuse::decompress_partial(bytes, enc, 32 << 20);
-    full.len() >= 7
-        && full[full.len().saturating_sub(2048)..]
-            .windows(7)
-            .any(|w| w == b"</html>")
-}
-
 /// 闸门页标记：GitHub 拿这些页顶替你请求的 URL 回 200，存下会一直显示。
 const GATE_MARKERS: &[&str] = &[
     "verify your two-factor authentication",
@@ -451,6 +425,7 @@ fn resp_no_store(headers: &http::HeaderMap) -> bool {
 const HOME_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// 首页门检（随请求写入侧）：无 no-store、HTML 完整（</html>）、非闸门页；Some = 拒存原因。
+/// 解压一次（32MB 封顶）：末 2KB 找 </html> 判完整，头 8KB 嗅探闸门页。
 fn home_reject_reason(
     bytes: &[u8],
     enc: &str,
@@ -459,10 +434,15 @@ fn home_reject_reason(
     if resp_no_store(headers) {
         return Some("no-store");
     }
-    if !html_complete(bytes, enc) {
+    let full = super::super::defuse::decompress_partial(bytes, enc, 32 << 20);
+    if !(full.len() >= 7
+        && full[full.len().saturating_sub(2048)..]
+            .windows(7)
+            .any(|w| w == b"</html>"))
+    {
         return Some("HTML 不完整");
     }
-    let plain = plain_prefix(bytes, enc);
+    let plain = String::from_utf8_lossy(&full[..full.len().min(8192)]).to_lowercase();
     if is_gate_page(&plain) {
         return Some("闸门页");
     }
@@ -498,7 +478,12 @@ pub(in crate::server::mitm) async fn store_home_response(
                 .unwrap();
         }
     };
-    let enc = response_encoding(&parts.headers);
+    let enc = parts
+        .headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(body_encoding)
+        .unwrap_or("identity");
     // 门检在解压后做（完整性/闸门页要看明文）。
     if let Some(why) = home_reject_reason(&collected, enc, &parts.headers) {
         (log)(&format!("[缓存] 首页不落盘({why})"));
@@ -660,14 +645,10 @@ pub(crate) fn finish(url: &str, res: Result<Cached, String>) {
 pub(crate) async fn wait(
     mut rx: tokio::sync::watch::Receiver<Option<Result<Cached, String>>>,
 ) -> Option<Result<Cached, String>> {
-    loop {
-        if let Some(res) = rx.borrow().as_ref() {
-            return Some(res.clone());
-        }
-        if rx.changed().await.is_err() {
-            return None;
-        }
-    }
+    rx.wait_for(|r| r.is_some())
+        .await
+        .ok()
+        .and_then(|r| r.clone())
 }
 
 #[cfg(test)]

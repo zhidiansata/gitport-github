@@ -23,8 +23,11 @@ pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: 
     buf
 }
 
-/// 文件头段解析（共用）：`[4B 头长][json]` 校验长度/截断/溢出；错误文案与 decode 契约一致（文件过短/头部长度溢出/条目截断）。
-fn header_bounds(raw: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
+/// 解码单条目（Bytes 版）：`[4B 头长][json 头元数据][体]` 校验长度/截断/元数据/键；正文从原始缓冲切片零拷贝，命中路径少一次大块复制。
+pub(in crate::server::mitm) fn decode_bytes(
+    raw: Bytes,
+    want_key: &str,
+) -> Result<DiskEntry, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
     }
@@ -33,21 +36,12 @@ fn header_bounds(raw: &[u8]) -> Result<std::ops::Range<usize>, &'static str> {
     if raw.len() < end {
         return Err("条目截断"); // miss 自愈
     }
-    Ok(4..end)
-}
-
-/// 解码单条目（Bytes 版）：校验长度/截断/元数据/键；正文从原始缓冲切片零拷贝，命中路径少一次大块复制。
-pub(in crate::server::mitm) fn decode_bytes(
-    raw: Bytes,
-    want_key: &str,
-) -> Result<DiskEntry, &'static str> {
-    let bounds = header_bounds(&raw)?;
     let header: serde_json::Value =
-        serde_json::from_slice(&raw[bounds.clone()]).map_err(|_| "元数据损坏")?;
+        serde_json::from_slice(&raw[4..end]).map_err(|_| "元数据损坏")?;
     let headers = parse_headers(&header, want_key)?;
     Ok(DiskEntry {
         headers,
-        body: raw.slice(bounds.end..),
+        body: raw.slice(end..),
     })
 }
 

@@ -14,18 +14,6 @@ fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
 
-/// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。仅测试钉子用；生产分诊直接查表。
-#[cfg(test)]
-pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
-    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Intercept)
-}
-
-/// 缓存门的行限定：查表命中"缓存"键即归缓存机构。仅测试钉子用；生产分诊直接查表。
-#[cfg(test)]
-fn cache_row_open(host: &str, path: &str) -> bool {
-    crate::server::mitm::intent::intent_of(host, path) == Some(crate::server::mitm::intent::Intent::Cache)
-}
-
 /// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
 fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
     method == Method::GET && !headers.contains_key("range")
@@ -46,9 +34,7 @@ fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str)
     use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
         Some(Intent::Intercept) => Route::Telemetry,
-        Some(Intent::Download)
-            if req.method() == Method::GET && !req.headers().contains_key("range") =>
-        {
+        Some(Intent::Download) if shard_gate_open(req.method(), req.headers()) => {
             Route::Download
         }
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,

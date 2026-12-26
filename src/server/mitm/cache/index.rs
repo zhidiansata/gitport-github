@@ -95,8 +95,7 @@ pub(crate) fn init(root: &Path, log: crate::util::LogFn) {
 /// 扫各夹层目录，读文件头 key(url) 重建；时间戳用文件 mtime 兜底。
 fn rebuild(root: &Path) -> Doc {
     let mut doc = Doc::default();
-    // 还扫根目录自身：测试用扁平目录覆盖时文件直接落在根（生产根无缓存文件，扫了也无妨）。
-    for sh in ["", "keep", "assets/github", "assets/githubassets", "assets/viewscreen"] {
+    for sh in ["keep", "assets/github", "assets/githubassets", "assets/viewscreen"] {
         let Ok(rd) = std::fs::read_dir(root.join(sh)) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -108,11 +107,9 @@ fn rebuild(root: &Path) -> Doc {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            // 根目录扫到的（测试扁平覆盖）归 keep，生产根无缓存文件。
-            let shelf = if sh.is_empty() { "keep" } else { sh };
             doc.rows.insert(
                 url,
-                Entry { shelf: shelf.to_string(), name, ts },
+                Entry { shelf: sh.to_string(), name, ts },
             );
         }
     }

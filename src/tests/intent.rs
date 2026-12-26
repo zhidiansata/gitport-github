@@ -1,6 +1,6 @@
 ﻿//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
 
-use super::{fixture_rows, install_fixture, install_rows, intent_of, Intent};
+use super::{install_fixture, intent_of, Intent};
 
 #[test]
 fn intercept_hits() {

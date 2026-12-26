@@ -1,11 +1,11 @@
 //! 来源机器人：每镜像一个。拨一条常驻 h2、拨好立刻探路（只取文件大小与首个数据帧）、
 //! 按起跑 3s 的时间轴算 ECT。TLS 握手复用 robot::hands，h2 窗口与主程序生产连接池同一套配置。
 use super::channel::{
-    StreamCtrl, content_range, disposition, disposition_name, header_str, is_206, open_range,
-    parse_content_range,
+    StreamCtrl, content_range, disposition, disposition_name, header_str, open_range,
 };
 use super::coverage::Span;
 use bytes::Bytes;
+use crate::server::upstream::parse_content_range;
 use crate::util::LogFn;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -37,18 +37,8 @@ pub async fn dial_mirror(label: String, url: String) -> Result<MirrorConn, Strin
     let tls = crate::robot::hands::dial_host_h2(&host_only)
         .await
         .map_err(|e| format!("镜像 TLS 握手失败({host_only}): {e}"))?;
-    // 与主程序生产连接池同一套窗口配置
-    let h2_window = i32::MAX as u32;
-    let mut cb = ::h2::client::Builder::new();
-    cb.initial_window_size(h2_window)
-        .initial_connection_window_size(h2_window);
-    let (send, conn) = tokio::time::timeout(
-        std::time::Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        cb.handshake(tls),
-    )
-    .await
-    .map_err(|_| format!("h2 握手超时({host_only})"))?
-    .map_err(|e| format!("h2 握手失败({host_only}): {e}"))?;
+    // 与主程序生产连接池同一套窗口配置（robot::h2_handshake）
+    let (send, conn) = crate::robot::h2_handshake(tls, &host_only).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -124,20 +114,48 @@ impl Source {
     }
 }
 
-/// 探路胜出后交给主流程的消息：谁胜出、首包多大、文件总长、文件名、首个数据帧与这条流。
-pub struct ProbeWin {
-    pub idx: usize,
-    pub head_len: u64,
-    pub total: Option<u64>,
-    pub name: String,
-    pub status: u16,
-    pub first: Bytes,
-    pub recv: ::h2::RecvStream,
+/// 探路上报。第一份合法响应头定分支，所以 200 与 206 的头一到就先报上来。
+pub enum ProbeMsg {
+    /// 206 的头到了：分支定为分片，这条流接着等首帧
+    Head,
+    /// 200 的头到了：不支持分片，这条流原样交出，不等数据帧
+    Stream {
+        idx: usize,
+        total: Option<u64>,
+        name: String,
+        recv: ::h2::RecvStream,
+    },
+    /// 206 的首帧到了
+    First {
+        idx: usize,
+        first: Bytes,
+        total: Option<u64>,
+        name: String,
+        recv: ::h2::RecvStream,
+    },
 }
 
-/// 来源线程：拨一条常驻 h2 → 立刻发探路流 → 只取文件大小与首个数据帧。
+/// 探路分支的结果。
+pub enum Branch {
+    /// 200 不支持分片：保留最先给头的来源的流；总长可能没有。
+    Stream {
+        total: Option<u64>,
+        name: String,
+        recv: ::h2::RecvStream,
+    },
+    /// 206 支持分片：首帧先到者胜出。
+    First {
+        first: Bytes,
+        total: Option<u64>,
+        name: String,
+        recv: ::h2::RecvStream,
+    },
+}
+
+/// 来源线程：拨一条常驻 h2 → 立刻发探路流。合法的响应头一到就上报：200（不支持分片）把流原样交出，
+/// 206 等首帧到了再交出。只认两种合法的头：200 且不是网页/JSON；206 且起点为 0。
 /// 比选结束后（结果通道已关）落选的探路静默收场；比选中的失败才留日志。拨号失败无论早晚都留日志。
-pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeWin>, log: LogFn) {
+pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, log: LogFn) {
     let conn = match dial_mirror(s.label.clone(), s.url.clone()).await {
         Ok(c) => {
             (log)(&format!("[建连] {} ✅h2", s.label));
@@ -167,6 +185,47 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeWin>, 
         return;
     }
     let status = parts.status.as_u16();
+    // 只认两种合法的头：200 且不是网页/JSON（镜像爱拿错误页冒充小文件）；206 且起点为 0
+    let ct = header_str(&parts, &http::header::CONTENT_TYPE).to_ascii_lowercase();
+    let bad = if status != 200 && status != 206 {
+        format!("status={status} 不是 200/206")
+    } else if ct.contains("text/html") || ct.contains("json") {
+        format!("status={status} 回的是网页/JSON({ct}), 不是文件")
+    } else if status == 206
+        && parse_content_range(content_range(&parts))
+            .map(|(a, _, _)| a != 0)
+            .unwrap_or(true)
+    {
+        format!("206 起点不是 0: {}", content_range(&parts))
+    } else {
+        String::new()
+    };
+    if !bad.is_empty() {
+        if !tx.is_closed() {
+            (log)(&format!("[探路] {} ❌ {bad}", s.label));
+        }
+        return;
+    }
+    let total = if status == 206 {
+        parse_content_range(content_range(&parts)).and_then(|(_, _, t)| t)
+    } else {
+        parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    };
+    let name = disposition_name(disposition(&parts));
+    if status == 200 {
+        // 不支持分片：流原样交出，不等数据帧
+        let _ = tx
+            .send(ProbeMsg::Stream { idx, total, name, recv })
+            .await;
+        return;
+    }
+    if tx.send(ProbeMsg::Head).await.is_err() {
+        return;
+    }
     let first = match tokio::time::timeout(Duration::from_secs(12), recv.data()).await {
         Ok(Some(Ok(b))) => b,
         Ok(Some(Err(e))) => {
@@ -195,49 +254,12 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeWin>, 
         }
     };
     let _ = recv.flow_control().release_capacity(first.len());
-    let total = if is_206(&parts) {
-        parse_content_range(content_range(&parts)).and_then(|(_, t)| t)
-    } else {
-        parts
-            .headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-    };
-    // 拒绝镜像返回的错误页（text/html / json 冒充 206 小文件）
-    let ct = header_str(&parts, &http::header::CONTENT_TYPE).to_ascii_lowercase();
-    if ct.contains("text/html") || ct.contains("json") {
-        if !tx.is_closed() {
-            (log)(&format!(
-                "[探路] {} ❌ status={status} 回的是网页/JSON({ct}), 不是文件",
-                s.label
-            ));
-        }
-        return;
-    }
-    if is_206(&parts)
-        && parse_content_range(content_range(&parts))
-            .map(|(a, _)| a != 0)
-            .unwrap_or(true)
-    {
-        if !tx.is_closed() {
-            (log)(&format!(
-                "[探路] {} ❌ 206 起点不是 0: {}",
-                s.label,
-                content_range(&parts)
-            ));
-        }
-        return;
-    }
-    let name = disposition_name(disposition(&parts));
     let _ = tx
-        .send(ProbeWin {
+        .send(ProbeMsg::First {
             idx,
-            head_len: first.len() as u64,
+            first,
             total,
             name,
-            status,
-            first,
             recv,
         })
         .await;

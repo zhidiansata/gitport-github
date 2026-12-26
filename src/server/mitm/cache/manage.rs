@@ -34,14 +34,11 @@ pub(in crate::server::mitm) fn sweep_if_due(log: &LogFn) {
         return;
     }
     let log2 = log.clone();
-    // 清扫是整目录磁盘扫描，丢阻塞线程池，不占异步 worker。
-    tokio::task::spawn_blocking(move || sweep_all(&log2));
-}
-
-/// 清扫一轮（节流唤起）：keep 超 7 天删；资产夹层不在这里扫（超量淘汰由存入库时事件驱动唤起）。
-fn sweep_all(log: &LogFn) {
-    store::sweep_keep();
-    (log)("[缓存] 后台清扫一轮完成");
+    // 清扫是整目录磁盘扫描，丢阻塞线程池，不占异步 worker。keep 超 7 天删；资产夹层不在这里扫（超量淘汰由存入库时事件驱动唤起）。
+    tokio::task::spawn_blocking(move || {
+        store::sweep_keep();
+        (log2)("[缓存] 后台清扫一轮完成");
+    });
 }
 
 #[cfg(test)]

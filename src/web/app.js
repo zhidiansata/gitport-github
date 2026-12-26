@@ -1,4 +1,4 @@
-/* GitPort GitHub 工作台前端：状态轮询 + 探针 + 日志增量 + 规则/池/设置管理；开关一律由状态对象 S 驱动，不解析按钮文字。 */
+/* GitPort GitHub 工作台前端：状态轮询 + 探针 + 日志增量 + 规则/池/设置管理；开关状态由 mitmOn 等变量驱动，不解析按钮文字。 */
 const $ = id => document.getElementById(id);
 
 let toastTimer = null;
@@ -11,7 +11,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
 }
 let logSeq = 0;
-let S = { running: false, mitm: false, port: 7810 };
+let mitmOn = false;
 
 const titles = {
   overview: '概览',
@@ -64,7 +64,7 @@ function badge(id, on, onText, offText) {
 async function refreshStatus() {
   let s;
   try { s = await (await fetch('/api/status')).json(); } catch (e) { return; }
-  S = { running: s.running, mitm: s.mitm, port: s.port };
+  mitmOn = s.mitm;
 
   $('dot').classList.toggle('on', s.running);
   $('footState').textContent = s.running ? '运行中' : '已停止';
@@ -197,7 +197,6 @@ function applySettings(s) {
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
   $('dlPath').value = s.downloadPath || '';
-  if ($('swDlPopup')) $('swDlPopup').checked = s.downloadPopup === true;
   if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
 }
 function applyMirrors(s) {
@@ -219,7 +218,6 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
-if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
 if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {
   const path = $('dlPath').value.trim();
@@ -311,18 +309,15 @@ function mirrorRow(m, i) {
     '</div>';
 }
 
-async function commitMirrors(opts = {}) {
-  // 合并模式：先拉服务端最新清单并入本地（防旧页面覆盖新增、双窗口别家新增丢失）；drop=本次被删 URL，合并时跳过。
-  const { merge = true, drop = null } = opts;
-  if (merge) {
-    try {
-      const s = await (await fetch('/api/settings')).json();
-      for (const l of (s.workerMirrors || [])) {
-        if (drop && l.url === drop) continue;
-        if (!MIRRORS.some(m => m.url === l.url)) MIRRORS.push({url: l.url, on: !!l.on});
-      }
-    } catch (e) { /* 拉取失败按本地状态提交 */ }
-  }
+async function commitMirrors(drop = null) {
+  // 先拉服务端最新清单并入本地（防旧页面覆盖新增、双窗口别家新增丢失）；drop=本次被删 URL，合并时跳过。
+  try {
+    const s = await (await fetch('/api/settings')).json();
+    for (const l of (s.workerMirrors || [])) {
+      if (drop && l.url === drop) continue;
+      if (!MIRRORS.some(m => m.url === l.url)) MIRRORS.push({url: l.url, on: !!l.on});
+    }
+  } catch (e) { /* 拉取失败按本地状态提交 */ }
   const mirrors = MIRRORS.filter(m => m.url).map(m => ({url: m.url, on: !!m.on}));
   let r;
   try { r = await postJSON('/api/settings/workerMirrors', {mirrors}); }
@@ -355,7 +350,7 @@ $('mirrorRows').addEventListener('click', async e => {
   } else if (btn.dataset.act === 'del') {
     const url = row.url;
     MIRRORS.splice(idx, 1);
-    await commitMirrors({ merge: true, drop: url });
+    await commitMirrors(url);
     toast('已彻底删除');
   }
 });

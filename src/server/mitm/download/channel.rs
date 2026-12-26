@@ -74,11 +74,6 @@ pub async fn open_range(
     Ok(resp.into_parts())
 }
 
-/// 解析 Content-Range: bytes a-b/total → (a, total)。
-pub fn parse_content_range(s: &str) -> Option<(u64, Option<u64>)> {
-    crate::server::upstream::parse_content_range(s).map(|(a, _, total)| (a, total))
-}
-
 /// Content-Disposition 里的文件名。
 pub fn disposition_name(s: &str) -> String {
     let mut name = String::new();
@@ -193,9 +188,7 @@ async fn stream_task(
         if is_redirect(&parts) {
             let loc = location(&parts).ok_or_else(|| "跳转缺 Location".to_string())?;
             cur_url = resolve_location(&cur_url, loc);
-            let host = host_of(&cur_url).ok_or_else(|| "跳转 URL 无 host".to_string())?;
             cur_conn = dial_mirror(cur_conn.label, cur_url.clone()).await?;
-            let _ = host;
             continue;
         }
         if !is_206(&parts) {
@@ -204,7 +197,7 @@ async fn stream_task(
         if has_content_encoding(&parts) {
             return Err("206 区间响应带 Content-Encoding".to_string());
         }
-        let (got_start, _) = parse_content_range(content_range(&parts))
+        let (got_start, _, _) = crate::server::upstream::parse_content_range(content_range(&parts))
             .ok_or_else(|| "206 缺 Content-Range".to_string())?;
         if got_start != sp.start + written {
             return Err(format!(

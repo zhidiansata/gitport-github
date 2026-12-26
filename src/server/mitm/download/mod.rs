@@ -11,12 +11,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use worker::{ProbeWin, Source, host_of, probe_task, source_order};
+use worker::{Branch, ProbeMsg, Source, host_of, probe_task, source_order};
 
 use crate::server::mitm::mirror_discover::fill_template;
 use crate::util::LogFn;
 
 const SLICE_COUNT: u64 = 32;
+// 整个探路阶段（拨号到分出分支）共用的时间预算。
+const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const PICK_AT: Duration = Duration::from_secs(3);
 const FAILOVER_TO: Duration = Duration::from_secs(2);
 const FAILOVER_MIN: u64 = 1 << 20;
@@ -88,90 +90,42 @@ async fn run_inner(
         .map(|(label, full)| Arc::new(Source::new(label, full)))
         .collect();
 
-    // 1. 来源线程各自拨一条常驻 h2、拨好立刻探路；首个数据帧到者胜出
-    let (tx, mut rx) = mpsc::channel::<ProbeWin>(sources.len());
+    // 1. 来源线程各自拨一条常驻 h2、拨好立刻探路；第一份合法响应头定分支
+    let (tx, rx) = mpsc::channel::<ProbeMsg>(sources.len());
     for (idx, s) in sources.iter().enumerate() {
         tokio::spawn(probe_task(idx, s.clone(), tx.clone(), log.clone()));
     }
     drop(tx);
-    let win = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-        .await
-        .map_err(|_| "探路超时".to_string())?
-        .ok_or_else(|| {
-            if sources.iter().all(|s| s.conn.get().is_none()) {
-                "所有镜像拨号失败".to_string()
+    let branch = await_branch(rx, &sources, log).await?;
+    // 206：探路只留首包，胜者首包先落盘，起跑从首包末尾接着分
+    let (first, total, name) = match branch {
+        Branch::Stream { total, name, recv } => {
+            let name = if name.is_empty() {
+                file_name_of(url)
             } else {
-                "所有镜像探路失败".to_string()
-            }
-        })?;
-    // 比选结束：先关结果通道（落选任务此后看到通道已关即静默收场），再物理掐掉其余探路流；
-    // 胜者 recv 用完后 drop，连接全部保留
-    drop(rx);
-    for (i, s) in sources.iter().enumerate() {
-        if i != win.idx {
-            s.cut_probe();
+                name
+            };
+            return stream_to_end(cov, save_dir, &name, recv, total, handoff, log).await;
         }
-    }
-    (log)(&format!(
-        "[探路] {} 首包 {}B 胜出, 所有探路流掐掉",
-        sources[win.idx].label, win.head_len
-    ));
-
-    let streaming = win.status == 200;
-    let total = if streaming {
-        win.total
-            .ok_or_else(|| "200 响应缺 Content-Length".to_string())?
-    } else {
-        win.total
-            .ok_or_else(|| "206 响应缺 Total".to_string())?
+        Branch::First { first, total, name, recv } => {
+            drop(recv); // 探路流掐掉
+            (first, total, name)
+        }
     };
-    let head = win.head_len.min(total);
-    let name = if win.name.is_empty() {
+    let total = total.ok_or_else(|| "206 响应缺 Total".to_string())?;
+    let head = (first.len() as u64).min(total);
+    let name = if name.is_empty() {
         file_name_of(url)
     } else {
-        win.name.clone()
+        name
     };
     {
         let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
         g.open(total).map_err(|e| format!("覆盖表初始化: {e}"))?;
-        // 探路只留首包：胜者首包先落盘，起跑从首包末尾接着分
-        g.write_at(0, &win.first[..head as usize])
+        g.write_at(0, &first[..head as usize])
             .map_err(|e| format!("首包落盘: {e}"))?;
     }
     publish(cov, "下载中", 0, false, None, handoff);
-
-    // 200 流式单源：不支持 Range 时顺序写到底
-    if streaming {
-        let mut pos = head;
-        let mut recv = win.recv;
-        loop {
-            let chunk = match tokio::time::timeout(STREAM_FRAME_BUDGET, recv.data()).await {
-                Ok(Some(Ok(b))) => b,
-                Ok(Some(Err(e))) => return Err(format!("流式读取: {e}")),
-                Ok(None) => break,
-                Err(_) => return Err("流式读取超时".to_string()),
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            let _ = recv.flow_control().release_capacity(chunk.len());
-            {
-                let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
-                g.write_at(pos, &chunk)
-                    .map_err(|e| format!("写盘: {e}"))?;
-            }
-            pos += chunk.len() as u64;
-            publish(cov, "下载中", 0, false, None, handoff);
-        }
-        let full = cov
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish(std::path::Path::new(&save_dir), &name)?;
-        (log)(&format!("[收尾] 完成: {full} ({total}B)"));
-        publish(cov, "完成", 0, true, None, handoff);
-        return Ok(());
-    }
-    drop(win.recv); // 探路流掐掉
 
     // 3. 起跑：拨上的来源均分首包之后的区间，各领一片跑 3s 出实测轨迹；3 秒从起跑流发出起算
     let alive: Vec<usize> = sources
@@ -304,6 +258,119 @@ async fn run_inner(
             return Err(format!("长时间无进展（落盘停在 {done}B）"));
         }
     }
+}
+
+/// 探路阶段取下一条上报：整个探路共用 PROBE_BUDGET；通道关了说明探路任务全退了。
+async fn next_msg(
+    rx: &mut mpsc::Receiver<ProbeMsg>,
+    since: Instant,
+    sources: &[Arc<Source>],
+) -> Result<ProbeMsg, String> {
+    let left = PROBE_BUDGET.saturating_sub(since.elapsed());
+    tokio::time::timeout(left, rx.recv())
+        .await
+        .map_err(|_| "探路超时".to_string())?
+        .ok_or_else(|| {
+            if sources.iter().all(|s| s.conn.get().is_none()) {
+                "所有镜像拨号失败".to_string()
+            } else {
+                "所有镜像探路失败".to_string()
+            }
+        })
+}
+
+/// 等出探路分支。第一份合法响应头定分支：
+/// 200 不支持分片 → 保留最先给头的来源的流，其余探路流全掐；
+/// 206 支持分片 → 谁的首帧先到谁胜出，其余探路流全掐；分支定了之后别的来源的另一类头一律不理会。
+/// 返回时结果通道随之关闭，落选的探路任务看到通道已关即静默收场。
+async fn await_branch(
+    mut rx: mpsc::Receiver<ProbeMsg>,
+    sources: &[Arc<Source>],
+    log: &LogFn,
+) -> Result<Branch, String> {
+    let t0 = Instant::now();
+    let cut_others = |keep: usize| {
+        for (i, s) in sources.iter().enumerate() {
+            if i != keep {
+                s.cut_probe();
+            }
+        }
+    };
+    let mut ranged = false; // 第一份头是 206：分支定为分片，此后不再改
+    loop {
+        match next_msg(&mut rx, t0, sources).await? {
+            ProbeMsg::Head => ranged = true,
+            // 分支已定为分片时别的来源回的 200 不理会，流丢掉即掐
+            ProbeMsg::Stream { idx, total, name, recv } => {
+                if !ranged {
+                    cut_others(idx);
+                    (log)(&format!(
+                        "[探路] {} 响应 200 不支持分片, 保留它的流, 其余探路流掐掉",
+                        sources[idx].label
+                    ));
+                    break Ok(Branch::Stream { total, name, recv });
+                }
+            }
+            ProbeMsg::First { idx, first, total, name, recv } => {
+                cut_others(idx);
+                (log)(&format!(
+                    "[探路] {} 首包 {}B 胜出, 所有探路流掐掉",
+                    sources[idx].label,
+                    first.len()
+                ));
+                break Ok(Branch::First {
+                    first,
+                    total,
+                    name,
+                    recv,
+                });
+            }
+        }
+    }
+}
+
+/// 200 流式单源：不支持 Range 时顺序写到底；总长可能没有（边打包边发），读到流结束即完成。
+async fn stream_to_end(
+    cov: &Shared,
+    save_dir: &str,
+    name: &str,
+    mut recv: ::h2::RecvStream,
+    total: Option<u64>,
+    handoff: bool,
+    log: &LogFn,
+) -> Result<(), String> {
+    cov.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open(total.unwrap_or(0))
+        .map_err(|e| format!("覆盖表初始化: {e}"))?;
+    publish(cov, "下载中", 0, false, None, handoff);
+    let mut pos = 0u64;
+    loop {
+        let chunk = match tokio::time::timeout(STREAM_FRAME_BUDGET, recv.data()).await {
+            Ok(Some(Ok(b))) => b,
+            Ok(Some(Err(e))) => return Err(format!("流式读取: {e}")),
+            Ok(None) => break,
+            Err(_) => return Err("流式读取超时".to_string()),
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        {
+            let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
+            g.write_at(pos, &chunk)
+                .map_err(|e| format!("写盘: {e}"))?;
+        }
+        pos += chunk.len() as u64;
+        publish(cov, "下载中", 0, false, None, handoff);
+    }
+    let full = cov
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(std::path::Path::new(save_dir), name)?;
+    (log)(&format!("[收尾] 完成: {full} ({pos}B)"));
+    publish(cov, "完成", 0, true, None, handoff);
+    Ok(())
 }
 
 /// 掐其余流；首次认准时胜出片留 WINNER_KEEP 剩余，多的切下来；随后从磁盘缺口均分交付。

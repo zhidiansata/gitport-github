@@ -44,10 +44,8 @@ pub async fn handle_connect_mitm<S>(
     {
         return;
     }
-    let Some(authority) = &srv.authority else {
-        return;
-    };
-    let acceptor = crate::certgen::tls_acceptor_of(authority);
+    // 调用侧已被 mitm_scope 闸过（authority 为 None 不会进来）。
+    let acceptor = crate::certgen::tls_acceptor_of(srv.authority.as_ref().expect("mitm_scope 已确认 authority"));
     let accept = tokio::time::timeout(
         Duration::from_secs(15),
         tokio_boring::accept(&acceptor, client),
