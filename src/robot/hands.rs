@@ -231,6 +231,19 @@ pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(D
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
+/// 域名拨一条纯 h2（表外镜像域名专用：SNI=host，证书不校验，ALPN 协商 h2）。
+pub async fn dial_host_h2(host: &str) -> std::io::Result<BoringTls> {
+    let mut ssl = client_ssl()?;
+    ssl.set_hostname(host)
+        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
+    apply_cached_session(&mut ssl, host);
+    let addrs = super::resolve::system(host, 443).await?;
+    let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
+    let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    require_alpn(&tls, b"h2", "镜像")?;
+    Ok(tls)
+}
+
 /// 域名拨一条纯 h1（表外镜像域名专用：SNI=host，证书不校验，ALPN 只报 http/1.1）。
 pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl_h1()?;

@@ -51,7 +51,7 @@ pub fn strip_credentials(host: &str) -> bool {
         || h.ends_with(".github.io")
 }
 
-fn h2_request_head(out: &hyper::Request<BoxBody>) -> Result<hyper::Request<()>, String> {
+pub(crate) fn h2_request_head(out: &hyper::Request<BoxBody>) -> Result<hyper::Request<()>, String> {
     // 按 :authority（真实目标域名）判是否剥凭据。
     let strip = out
         .uri()

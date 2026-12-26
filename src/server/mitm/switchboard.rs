@@ -34,14 +34,14 @@ fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
 /// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
 enum Route {
     Telemetry,
-    CliHandoff,
+    Download,
     Cache,
     Shard,
     Direct,
 }
 
 /// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；缓存/分片各要求过对应门，任一不满足落直连。
-/// 下载类转交 CLI：主程序只认请求，不拼 URL、不读下载配置。
+/// 下载类交内置下载器：只认请求，URL 拼装与镜像展开由下载器负责。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
     use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
@@ -49,7 +49,7 @@ fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str)
         Some(Intent::Download)
             if req.method() == Method::GET && !req.headers().contains_key("range") =>
         {
-            Route::CliHandoff
+            Route::Download
         }
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
         // 通用分片：过分片门即走（GET、无 Range），不查库存不落盘。
@@ -85,22 +85,24 @@ pub(super) async fn dispatch(
                 .unwrap();
             Ok((resp, "telemetry"))
         }
-        // 浏览器下载转交 CLI：只递原始 (host, path_and_query)，URL 拼装与镜像展开全在 CLI；
-        // 拉起失败即明确报错（不静默吞错），浏览器侧保持静默 204。
-        Route::CliHandoff => match crate::server::launch_go_downloader(&["--proxy-request", host, path]) {
-            Ok(()) => {
-                (log)(&format!("[下载转交] 已交给 go_downloader: {host}{path}"));
-                let resp = hyper::Response::builder()
-                    .status(StatusCode::NO_CONTENT)
-                    .body(empty_body())
-                    .unwrap();
-                Ok((resp, "cli-handoff"))
+        // 浏览器下载交内置下载器：递原始 (host, path_and_query)，由下载器拼 URL、展开镜像。
+        Route::Download => {
+            let full = format!("https://{host}{path}");
+            match super::download::start(full, true, log.clone()) {
+                Ok(()) => {
+                    (log)(&format!("[下载器] 已接手: {host}{path}"));
+                    let resp = hyper::Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(empty_body())
+                        .unwrap();
+                    Ok((resp, "download"))
+                }
+                Err(e) => {
+                    (log)(&format!("[下载器] {e}: {host}{path}"));
+                    Err(super::mitm_unavailable(req, host, &e))
+                }
             }
-            Err(e) => {
-                (log)(&format!("[下载转交] {e}: {host}{path}"));
-                Err(super::mitm_unavailable(req, host, &e))
-            }
-        },
+        }
         // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
         Route::Cache => {
             match cache::take::get(log, req, out_body, host, path, info, replay).await {

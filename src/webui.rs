@@ -559,7 +559,7 @@ async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_popup(body.on))
 }
 
-/// 设置页改默认下载目录（go_downloader CLI 转交时读 settings.json 的 downloadPath）。
+/// 设置页改默认下载目录（内置下载器读 settings.json 的 downloadPath）。
 #[derive(Deserialize)]
 struct DownloadPathBody {
     path: String,
@@ -572,25 +572,28 @@ async fn api_download_path(axum::Json(body): axum::Json<DownloadPathBody>) -> Re
     }
 }
 
-/// 下载页手输 URL：原样交给 go_downloader CLI（不拼 URL、不传目录，CLI 自读 settings.downloadPath）。
+/// 下载页手输 URL：交给内置下载器（读 settings.downloadPath）。
 #[derive(Deserialize)]
 struct DownloadStartBody {
     url: String,
 }
 
-async fn api_download_start(axum::Json(body): axum::Json<DownloadStartBody>) -> Response {
+async fn api_download_start(
+    State(st): State<Arc<App>>,
+    axum::Json(body): axum::Json<DownloadStartBody>,
+) -> Response {
     let url = body.url.trim();
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return err_json("URL 须以 http(s):// 开头");
     }
-    match crate::server::launch_go_downloader(&[url]) {
+    match crate::server::mitm::download::start(url.to_string(), false, st.logs.log_fn()) {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }
 }
 
-/// CLI 上报总进度快照：只写进程内存，不落盘；浏览器转交成功完成且开关开时触发收窗。
-async fn api_download_status_report(axum::Json(body): axum::Json<serde_json::Value>) -> Response {
+/// 内置下载器/上报共用：写内存进度快照，不落盘；浏览器转交成功完成且开关开时触发收窗。
+pub(crate) fn report_download_status(body: serde_json::Value) {
     let finished = body.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
     let hide = {
         let mut g = crate::util::lock(&DL_STATUS);
@@ -606,6 +609,10 @@ async fn api_download_status_report(axum::Json(body): axum::Json<serde_json::Val
     if hide {
         crate::desktop::hide_via_proxy();
     }
+}
+
+async fn api_download_status_report(axum::Json(body): axum::Json<serde_json::Value>) -> Response {
+    report_download_status(body);
     ok_json()
 }
 

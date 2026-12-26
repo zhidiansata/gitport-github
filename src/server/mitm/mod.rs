@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) mod cache;
+pub(crate) mod download;
  mod defuse;
 pub(crate) mod intent;
  mod mirror_discover;

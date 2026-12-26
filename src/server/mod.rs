@@ -66,30 +66,6 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
     });
 }
 
-/// 拉起同目录 go_downloader CLI：按 cmd 日志窗口开关决定是否隐藏控制台、附带进度上报地址；
-/// 启动前清空上一份下载进度快照，两个下载入口共用。
-pub fn launch_go_downloader(args: &[&str]) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let cli = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("go_downloader.exe")))
-        .filter(|p| p.is_file())
-        .ok_or_else(|| "找不到 go_downloader.exe, 请确认与主程序同目录".to_string())?;
-    crate::webui::reset_download_status();
-    let mut cmd = std::process::Command::new(cli);
-    if !crate::settings::download_popup() {
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW：默认后台静默跑
-    }
-    let status_url = format!(
-        "http://127.0.0.1:{}/api/download/status",
-        crate::config::webui_port()
-    );
-    cmd.args(args).arg("--status-url").arg(status_url);
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("拉起下载 CLI 失败: {e}"))
-}
-
 pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToken) {
     // 启动成功不出声（地址在概览页）。
     set_running(true);
