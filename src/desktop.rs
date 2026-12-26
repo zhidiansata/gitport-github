@@ -46,6 +46,8 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
+    /// 浏览器转交的下载开始：显示窗口并切到下载页（开关控制）。
+    ShowDownloadPage,
     /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
     HideWindow,
     RequestQuit,
@@ -420,6 +422,11 @@ pub fn show_via_proxy() -> bool {
     proxy_send(AppEvent::ShowWindow)
 }
 
+/// 浏览器转交的下载开始：显示窗口并切到下载页。
+pub fn show_download_page_via_proxy() -> bool {
+    proxy_send(AppEvent::ShowDownloadPage)
+}
+
 /// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
 pub fn hide_via_proxy() -> bool {
     proxy_send(AppEvent::HideWindow)
@@ -741,6 +748,18 @@ pub fn run(args: DesktopArgs) -> ! {
             Event::UserEvent(AppEvent::ShowWindow) => {
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &url, &log);
+                }
+            }
+            Event::UserEvent(AppEvent::ShowDownloadPage) => {
+                if show_window(&slot) {
+                    // 窗口已在：切页面不用重建网页。
+                    let g = slot.lock().unwrap();
+                    if let Some(wv) = &g.wv {
+                        let _ = wv.evaluate_script("location.hash = '#download'");
+                    }
+                } else {
+                    // 窗口被收进托盘（网页已销毁）：新建时直接带 #download 打开。
+                    show_or_open(&slot, elwt, &format!("{url}#download"), &log);
                 }
             }
             Event::UserEvent(AppEvent::HideWindow) => {

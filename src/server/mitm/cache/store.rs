@@ -122,16 +122,6 @@ pub(crate) fn is_expired(ts_ms: u64, now_ms: u64) -> bool {
     ts_ms != 0 && now_ms.saturating_sub(ts_ms) > HOME_TTL_MS
 }
 
-/// 资产类型门：只收 js/css/font（text/html 200 是错误页）。
-fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
-    hdrs.iter()
-        .filter(|p| p[0].eq_ignore_ascii_case("content-type"))
-        .any(|p| {
-            let ct = p[1].to_ascii_lowercase();
-            ct.contains("javascript") || ct.contains("css") || ct.contains("font")
-        })
-}
-
 // 总量台账：按目录各记一笔（HashMap，不再只存最近一个目录）；写后锁内增量（+=），
 // 绝对覆盖式更新在同目录并发 put 时会互相覆盖丢增量，导致台账虚低、漏掉超限淘汰。
 
@@ -263,9 +253,17 @@ pub(crate) fn put(
         return Err(format!("非 200({status})"));
     }
     let url_path = path_of_url(url);
-    // 资产行（Assets/Whole）过类型门（js/css/font）；首页照单全收。分类以 kind() 为唯一源。
+    // 资产行（Assets/Whole）过类型门——只收 js/css/font（text/html 200 是错误页）；首页照单全收。分类以 kind() 为唯一源。
     let is_assets = matches!(kind(host, &url_path), Some(Kind::Assets) | Some(Kind::Whole));
-    if is_assets && !storeable_hdrs(hdrs) {
+    if is_assets
+        && !hdrs
+            .iter()
+            .filter(|p| p[0].eq_ignore_ascii_case("content-type"))
+            .any(|p| {
+                let ct = p[1].to_ascii_lowercase();
+                ct.contains("javascript") || ct.contains("css") || ct.contains("font")
+            })
+    {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
     let dir = dir_for(host, &url_path);
@@ -409,30 +407,22 @@ const GATE_MARKERS: &[&str] = &[
     "you have exceeded a secondary rate limit",
 ];
 
-fn is_gate_page(plain: &str) -> bool {
-    GATE_MARKERS.iter().any(|m| plain.contains(m))
-}
-
-/// no-store 不落盘。
-fn resp_no_store(headers: &http::HeaderMap) -> bool {
-    headers
-        .get("cache-control")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
-}
-
 /// 首页单条上限：解压后 2MB。
 const HOME_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// 首页门检（随请求写入侧）：无 no-store、HTML 完整（</html>）、非闸门页；Some = 拒存原因。
-/// 解压一次（32MB 封顶）：末 2KB 找 </html> 判完整，头 8KB 嗅探闸门页。
+/// 首页门检（随请求写入侧）：无 no-store、HTML 完整（</html>）、非闸门页；Ok = 解压明文（这次解压直接给存盘用，不再二次解压），Err = 拒存原因。
+/// 解压一次（32MB 封顶）：末 2KB 找 </html> 判完整，头 8KB 嗅探闸门页；>2MB 由调用方尺寸门拒收。
 fn home_reject_reason(
     bytes: &[u8],
     enc: &str,
     headers: &http::HeaderMap,
-) -> Option<&'static str> {
-    if resp_no_store(headers) {
-        return Some("no-store");
+) -> Result<Bytes, &'static str> {
+    if headers
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
+    {
+        return Err("no-store");
     }
     let full = super::super::defuse::decompress_partial(bytes, enc, 32 << 20);
     if !(full.len() >= 7
@@ -440,13 +430,13 @@ fn home_reject_reason(
             .windows(7)
             .any(|w| w == b"</html>"))
     {
-        return Some("HTML 不完整");
+        return Err("HTML 不完整");
     }
-    let plain = String::from_utf8_lossy(&full[..full.len().min(8192)]).to_lowercase();
-    if is_gate_page(&plain) {
-        return Some("闸门页");
+    let head = String::from_utf8_lossy(&full[..full.len().min(8192)]).to_lowercase();
+    if GATE_MARKERS.iter().any(|m| head.contains(m)) {
+        return Err("闸门页");
     }
-    None
+    Ok(Bytes::from(full))
 }
 
 /// 随请求入库（首页行）：收干这次请求自己的直连响应 → 门检 → 解压存明文（spawn_blocking 落盘，主路径零磁盘等待）→ 原响应照常交回。
@@ -484,28 +474,13 @@ pub(in crate::server::mitm) async fn store_home_response(
         .and_then(|v| v.to_str().ok())
         .map(body_encoding)
         .unwrap_or("identity");
-    // 门检在解压后做（完整性/闸门页要看明文）。
-    if let Some(why) = home_reject_reason(&collected, enc, &parts.headers) {
-        (log)(&format!("[缓存] 首页不落盘({why})"));
-        return hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected));
-    }
-    // 解压存明文：压缩体现解压，明文直存；解压失败不落盘、响应照常交回。
-    let plain = if enc == "identity" {
-        collected.clone()
-    } else {
-        let p = super::super::defuse::decompress_partial(
-            &collected,
-            enc,
-            HOME_MAX_BODY_BYTES + 1,
-        );
-        if p.is_empty() && !collected.is_empty() {
-            (log)("[缓存] 首页解压失败, 不落盘");
-            return hyper::Response::from_parts(
-                parts,
-                crate::server::upstream::full_body(collected),
-            );
+    // 门检即解压：明文直接给存盘用（压缩体不再二次解压）。
+    let plain = match home_reject_reason(&collected, enc, &parts.headers) {
+        Ok(p) => p,
+        Err(why) => {
+            (log)(&format!("[缓存] 首页不落盘({why})"));
+            return hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected));
         }
-        Bytes::from(p)
     };
     if plain.len() > HOME_MAX_BODY_BYTES {
         (log)(&format!(

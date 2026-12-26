@@ -7,11 +7,11 @@ mod worker;
 
 use channel::{StreamCtrl, spawn_stream};
 use coverage::{Coverage, Span};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use worker::{Branch, ProbeMsg, Source, host_of, probe_task, source_order};
+use worker::{Branch, ProbeMsg, Source, host_of, probe_task, routed, source_order};
 
 use crate::server::mitm::mirror_discover::fill_template;
 use crate::util::LogFn;
@@ -30,9 +30,26 @@ const STREAM_FRAME_BUDGET: Duration = Duration::from_secs(30);
 
 pub type Shared = Arc<Mutex<Coverage>>;
 
+/// 单任务闸门：tmp 临时文件、进度槽、发布收尾都是单份的，进行中拒绝二次启动。
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 任务收尾复位运行标志；panic 走 unwind 的 Drop 也复位，不留死闸。
+struct RunningGuard;
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Relaxed);
+    }
+}
+
 /// 下载入口：浏览器转交 / 下载页手输 URL 共用；只写内存进度，不落日志/状态文件。
 pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
-    let mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
+    if RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有下载任务进行中".to_string());
+    }
+    let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
         .into_iter()
         .filter(|m| m.on && !m.invalid)
         .map(|m| {
@@ -45,8 +62,15 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
             (host_of(&m.url).unwrap_or_else(|| m.url.clone()), full)
         })
         .collect();
+    // 直连来源：原地址的域名在路由表里才加（robot 才能拨）
+    if host_of(&url)
+        .and_then(|h| h.split(':').next().map(str::to_string))
+        .is_some_and(|h| routed(&h))
+    {
+        mirrors.push(("直连".to_string(), url.clone()));
+    }
     if mirrors.is_empty() {
-        return Err("没有启用的镜像".to_string());
+        return Err("没有启用的镜像, 且原地址域名不在路由表".to_string());
     }
     let exe_dir = std::env::current_exe()
         .ok()
@@ -55,6 +79,10 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     let tmp = exe_dir.join(".cache").join("tmp").join("download.part");
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
     crate::webui::reset_download_status();
+    // 浏览器转交的下载：开关开着就弹出窗口并切到下载页；手动开始的下载人已在下载页，不弹。
+    if handoff && crate::settings::download_open_page() {
+        crate::desktop::show_download_page_via_proxy();
+    }
     tokio::spawn(run(url, handoff, log, mirrors, cov));
     Ok(())
 }
@@ -66,8 +94,18 @@ async fn run(
     mirrors: Vec<(String, String)>,
     cov: Shared,
 ) {
+    let _running = RunningGuard;
     let save_dir = crate::settings::download_path();
-    if let Err(e) = run_inner(&url, handoff, &log, mirrors, &cov, &save_dir).await {
+    let sources: Vec<Arc<Source>> = mirrors
+        .into_iter()
+        .map(|(label, full)| Arc::new(Source::new(label, full)))
+        .collect();
+    let result = run_inner(&url, handoff, &log, &sources, &cov, &save_dir).await;
+    // 收尾：关掉各来源的直连通道；镜像随句柄释放自然关
+    for s in &sources {
+        s.shutdown(&log);
+    }
+    if let Err(e) = result {
         (log)(&format!("[下载器] ❌ {e}"));
         publish(&cov, "失败", 0, true, Some(&e), handoff);
     }
@@ -77,18 +115,14 @@ async fn run_inner(
     url: &str,
     handoff: bool,
     log: &LogFn,
-    mirrors: Vec<(String, String)>,
+    sources: &[Arc<Source>],
     cov: &Shared,
     save_dir: &str,
 ) -> Result<(), String> {
     (log)(&format!(
-"[下载器] 任务开始: {url} ({} 镜像来源)",
-        mirrors.len()
+"[下载器] 任务开始: {url} ({} 个来源)",
+        sources.len()
     ));
-    let sources: Vec<Arc<Source>> = mirrors
-        .into_iter()
-        .map(|(label, full)| Arc::new(Source::new(label, full)))
-        .collect();
 
     // 1. 来源线程各自拨一条常驻 h2、拨好立刻探路；第一份合法响应头定分支
     let (tx, rx) = mpsc::channel::<ProbeMsg>(sources.len());
@@ -131,7 +165,7 @@ async fn run_inner(
     let alive: Vec<usize> = sources
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.conn.get().is_some())
+        .filter(|(_, s)| s.dialed())
         .map(|(i, _)| i)
         .collect();
     let spans = cut_even_spans(head, total, alive.len() as u64);
@@ -146,7 +180,6 @@ async fn run_inner(
         start_ctrl[i] = Some(ctrl.clone());
         spawn_stream(
             sources[i].conn(),
-            sources[i].url.clone(),
             *sp,
             ctrl,
             cov.clone(),
@@ -271,7 +304,7 @@ async fn next_msg(
         .await
         .map_err(|_| "探路超时".to_string())?
         .ok_or_else(|| {
-            if sources.iter().all(|s| s.conn.get().is_none()) {
+            if sources.iter().all(|s| !s.dialed()) {
                 "所有镜像拨号失败".to_string()
             } else {
                 "所有镜像探路失败".to_string()
@@ -364,6 +397,12 @@ async fn stream_to_end(
         pos += chunk.len() as u64;
         publish(cov, "下载中", 0, false, None, handoff);
     }
+    // 已知总长时字节数必须吻合：上游截断不交残件报"完成"。
+    if let Some(t) = total {
+        if pos != t {
+            return Err(format!("文件长度不符: 实际 {pos}, 期望 {t}"));
+        }
+    }
     let full = cov
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -453,7 +492,6 @@ async fn commit(
         sources[idx].add_stream(ctrl.clone());
         spawn_stream(
             sources[idx].conn(),
-            sources[idx].url.clone(),
             sp,
             ctrl,
             cov.clone(),
@@ -577,6 +615,17 @@ mod tests {
         let gaps = vec![Span { start: 10, end: 20 }, Span { start: 30, end: 35 }];
         let got = gaps_even_spans(gaps, 5);
         assert_eq!(got.iter().map(|s| s.end - s.start).sum::<u64>(), 15);
+    }
+
+    /// 单任务闸门：进行中第二次 start 必须被拒；复位后放行（真实占位由 start/run 负责）。
+    #[tokio::test]
+    async fn second_start_rejected_while_running() {
+        RUNNING.store(true, Ordering::SeqCst);
+        let err = start("https://x/y".into(), false, std::sync::Arc::new(|_| {}))
+            .err()
+            .expect("进行中应被拒");
+        assert!(err.contains("已有下载任务进行中"), "实际: {err}");
+        RUNNING.store(false, Ordering::SeqCst);
     }
 }
 

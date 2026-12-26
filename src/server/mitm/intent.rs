@@ -92,67 +92,6 @@ pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
 
 /// 代码默认分诊表已删：分诊表唯一真源 = routes.json 的 intentTable；表缺失/损坏时为空表——全部请求落直连（功能不断，失去加速特性），修好 routes.json 重启即恢复。
 
-#[cfg(test)]
-/// 测试固定装置行：等价于原默认表（不含 viewscreen，其运行行为由 routes.json 承载）。
-pub(crate) fn fixture_rows() -> Vec<IntentRow> {
-    let row = |intent: &str, pats: &[&str]| IntentRow {
-        intent: intent.to_string(),
-        patterns: pats.iter().map(|s| s.to_string()).collect(),
-    };
-    vec![
-        row(
-            "intercept",
-            &[
-                "collector.github.com",
-                "alive.github.com",
-                "ads.pixiv.net",
-                "api.github.com/_private/browser/*",
-            ],
-        ),
-        row(
-            "download",
-            &[
-                "codeload.github.com",
-                "objects.githubusercontent.com",
-                "release-assets.githubusercontent.com",
-                "github.com/*/releases/download/*",
-            ],
-        ),
-        row(
-            "cache",
-            &[
-                "github.com/",
-                "github.com/assets-cdn/worker/*",
-                "viewscreen.githubusercontent.com/*.{asset}",
-                "github.githubassets.com/*.{asset}",
-            ],
-        ),
-        row(
-            "shard",
-            &[
-                "*.pximg.net/*",
-                "www.pixiv.net/*.{media}",
-                "www.pixiv.net/*.{asset}",
-                "embed.pixiv.net/*.{media}",
-                "embed.pixiv.net/*.{asset}",
-                "*.{media}",
-                "camo.githubusercontent.com",
-                "avatars.githubusercontent.com",
-                "user-images.githubusercontent.com",
-                "private-user-images.githubusercontent.com",
-                "media.githubusercontent.com",
-                "raw.githubusercontent.com",
-            ],
-        ),
-    ]
-}
-
-#[cfg(test)]
-/// 并行测试共用：装固定装置表（每次都真装——Once 版在 serial_load 类测试换表后变空操作，后续测试会查到别人的表；装表是纯内存小展开，无成本顾虑。调用方须持 pool::TEST_LOCK）。
-pub(crate) fn install_fixture() {
-    install_rows(fixture_rows());
-}
-
 /// 通配匹配：`*` 匹配任意串，其余字节按序相等。
 fn glob_match(pat: &str, text: &str) -> bool {
     let p = pat.as_bytes();
@@ -219,4 +158,4 @@ pub(crate) fn is_asset_suffix(path: &str) -> bool {
 
 #[cfg(test)]
 #[path = "../../tests/intent.rs"]
-mod intent_tests;
+pub(crate) mod intent_tests;

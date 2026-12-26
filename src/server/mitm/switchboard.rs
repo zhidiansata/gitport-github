@@ -1,6 +1,5 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
-use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
-use super::super::upstream::stream_on;
+use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
 use crate::util::LogFn;
@@ -8,11 +7,6 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use std::sync::Arc;
 use std::time::Duration;
-
-/// 简单请求判定：GET/HEAD 才有缓存语义。
-fn is_simple(method: &Method) -> bool {
-    matches!(method, &Method::GET | &Method::HEAD)
-}
 
 /// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
 fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
@@ -143,8 +137,8 @@ pub(super) async fn direct_full(
             ));
         }
     };
-    // 风控页：4xx/5xx 先试 gh_defuse 重放。
-    if is_simple(out_body.method())
+    // 风控页：GET/HEAD 的 4xx/5xx 先试 gh_defuse 重放。
+    if matches!(out_body.method(), &Method::GET | &Method::HEAD)
         && (host == "github.com" || host == "api.github.com")
         && resp.status().as_u16() >= 400
     {
@@ -188,7 +182,13 @@ pub(super) async fn get_direct(
     let mut retried = false;
     let mut fresh_retried = false;
     loop {
-        match stream_on(&up, out, body, budget).await {
+        // 开流：字节由 hyper 直接搬运；预算超时报 ERR_BUDGET_TIMEOUT。
+        let t0 = std::time::Instant::now();
+        let sent = tokio::time::timeout(budget, upstream::h2_send(&up, out, body))
+            .await
+            .map_err(|_| upstream::ERR_BUDGET_TIMEOUT.to_string())
+            .and_then(|r| r.map(|resp| (resp, t0.elapsed().as_millis() as u64)));
+        match sent {
             Ok((resp, ms)) => {
                 let id = up.id;
                 let ip = up.ip.clone();

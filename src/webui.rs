@@ -47,13 +47,6 @@ fn should_hide_window(snap: &serde_json::Value, prev_finished: bool, hide_settin
     handoff && finished && stage == "完成" && error.is_empty()
 }
 
-impl App {
-    /// LogFn 拼装的唯一出口。
-    fn log_fn(&self) -> crate::util::LogFn {
-        self.logs.log_fn()
-    }
-}
-
 fn local_origin(o: &str) -> bool {
     let lower = o.to_lowercase();
     let o = lower.trim_end_matches('/');
@@ -121,6 +114,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route(
             "/api/settings/downloadDoneHide",
             axum::routing::post(api_download_done_hide),
+        )
+        .route(
+            "/api/settings/downloadOpen",
+            axum::routing::post(api_download_open),
         )
         .route(
             "/api/settings/downloadPath",
@@ -310,7 +307,7 @@ async fn api_probe_status() -> Response {
 }
 
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
-    let log = st.log_fn();
+    let log = st.logs.log_fn();
     if !crate::robot::probe::probe_begin() {
         return (
             [
@@ -374,7 +371,7 @@ async fn api_worker_mirrors(
     match settings::set_worker_mirrors(body.mirrors) {
         Ok(added) => {
             // settings 只存；download 每次建链直查注册表，无需推送。
-            let log = st.log_fn();
+            let log = st.logs.log_fn();
             for url in added {
                 let log = log.clone();
                 tokio::spawn(async move {
@@ -438,6 +435,7 @@ struct SettingsResp {
     github_pac: bool,
     download_path: String,
     download_done_hide_window: bool,
+    download_open_page: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -448,6 +446,7 @@ async fn api_settings() -> Response {
         github_pac: settings::github_pac(),
         download_path: settings::download_path(),
         download_done_hide_window: settings::download_done_hide_window(),
+        download_open_page: settings::download_open_page(),
         worker_mirrors: settings::worker_mirrors(),
     })
 }
@@ -546,6 +545,10 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
+}
+
+async fn api_download_open(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_open_page(body.on))
 }
 
 /// 设置页改默认下载目录（内置下载器读 settings.json 的 downloadPath）。

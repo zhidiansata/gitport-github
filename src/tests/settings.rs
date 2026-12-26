@@ -210,6 +210,7 @@ fn save_emits_full_schema_in_canonical_order() {
         github_pac: false,
         download_path: String::new(),
         download_done_hide_window: false,
+        download_open_page: true,
         proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),
@@ -280,6 +281,14 @@ fn worker_mirrors_roundtrip() {
     let v3 = parse(r#"{"workerMirrors":"oops","mitm":true}"#);
     assert!(v3.worker_mirrors.is_empty());
     assert!(v3.mitm);
+}
+
+/// 下载时自动打开下载页：旧文件缺键按开，显式 false 尊重。
+#[test]
+fn download_open_page_defaults_on() {
+    assert!(parse("{}").download_open_page);
+    assert!(!parse(r#"{"downloadOpenPage":false}"#).download_open_page);
+    assert!(parse(r#"{"downloadOpenPage":true}"#).download_open_page);
 }
 
 /// 手写注册表要认：数组里只写 URL、省略 on；裸值/类型错只丢该段。

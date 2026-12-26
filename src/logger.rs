@@ -33,7 +33,6 @@ struct LoggerInner {
     echo_stdout: bool,
 }
 
-#[derive(Clone)]
 struct Entry {
     seq: u64,
     line: String,

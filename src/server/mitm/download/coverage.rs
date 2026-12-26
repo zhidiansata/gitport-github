@@ -51,12 +51,7 @@ impl Coverage {
     /// 绝对位置写入，返回新盖住的字节数（重叠写不重复计）。
     pub fn write_at(&mut self, pos: u64, data: &[u8]) -> Result<u64, String> {
         let file = self.file.as_ref().ok_or_else(|| "覆盖表未定总长".to_string())?;
-        let mut off = pos;
-        for chunk in data.chunks(1 << 20) {
-            file.seek_write(chunk, off)
-                .map_err(|e| format!("写盘失败: {e}"))?;
-            off += chunk.len() as u64;
-        }
+        write_all_at(file, pos, data).map_err(|e| format!("写盘失败: {e}"))?;
         let newly = insert_covered(&mut self.covered, pos, pos + data.len() as u64);
         self.covered_bytes += newly;
         Ok(newly)
@@ -159,6 +154,22 @@ impl Drop for Coverage {
     }
 }
 
+/// 真写全才返回：seek_write 契约允许短写，只看 Err 会把没写全的字节标成已覆盖（盘上事实说谎）。
+fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let n = file.seek_write(data, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "写入长度为零",
+            ));
+        }
+        data = &data[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 fn run_end_of(covered: &[Span], pos: u64) -> u64 {
     let i = covered.partition_point(|s| s.start <= pos);
     if i > 0 && covered[i - 1].end > pos {
@@ -219,5 +230,107 @@ mod tests {
         assert_eq!(insert_covered(&mut v, 20, 30), 10);
         assert_eq!(insert_covered(&mut v, 5, 35), 20);
         assert_eq!(v, vec![Span { start: 5, end: 35 }]);
+    }
+
+    /// 定向边界：首尾相接、完全重复、逆序、整段包含旧段。
+    #[test]
+    fn insert_edge_shapes() {
+        // 首尾相接：合并成一段，不产生空隙。
+        let mut v = Vec::new();
+        assert_eq!(insert_covered(&mut v, 0, 10), 10);
+        assert_eq!(insert_covered(&mut v, 10, 20), 10);
+        assert_eq!(v, vec![Span { start: 0, end: 20 }]);
+        // 完全重复：零新增。
+        assert_eq!(insert_covered(&mut v, 0, 20), 0);
+        // 逆序写入：仍合并、计数正确。
+        let mut v = Vec::new();
+        assert_eq!(insert_covered(&mut v, 40, 50), 10);
+        assert_eq!(insert_covered(&mut v, 30, 40), 10);
+        assert_eq!(insert_covered(&mut v, 20, 30), 10);
+        assert_eq!(v, vec![Span { start: 20, end: 50 }]);
+        // 整段包含旧段：旧段不重复计。
+        let mut v = Vec::new();
+        assert_eq!(insert_covered(&mut v, 10, 20), 10);
+        assert_eq!(insert_covered(&mut v, 0, 30), 20);
+        assert_eq!(v, vec![Span { start: 0, end: 30 }]);
+    }
+
+    /// 随机对拍：insert_covered 的结果必须与朴素位图一致（段列表、新增计数、gaps 三方对照）。
+    #[test]
+    fn insert_matches_bitmap_randomly() {
+        // xorshift64 伪随机，零依赖。
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const TOTAL: u64 = 500;
+        let mut covered: Vec<Span> = Vec::new();
+        let mut bitmap = vec![false; TOTAL as usize];
+        for _ in 0..2000 {
+            let lo = (rng() % (TOTAL + 2)) as u64; // 允许越界一步，钉住不炸
+            let len = (rng() % 60) as u64;
+            let hi = lo.saturating_add(len).min(TOTAL).max(lo);
+            if hi <= lo {
+                continue; // 生产路径从不空写，契约外输入不进对拍
+            }
+            let before: u64 = bitmap.iter().filter(|&&b| b).count() as u64;
+            let newly = insert_covered(&mut covered, lo, hi);
+            for b in bitmap.iter_mut().take(hi as usize).skip(lo.min(hi) as usize) {
+                *b = true;
+            }
+            let after: u64 = bitmap.iter().filter(|&&b| b).count() as u64;
+            assert_eq!(newly, after - before, "新增计数不符: 写 [{lo},{hi})");
+
+            // covered 段列表必须与位图推出的区间完全一致。
+            let mut expect: Vec<Span> = Vec::new();
+            let mut i = 0usize;
+            while i < bitmap.len() {
+                if bitmap[i] {
+                    let s = i;
+                    while i < bitmap.len() && bitmap[i] {
+                        i += 1;
+                    }
+                    expect.push(Span { start: s as u64, end: i as u64 });
+                } else {
+                    i += 1;
+                }
+            }
+            assert_eq!(covered, expect, "段列表与位图不符: 写 [{lo},{hi})");
+
+            // gaps 必须是位图空隙（gaps 按 TOTAL 全域算）。
+            let mut gap_expect: Vec<Span> = Vec::new();
+            let mut i = 0usize;
+            while i < bitmap.len() {
+                if !bitmap[i] {
+                    let s = i;
+                    while i < bitmap.len() && !bitmap[i] {
+                        i += 1;
+                    }
+                    gap_expect.push(Span { start: s as u64, end: i as u64 });
+                } else {
+                    i += 1;
+                }
+            }
+            let gaps: Vec<Span> = {
+                let mut out = Vec::new();
+                let mut expect_pos = 0u64;
+                for c in &covered {
+                    if c.start > expect_pos {
+                        out.push(Span { start: expect_pos, end: c.start });
+                    }
+                    if c.end > expect_pos {
+                        expect_pos = c.end;
+                    }
+                }
+                if expect_pos < TOTAL {
+                    out.push(Span { start: expect_pos, end: TOTAL });
+                }
+                out
+            };
+            assert_eq!(gaps, gap_expect, "空隙与位图不符: 写 [{lo},{hi})");
+        }
     }
 }

@@ -76,19 +76,15 @@ pub(super) fn note_reuse(log: &LogFn, host: &str, ip: &str, ms: u64) {
     });
 }
 
-/// 复用失败分断链（连接已没）与超时（对端不答，烧满预算）；不可混为一谈。
-pub(super) fn reuse_failure_text(why: &str, budget: Duration) -> String {
-    if why == ERR_BUDGET_TIMEOUT {
+/// 复用失败记账：首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
+/// 文案分断链（连接已没）与超时（对端不答，烧满预算）——不可混为一谈。
+pub(super) fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
+    let timeout = why == ERR_BUDGET_TIMEOUT;
+    let text = if timeout {
         format!("响应超时({}s) 放弃复用", budget.as_secs())
     } else {
         format!("连接已断({why})")
-    }
-}
-
-/// 复用失败记账：首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
-pub(super) fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
-    let timeout = why == ERR_BUDGET_TIMEOUT;
-    let text = reuse_failure_text(why, budget);
+    };
     with_window(format!("fail\u{1}{host}"), ip, |e| {
         if timeout {
             e.sum += 1;

@@ -1,7 +1,7 @@
 //! 流子任务：在来源的常驻 h2 上发 Range、跟跳、206 校验、逐帧写盘、记时间轴。
 //! 请求头构造复用主程序现成配置。
 use super::coverage::Span;
-use super::worker::{MirrorConn, dial_mirror, host_of};
+use super::worker::{MirrorConn, dial, host_of};
 use super::Shared;
 use crate::server::upstream::{h2_request_head, empty_body, BROWSER_UA};
 use crate::util::LogFn;
@@ -92,20 +92,30 @@ pub fn disposition_name(s: &str) -> String {
     name.replace(['\\', '/', ':'], "_")
 }
 
-/// 相对 Location 转绝对 URL。
+/// 相对 Location 转绝对 URL（支持 /开头、无斜杠相对、//协议相对；?/# 开头不处理）。
 pub fn resolve_location(base: &str, loc: &str) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return loc.to_string();
     }
     let scheme = base.split_once("://").map(|(s, _)| s).unwrap_or("https");
+    if let Some(rest) = loc.strip_prefix("//") {
+        // 协议相对：继承当前 scheme。
+        return format!("{scheme}://{rest}");
+    }
     let host = host_of(base).unwrap_or_default();
     if loc.starts_with('/') {
         format!("{scheme}://{host}{loc}")
     } else {
         let path = base.split_once("://").map(|(_, r)| r).unwrap_or(base)
             .split_once('/').map(|(_, p)| p).unwrap_or("");
+        // 相对拼接：目录必须带 "/"（子路径下漏它就是 hosta/file 这种坏地址），根路径下目录为空不出双斜杠。
         let base_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        format!("{scheme}://{host}{base_dir}/{loc}")
+        let dir = if base_dir.is_empty() {
+            String::new()
+        } else {
+            format!("/{base_dir}")
+        };
+        format!("{scheme}://{host}{dir}/{loc}")
     }
 }
 
@@ -127,10 +137,10 @@ pub fn has_content_encoding(parts: &http::response::Parts) -> bool {
 pub fn content_range(parts: &http::response::Parts) -> &str { header_str(parts, &CONTENT_RANGE) }
 pub fn disposition(parts: &http::response::Parts) -> &str { header_str(parts, &CONTENT_DISPOSITION) }
 
+/// 起一个流子任务：在来源的常驻通道上开这片区间的 Range 流，地址取通道自带的那个。
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_stream(
     conn: MirrorConn,
-    url: String,
     sp: Span,
     ctrl: Arc<StreamCtrl>,
     cov: Shared,
@@ -141,8 +151,12 @@ pub fn spawn_stream(
 ) {
     let task_ctrl = ctrl.clone();
     let handle = tokio::spawn(async move {
-        if let Err(e) = stream_task(conn, url, sp, &task_ctrl, &cov, points.as_deref(), t0).await {
-            if task_ctrl.alive.load(Ordering::Relaxed) {
+        if let Err(e) =
+            stream_task(conn, sp, &task_ctrl, &cov, points.as_deref(), t0, &log).await
+        {
+            // 死流必须注销（swap 取旧值）：主动掐掉的（旧值 false）不刷日志，真失败的照常留痕。
+            let was_alive = task_ctrl.alive.swap(false, Ordering::Relaxed);
+            if was_alive {
                 (log)(&format!("[流] {label} ❌ {e}, 只摘这条流"));
             }
         }
@@ -153,19 +167,18 @@ pub fn spawn_stream(
 /// 一片一流：在常驻 h2 上开 Range 流，逐帧写盘；掐流/缩片由 ctrl 原子控制，不重派。
 async fn stream_task(
     conn: MirrorConn,
-    url: String,
     sp: Span,
     ctrl: &StreamCtrl,
     cov: &Shared,
     points: Option<&Mutex<Vec<(u64, u64)>>>,
     t0: Instant,
+    log: &LogFn,
 ) -> Result<(), String> {
     let mut written = {
         let g = cov.lock().unwrap_or_else(|e| e.into_inner());
         g.have_from(sp.start, sp.end)
     };
     let mut cur_conn = conn;
-    let mut cur_url = url;
     let mut hops = 0;
     loop {
         if hops >= 6 {
@@ -178,7 +191,7 @@ async fn stream_task(
         }
         let (parts, mut recv) = open_range(
             &cur_conn,
-            &cur_url,
+            &cur_conn.url,
             sp.start + written,
             end - 1,
             HEAD_BUDGET,
@@ -187,8 +200,8 @@ async fn stream_task(
         .await?;
         if is_redirect(&parts) {
             let loc = location(&parts).ok_or_else(|| "跳转缺 Location".to_string())?;
-            cur_url = resolve_location(&cur_url, loc);
-            cur_conn = dial_mirror(cur_conn.label, cur_url.clone()).await?;
+            let next = resolve_location(&cur_conn.url, loc);
+            cur_conn = dial(next, log).await?;
             continue;
         }
         if !is_206(&parts) {
@@ -241,5 +254,39 @@ async fn stream_task(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_location_shapes() {
+        // 绝对地址原样。
+        assert_eq!(
+            resolve_location("https://a.example/x/f", "https://b.example/y"),
+            "https://b.example/y"
+        );
+        // /开头：host 直拼。
+        assert_eq!(
+            resolve_location("https://a.example/x/f", "/y"),
+            "https://a.example/y"
+        );
+        // 无斜杠相对：子路径目录必须补回 "/"。
+        assert_eq!(
+            resolve_location("https://a.example/x/f", "g"),
+            "https://a.example/x/g"
+        );
+        // 根路径文件下的相对：目录为空不出双斜杠。
+        assert_eq!(
+            resolve_location("https://a.example/f", "g"),
+            "https://a.example/g"
+        );
+        // //协议相对：继承当前 scheme。
+        assert_eq!(
+            resolve_location("https://a.example/x", "//cdn.b.example/y"),
+            "https://cdn.b.example/y"
+        );
     }
 }
