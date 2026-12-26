@@ -37,7 +37,7 @@ fn raw_redirect_log_suppression_boundaries() {
 fn telemetry_paths_intercepted_only() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     use crate::server::mitm::intent::{intent_of, Intent};
-    crate::server::mitm::intent::install_fixture();
+    crate::server::mitm::intent::intent_tests::install_fixture();
     let is_telemetry = |host: &str, path: &str| intent_of(host, path) == Some(Intent::Intercept);
     assert!(is_telemetry(
         "api.github.com",
@@ -173,18 +173,36 @@ fn codeload_alias_rewrites_host_keeps_path() {
     );
 }
 
-/// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断。
+/// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断（经 note_reuse_failure 首条日志验证，独立 host 防窗口串账）。
 #[test]
 fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
-    use crate::server::mitm::quiet::reuse_failure_text;
     use crate::server::upstream::ERR_BUDGET_TIMEOUT;
-    assert_eq!(
-        reuse_failure_text(ERR_BUDGET_TIMEOUT, Duration::from_secs(4)),
-        "响应超时(4s) 放弃复用"
+    let lines: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+    let log: LogFn = {
+        let l = lines.clone();
+        std::sync::Arc::new(move |s: &str| l.lock().unwrap().push(s.to_string()))
+    };
+    crate::server::mitm::quiet::note_reuse_failure(
+        &log,
+        "rfx-timeout.test",
+        "1.2.3.4",
+        ERR_BUDGET_TIMEOUT,
+        Duration::from_secs(4),
     );
-    assert_eq!(
-        reuse_failure_text("h2 发送: connection closed", Duration::from_secs(8)),
-        "连接已断(h2 发送: connection closed)"
+    crate::server::mitm::quiet::note_reuse_failure(
+        &log,
+        "rfx-broken.test",
+        "1.2.3.5",
+        "h2 发送: connection closed",
+        Duration::from_secs(8),
+    );
+    let got = lines.lock().unwrap();
+    assert_eq!(got.len(), 2, "两条首条失败都应留痕: {got:?}");
+    assert!(got[0].contains("响应超时(4s) 放弃复用"), "实际: {}", got[0]);
+    assert!(
+        got[1].contains("连接已断(h2 发送: connection closed)"),
+        "实际: {}",
+        got[1]
     );
 }
 

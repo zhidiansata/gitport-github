@@ -5,29 +5,12 @@ use crate::util::{lock, LogFn};
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use bytes::Bytes;
-use http::{Request, Uri};
+use http::Uri;
 use http_body_util::BodyExt;
-use hyper::Response;
 use hyper_util::rt::TokioIo;
-use std::time::{Duration, Instant};
 
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
-
-/// 门房开流：字节由 hyper 直接搬运，本层不加跳；顺带刷新连接空闲期。
-pub async fn stream_on(
-    up: &H2Upstream,
-    out: &Request<BoxBody>,
-    body: &Option<Bytes>,
-    budget: Duration,
-) -> Result<(Response<BoxBody>, u64), String> {
-    let t0 = Instant::now();
-    match tokio::time::timeout(budget, h2_send(up, out, body)).await {
-        Ok(r) => r.map(|resp| (resp, t0.elapsed().as_millis() as u64)),
-        Err(_) => Err(ERR_BUDGET_TIMEOUT.to_string()),
-    }
-}
-
 
 pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;
 
@@ -257,24 +240,6 @@ pub(crate) async fn h1_send(
         .await
         .map_err(|e| format!("h1 发送: {e}"))
         .map(|resp| resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
-}
-
-/// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
-pub fn get_range(
-    url: &str,
-    first: u64,
-    last: u64,
-    extra: impl IntoIterator<Item = (&'static str, hyper::header::HeaderValue)>,
-) -> Result<hyper::Request<BoxBody>, String> {
-    let mut b = hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(url)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes={first}-{last}"));
-    for (name, value) in extra {
-        b = b.header(name, value);
-    }
-    b.body(empty_body()).map_err(|e| format!("请求构造失败({e})"))
 }
 
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;

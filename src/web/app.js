@@ -44,9 +44,10 @@ async function copyText(t) {
 
 /* hash 路由 */
 function route() {
-  if ((location.hash || '#overview') === '#download') { refreshSettings(); refreshDownload(); }
-  if ((location.hash || '#overview') === '#mirrors') refreshSettings();
   const view = (location.hash || '#overview').slice(1);
+  if (view === 'download') { refreshSettings(); refreshDownload(); }
+  if (view === 'mirrors') refreshSettings();
+  if (view !== 'download') stopDlTimer();
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   const el = $('view-' + view);
   if (el) el.classList.add('active');
@@ -189,7 +190,7 @@ async function toggleMitm(on) {
   else toast(on ? 'MITM 已开启, 重启浏览器后生效' : 'MITM 已关闭');
   refreshStatus();
 }
-$('mitmBtn').onclick = () => toggleMitm(!S.mitm);
+$('mitmBtn').onclick = () => toggleMitm(!mitmOn);
 
 /* 设置页 */
 function applySettings(s) {
@@ -198,6 +199,7 @@ function applySettings(s) {
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
   $('dlPath').value = s.downloadPath || '';
   if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
+  if ($('swDlOpen')) $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -219,6 +221,7 @@ $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
 if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
+if ($('swDlOpen')) $('swDlOpen').onchange = e => setSetting('/api/settings/downloadOpen', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {
   const path = $('dlPath').value.trim();
   try {
@@ -255,13 +258,28 @@ function fmtBytes(n) {
   return (n / 1073741824).toFixed(2) + 'GB';
 }
 let dlTimer = null;
+let dlTimerMs = 0;
+function stopDlTimer() {
+  if (dlTimer) { clearInterval(dlTimer); dlTimer = null; }
+  dlTimerMs = 0;
+}
+function startDlTimer(ms) {
+  if (dlTimer) clearInterval(dlTimer);
+  dlTimer = setInterval(refreshDownload, ms);
+  dlTimerMs = ms;
+}
 async function refreshDownload() {
   let s;
   try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
   const box = $('dlProgress');
   if (!s || !s.stage) {
     if (box) box.style.display = 'none';
-    clearInterval(dlTimer); dlTimer = null;
+    // 自动弹到下载页时下载器可能还没出第一帧进度：停在下载页就慢拍等它出现。
+    if ((location.hash || '#overview') === '#download') {
+      if (dlTimerMs !== 1000) startDlTimer(1000);
+    } else {
+      stopDlTimer();
+    }
     return;
   }
   if (box) box.style.display = 'block';
@@ -272,8 +290,8 @@ async function refreshDownload() {
   const err = s.error ? ' · ' + s.error : '';
   $('dlDetail').textContent = (s.stage || '') + ' · ' + fmtBytes(s.done || 0)
     + ' / ' + (s.total ? fmtBytes(s.total) : '未知') + spd + err;
-  if (s.finished) { clearInterval(dlTimer); dlTimer = null; }
-  else if (!dlTimer) { dlTimer = setInterval(refreshDownload, 250); }
+  if (s.finished) { stopDlTimer(); }
+  else if (dlTimerMs !== 250) { startDlTimer(250); }
 }
 $('dlStart').onclick = async () => {
   const url = $('dlUrl').value.trim();
@@ -356,7 +374,6 @@ $('mirrorRows').addEventListener('click', async e => {
 });
 
 $('mirrorRows').addEventListener('input', e => {
-  // 只认文本框: trust checkbox 同样带 data-idx, 但没有 url 语义
   if (e.target.matches('input[type="text"][data-idx]')) {
     const idx = +e.target.dataset.idx;
     if (MIRRORS[idx]) MIRRORS[idx].url = e.target.value;

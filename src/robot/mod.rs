@@ -213,12 +213,9 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域竞速内核：全部候选 IP 同时拨（每条腿由 leg 决定拨成什么），首个成功的胜出，其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
-async fn race_dial<F, Fut>(host: &str, mut leg: F) -> Result<(Dialed, String), String>
-where
-    F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = std::io::Result<Dialed>> + Send + 'static,
-{
+/// 内容域 TCP 竞速（仅 MITM 关隧道用）：全部候选 IP 同时拨到裸 TCP，首个成功的胜出，其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
+pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
+    use hands::dial_one;
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
@@ -228,9 +225,8 @@ where
     for node in cands {
         let tx2 = tx.clone();
         let ip = node.ip;
-        let fut = leg(ip.clone());
         tokio::spawn(async move {
-            match fut.await {
+            match dial_one(&ip, false).await {
                 Ok(conn) => {
                     let _ = tx2.send(Ok((conn, ip))).await;
                 }
@@ -252,12 +248,6 @@ where
             }
         }
     }
-}
-
-/// 内容域 TCP 竞速（仅 MITM 关隧道用）：每条腿拨到裸 TCP；会话域不进。
-pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
-    use hands::dial_one;
-    race_dial(host, |ip| async move { dial_one(&ip, false).await }).await
 }
 
 /* ---------- h2 通道诞生 ---------- */
@@ -325,8 +315,8 @@ pub async fn h2_from_dialed(
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
-/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。
-pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。pool=false 建出的通道不进公共池，交给调用方管生死。
+pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
@@ -339,8 +329,8 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
     .map_err(|e| e.to_string())?;
     let dial_ms = t_dial.elapsed().as_millis();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 默认先入库再交付；detach 通道交给 download 副本池，不进公共池（不受 20s 闲置焚毁）。
-    let up = ledger::store_h2(up);
+    // 默认先入库再交付；不进池的通道不登记，看护任务查不到记录，不受 20s 闲置焚毁。
+    let up = if pool { ledger::store_h2(up) } else { up };
     // ECH 腿按候选实况打标，不冒充无SNI。
     let via_ech = route::dial_targets(host)
         .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
@@ -362,12 +352,12 @@ pub(crate) struct RaceLeg {
 /// 竞速硬窗 8s。
 const RACE_WINDOW_SECS: u64 = 8;
 
-/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
-async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。pool=false 首胜通道不进公共池。
+async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条：退回单腿串发。
-        return h2_dial(host, log).await;
+        return h2_dial(host, log, pool).await;
     }
     // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
     let mut started: Vec<String> = Vec::new();
@@ -446,7 +436,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 leg.dial_ms,
                 started.len()
             ));
-            Ok(ledger::store_h2(leg.up))
+            Ok(if pool { ledger::store_h2(leg.up) } else { leg.up })
         }
         None => {
             if attempted == 0 {
@@ -460,10 +450,10 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 }
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
-async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+async fn dial_h2_race(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let host = host.to_string();
     let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
+    let handle = tokio::spawn(async move { h2_dial(&host, &log2, pool).await });
     // 串发独立跑，超窗只影响本请求。
     match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), handle).await {
         Err(_) => Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS)),
@@ -473,17 +463,28 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     // 晚成腿已自入库，不等不补。
 }
 
-/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
+/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。成品登记进公共池。
 pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    build(host, log, true).await
+}
+
+/// 下载器直连来源专用：拨号、竞速、ECH 与 dial_upstream 同一段逻辑，但成品通道不进公共池，
+/// 不受闲置焚毁；由持有者用通道的 close 信号释放。
+pub async fn dial_detached(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    build(host, log, false).await
+}
+
+/// 建连共用体：pool 决定成品是否登记进公共池，其余一字不差。
+async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
         return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
     if host_class(host) == HostClass::Race {
-        return race_build(host, log).await;
+        return race_build(host, log, pool).await;
     }
-    dial_h2_race(host, log).await
+    dial_h2_race(host, log, pool).await
 }
 
 #[cfg(test)]

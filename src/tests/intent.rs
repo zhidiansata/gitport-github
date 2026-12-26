@@ -1,6 +1,67 @@
 ﻿//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
+//! 测试固定装置表也住这里（生产 intent.rs 不再带测试夹具）。
 
-use super::{install_fixture, intent_of, Intent};
+use super::{intent_of, Intent};
+use crate::robot::route_store::IntentRow;
+
+/// 测试固定装置行：等价于原默认表（不含 viewscreen，其运行行为由 routes.json 承载）。
+pub(crate) fn fixture_rows() -> Vec<IntentRow> {
+    let row = |intent: &str, pats: &[&str]| IntentRow {
+        intent: intent.to_string(),
+        patterns: pats.iter().map(|s| s.to_string()).collect(),
+    };
+    vec![
+        row(
+            "intercept",
+            &[
+                "collector.github.com",
+                "alive.github.com",
+                "ads.pixiv.net",
+                "api.github.com/_private/browser/*",
+            ],
+        ),
+        row(
+            "download",
+            &[
+                "codeload.github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+                "github.com/*/releases/download/*",
+            ],
+        ),
+        row(
+            "cache",
+            &[
+                "github.com/",
+                "github.com/assets-cdn/worker/*",
+                "viewscreen.githubusercontent.com/*.{asset}",
+                "github.githubassets.com/*.{asset}",
+            ],
+        ),
+        row(
+            "shard",
+            &[
+                "*.pximg.net/*",
+                "www.pixiv.net/*.{media}",
+                "www.pixiv.net/*.{asset}",
+                "embed.pixiv.net/*.{media}",
+                "embed.pixiv.net/*.{asset}",
+                "*.{media}",
+                "camo.githubusercontent.com",
+                "avatars.githubusercontent.com",
+                "user-images.githubusercontent.com",
+                "private-user-images.githubusercontent.com",
+                "media.githubusercontent.com",
+                "raw.githubusercontent.com",
+            ],
+        ),
+    ]
+}
+
+/// 并行测试共用：装固定装置表（每次都真装——Once 版在 serial_load 类测试换表后变空操作，后续测试会查到别人的表；装表是纯内存小展开，无成本顾虑。调用方须持 pool::TEST_LOCK）。
+pub(crate) fn install_fixture() {
+    super::install_rows(fixture_rows());
+}
 
 #[test]
 fn intercept_hits() {
@@ -157,6 +218,6 @@ fn intent_follows_loaded_table() {
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Cache));
     assert_eq!(intent_of("codeload.github.com", "/x"), None, "非表内域名落直连");
     // 恢复默认表。
-    crate::server::mitm::intent::install_rows(crate::server::mitm::intent::fixture_rows());
+    super::install_rows(fixture_rows());
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
 }

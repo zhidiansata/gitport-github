@@ -366,48 +366,17 @@ fn range_request(
                 .map_err(|e| format!("referer 头构造失败: {e}"))?,
         ));
     }
-    upstream::get_range(url, a, b, extra)
-}
-
-/// 段响应三道校验（h1/h2 两腿共用）：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
-fn check_segment(
-    parts: &http::response::Parts,
-    a: u64,
-    b: u64,
-    total: u64,
-    anchor_enc: Option<&str>,
-) -> Result<(), String> {
-    if parts.status != StatusCode::PARTIAL_CONTENT {
-        return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
+    // Range GET：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
+    let mut req = hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(url)
+        .header(hyper::header::USER_AGENT, upstream::BROWSER_UA)
+        .header(hyper::header::RANGE, format!("bytes={a}-{b}"));
+    for (name, value) in extra {
+        req = req.header(name, value);
     }
-    let cr = parts
-        .headers
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let Some((got_a, got_b, got_total)) = upstream::parse_content_range(cr) else {
-        return Err(format!("content-range 总长不可读: {cr:?}"));
-    };
-    if got_a != a || got_b != b {
-        return Err(format!("段定位漂移: 期望 bytes {a}-{b}/, 实得 {cr:?}"));
-    }
-    if got_total != Some(total) {
-        return Err(format!(
-            "总长漂移: 初片 {total}, 本段 {}",
-            got_total
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "*".into())
-        ));
-    }
-    let enc = parts
-        .headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    if enc.as_deref() != anchor_enc {
-        return Err(format!("压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"));
-    }
-    Ok(())
+    req.body(upstream::empty_body())
+        .map_err(|e| format!("请求构造失败({e})"))
 }
 
 /// 单段拉取失败重试一次（h1 重试即重拨新连接），两败则整批放弃。
@@ -436,7 +405,37 @@ async fn pull_range(
             .await
             .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
             let (parts, body) = resp.into_parts();
-            check_segment(&parts, a, b, total, anchor_enc)?;
+            // 段响应校验：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
+            if parts.status != StatusCode::PARTIAL_CONTENT {
+                return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
+            }
+            let cr = parts
+                .headers
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let Some((got_a, got_b, got_total)) = upstream::parse_content_range(cr) else {
+                return Err(format!("content-range 总长不可读: {cr:?}"));
+            };
+            if got_a != a || got_b != b {
+                return Err(format!("段定位漂移: 期望 bytes {a}-{b}/, 实得 {cr:?}"));
+            }
+            if got_total != Some(total) {
+                return Err(format!(
+                    "总长漂移: 初片 {total}, 本段 {}",
+                    got_total
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "*".into())
+                ));
+            }
+            let enc = parts
+                .headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if enc.as_deref() != anchor_enc {
+                return Err(format!("压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"));
+            }
             let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
                 .await
                 .map_err(|e| format!("段收体失败({e})"))?;

@@ -33,21 +33,8 @@ pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
     log("[缓存] 实例就绪");
 }
 
-/// 测试用目录覆盖，生产构建不存在。
-#[cfg(test)]
-pub(crate) static CACHE_DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// 缓存根目录；测试可覆盖。
+/// 缓存根目录；测试目录覆盖由 store::STORE_DIR_OVERRIDE 承担，这里不设钩子。
 pub(in crate::server::mitm) fn page_cache_dir() -> std::path::PathBuf {
-    #[cfg(test)]
-    if let Some(d) = CACHE_DIR_OVERRIDE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-    {
-        return d;
-    }
     CACHE_ROOT
         .get()
         .expect("缓存根目录未初始化(启动时应调 cache::init)")

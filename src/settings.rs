@@ -121,6 +121,7 @@ fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
         .get_or_init(|| {
             Mutex::new(SettingsFile {
                 worker_mirrors: default_worker_mirrors(),
+                download_open_page: true,
                 ..SettingsFile::default()
             })
         })
@@ -197,6 +198,19 @@ pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
     save_with_rollback(
         || state().download_done_hide_window,
         |v| state().download_done_hide_window = v,
+        on,
+    )
+}
+
+/// 浏览器转交的下载开始时自动弹出窗口并切到下载页。
+pub fn download_open_page() -> bool {
+    state().download_open_page
+}
+
+pub fn set_download_open_page(on: bool) -> Result<(), String> {
+    save_with_rollback(
+        || state().download_open_page,
+        |v| state().download_open_page = v,
         on,
     )
 }
@@ -660,6 +674,9 @@ struct SettingsFile {
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
     #[serde(deserialize_with = "lenient")]
     download_done_hide_window: bool,
+    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页；旧文件缺键按开。
+    #[serde(default = "on_by_default", deserialize_with = "lenient")]
+    download_open_page: bool,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -722,6 +739,7 @@ pub fn load() {
                     let v = SettingsFile {
                         git_proxy_backup: salvage_str_field(raw, "gitProxyBackup")
                             .unwrap_or_default(),
+                        download_open_page: true,
                         ..SettingsFile::default()
                     };
                     crate::logger::crash(&format!(
