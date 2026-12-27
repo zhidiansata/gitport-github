@@ -71,7 +71,7 @@ pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
             close: up.close.clone(),
         });
     }
-    let tls = crate::robot::hands::dial_host_h2(&host_only)
+    let tls = crate::robot::hands::dial_host(&host_only, b"h2")
         .await
         .map_err(|e| format!("镜像 TLS 握手失败({host_only}): {e}"))?;
     // 与主程序生产连接池同一套窗口配置（robot::h2_handshake）
@@ -465,69 +465,5 @@ pub fn source_order(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BIG: u64 = 9_000_000; // 远大于 3s 内能下完的量：没下完
-    const REMAIN: u64 = 3_000_000;
-    const NOW: u64 = 3_000;
-
-    fn near(a: f64, b: f64, tol: f64) -> bool {
-        (a - b).abs() <= tol
-    }
-
-    #[test]
-    fn ect_uses_regression_slope() {
-        // A 稳定 300KB/s：每 50ms 一帧 15KB → 斜率即速度，拟合度 1，3MB 要 10s
-        let mut a = Vec::new();
-        let mut b = 0;
-        for k in 1..=60u64 {
-            b += 15_000;
-            a.push((k * 50, b));
-        }
-        let e = ect(&a, BIG, REMAIN, NOW).unwrap();
-        assert!(near(e.slope, 300.0, 1e-6) && near(e.fit, 1.0, 1e-9) && near(e.ms, 10_000.0, 1e-3));
-
-        // B 慢启动：首字节 1s 才到，之后稳定 250KB/s → 接近之后的速度，不像平均法那样摊进启动（平均法 18s）
-        let mut slow_start = Vec::new();
-        let mut bytes = 0;
-        for k in 1..=60u64 {
-            bytes += 8_333;
-            slow_start.push((1000 + k * (2000 / 60), bytes));
-        }
-        let e = ect(&slow_start, BIG, REMAIN, NOW).unwrap();
-        assert!(e.ms > 10_000.0 && e.ms < 15_000.0);
-
-        // C 先猛后停：0.2s 冲完 400KB 后再不出帧 → 补的平点把斜率拉到 ~90KB/s 量级，
-        // 明显慢于稳态；拟合度只作诊断，不再乘进速度（去二次惩罚）。
-        let mut burst = Vec::new();
-        let mut bytes = 0;
-        for k in 1..=25u64 {
-            bytes += 16_000;
-            burst.push((k * 8, bytes));
-        }
-        let stalled = ect(&burst, BIG, REMAIN, NOW).unwrap();
-        assert!(stalled.fit < 0.25 && stalled.ms > 20_000.0);
-        // 同样的帧如果是下完了（片长正好 400KB）：不补平点，时间轴停在 0.2s，速度 2MB/s
-        let done = ect(&burst, 400_000, REMAIN, NOW).unwrap();
-        assert!(near(done.fit, 1.0, 1e-9) && near(done.ms, 1_500.0, 1e-3));
-
-        // D 提前下完：500KB 一片 0.4s 下完 → 1.25MB/s，3MB 要 2.4s
-        let mut early = Vec::new();
-        let mut bytes = 0;
-        for k in 1..=25u64 {
-            bytes += 20_000;
-            early.push((k * 16, bytes));
-        }
-        let e = ect(&early, 500_000, REMAIN, NOW).unwrap();
-        assert!(near(e.ms, 2_400.0, 1e-3));
-
-        // E 3s 里只来一帧：有 ECT 但很差（平点把斜率拉到 ~3.9KB/ms → 分钟级）
-        let one = ect(&[(600, 16_384)], BIG, REMAIN, NOW).unwrap();
-        assert!(one.ms > 500_000.0);
-
-        // F 一帧都没有：没有 ECT
-        assert!(ect(&[], BIG, REMAIN, NOW).is_none());
-        assert!(ect(&[(100, 0)], BIG, REMAIN, NOW).is_none());
-    }
-}
+#[path = "../../../tests/server/mitm/download/worker.rs"]
+mod tests;

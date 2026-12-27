@@ -258,35 +258,5 @@ async fn stream_task(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_location_shapes() {
-        // 绝对地址原样。
-        assert_eq!(
-            resolve_location("https://a.example/x/f", "https://b.example/y"),
-            "https://b.example/y"
-        );
-        // /开头：host 直拼。
-        assert_eq!(
-            resolve_location("https://a.example/x/f", "/y"),
-            "https://a.example/y"
-        );
-        // 无斜杠相对：子路径目录必须补回 "/"。
-        assert_eq!(
-            resolve_location("https://a.example/x/f", "g"),
-            "https://a.example/x/g"
-        );
-        // 根路径文件下的相对：目录为空不出双斜杠。
-        assert_eq!(
-            resolve_location("https://a.example/f", "g"),
-            "https://a.example/g"
-        );
-        // //协议相对：继承当前 scheme。
-        assert_eq!(
-            resolve_location("https://a.example/x", "//cdn.b.example/y"),
-            "https://cdn.b.example/y"
-        );
-    }
-}
+#[path = "../../../tests/server/mitm/download/channel.rs"]
+mod tests;

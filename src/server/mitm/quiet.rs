@@ -106,3 +106,7 @@ pub(super) fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, b
         }
     });
 }
+
+#[cfg(test)]
+#[path = "../../tests/server/mitm/quiet.rs"]
+mod tests;

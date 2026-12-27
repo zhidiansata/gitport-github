@@ -1,5 +1,5 @@
-//! 管：按需唤起的维修包（无常驻任务）——首页过期由取命中唤起（见 take.rs），超限淘汰由存函数通知唤起；
-//! 清扫按节流唤起：距上次超 10 分钟，原子抢占只赢一个，闲时不空转；时间戳与淘汰/过期判定一律读索引表（见 index.rs），删缓存文件同步删索引记录。
+//! 管：按需唤起的维修包（无常驻任务）——首页过期由取命中唤起（见 take.rs），超限淘汰由入库同事务处理（见 cache_db.rs）；
+//! 清扫按节流唤起：距上次超 10 分钟，原子抢占只赢一个，闲时不空转；过期判定读 cache.db 的 meta.created_at，清理由写线程同事务删 blob+meta。
 
 use super::store;
 use crate::util::LogFn;
@@ -34,7 +34,7 @@ pub(in crate::server::mitm) fn sweep_if_due(log: &LogFn) {
         return;
     }
     let log2 = log.clone();
-    // 清扫是整目录磁盘扫描，丢阻塞线程池，不占异步 worker。keep 超 7 天删；资产夹层不在这里扫（超量淘汰由存入库时事件驱动唤起）。
+    // 清扫交给缓存库写线程执行（keep 超 7 天同事务删 blob+meta）；资产夹层不在这里扫（超量淘汰由入库时同事务处理）。
     tokio::task::spawn_blocking(move || {
         store::sweep_keep();
         (log2)("[缓存] 后台清扫一轮完成");

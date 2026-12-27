@@ -1,8 +1,7 @@
-//! 缓存层封面：缓存实例（根目录）、URL 表、内容资格表、缓存门准入；子文件 entry/take/store/fetch/manage。
+//! 缓存层封面：单文件 SQLite 缓存库（cache.db）+ 内容资格表 + 缓存门准入；子文件 cache_db/take/store/fetch/manage。
 //! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；管无常驻任务，过期与清扫按需唤起。
 
-pub(in crate::server::mitm) mod entry;
-pub(in crate::server::mitm) mod index;
+pub(crate) mod cache_db;
 pub(in crate::server::mitm) mod manage;
 pub(in crate::server::mitm) mod take;
 pub(crate) mod store;
@@ -23,22 +22,14 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
 
 // 缓存实例
 
-/// 缓存根目录（.cache/），启动时给定。
-static CACHE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// 启动时装根目录，不 spawn 任何任务（过期/清扫都在请求路径上按需唤起，启动期零异步依赖）。
+/// 启动缓存库（root 即 .cache/ 目录），不 spawn 任何异步任务；过期/清扫仍在请求路径按需唤起。
 pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
-    let _ = CACHE_ROOT.set(root.clone());
-    index::init(&root, log.clone());
-    log("[缓存] 实例就绪");
+    cache_db::init(&root, log);
 }
 
-/// 缓存根目录；测试目录覆盖由 store::STORE_DIR_OVERRIDE 承担，这里不设钩子。
-pub(in crate::server::mitm) fn page_cache_dir() -> std::path::PathBuf {
-    CACHE_ROOT
-        .get()
-        .expect("缓存根目录未初始化(启动时应调 cache::init)")
-        .clone()
+/// 正常退出：排空写队列、刷完访问时间、WAL checkpoint 并关闭缓存库。
+pub(crate) fn shutdown() {
+    cache_db::shutdown();
 }
 
 #[cfg(test)]

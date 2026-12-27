@@ -94,10 +94,10 @@ axisnow.gh-proxy.org
 ca.crt / ca.key    本地 CA
 settings.json      开关与备份
 routes.json        路由表与镜像链
-.cache/            首页快照、资产库存（明文）、索引表 cache_index.json、下载临时文件夹 tmp、tray.log
+.cache/            cache.db（SQLite 缓存库）、下载临时文件夹 tmp、crash.log
 ```
 
-启动会打一行分段耗时（配置 / 路由表 / CA / 代理）落 `.cache/tray.log`，排障用。
+启动会打一行分段耗时（配置 / 路由表 / CA / 代理）；仅 headless 模式回显到 stdout，GUI 模式不输出。运行日志只在 WebUI 内存中查看，磁盘上仅崩溃时写 `.cache/crash.log`。
 
 ## 测试
 

@@ -285,9 +285,6 @@ impl Topology {
 
 static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 
-/// host → 命中下标；装载后不变，缓存无需失效。
-static MEMO: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
-
 /// 装载路由表（启动一次；测试可反复调用），行由节点 hosts 并集 + content 名单派生。
 pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
     let content_raw = content_keys.clone();
@@ -297,7 +294,6 @@ pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
         content_raw,
     ));
     *lock(&TABLE) = Some(topo);
-    *lock(&MEMO) = Some(HashMap::new());
 }
 
 /// 测试专用：装指定路由行（模拟未装载 = 空表，或钉分类行为）。
@@ -305,7 +301,6 @@ pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
 pub(crate) fn install_test(rows: Vec<RouteRow>, nodes: Vec<IpNode>) {
     let topo = Arc::new(Topology::build(rows, nodes, Vec::new()));
     *lock(&TABLE) = Some(topo);
-    *lock(&MEMO) = Some(HashMap::new());
 }
 
 /// 命中的路由行。
@@ -323,20 +318,9 @@ impl std::ops::Deref for Hit {
 
 pub fn route_for(host: &str) -> Option<Hit> {
     let topo = lock(&TABLE).as_ref()?.clone();
-    let mut memo = lock(&MEMO);
-    let memo = memo.as_mut()?;
-    let idx = match memo.get(host) {
-        Some(v) => *v,
-        None => {
-            // 转小写；每个 host 只算一次，结果进 memo；括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。
-            let lower = host.to_ascii_lowercase();
-            let best = topo.rows.iter().position(|r| r.hits(&lower));
-            if memo.len() < 4096 {
-                memo.insert(host.to_string(), best);
-            }
-            best
-        }
-    }?;
+    // 转小写；括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。行数少（几十行、两次串比较），不值得再垫缓存层。
+    let lower = host.to_ascii_lowercase();
+    let idx = topo.rows.iter().position(|r| r.hits(&lower))?;
     Some(Hit { topo, idx })
 }
 

@@ -343,3 +343,7 @@ pub(crate) fn install_seed_routes() {
     route::install(nodes, seeds.content);
     crate::server::mitm::intent::install_rows(seeds.intent_table);
 }
+
+#[cfg(test)]
+#[path = "../tests/robot/route_store.rs"]
+mod tests;

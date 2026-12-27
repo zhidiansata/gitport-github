@@ -75,14 +75,6 @@ pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| std::io::Error::other(format!("Ssl 初始化失败: {e}")))
 }
 
-/// 同上，但 ALPN 只报 http/1.1（镜像试探 h1 腿用，覆盖上下文的 h2 默认）。
-fn client_ssl_h1() -> std::io::Result<Ssl> {
-    let mut ssl = client_ssl()?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
-    Ok(ssl)
-}
-
 /// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
 pub(crate) async fn tls_handshake(
     ssl: Ssl,
@@ -231,22 +223,14 @@ pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(D
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
-/// 域名拨一条纯 h2（表外镜像域名专用：SNI=host，证书不校验，ALPN 协商 h2）。
-pub async fn dial_host_h2(host: &str) -> std::io::Result<BoringTls> {
+/// 域名拨一条纯 TLS（表外镜像域名专用：SNI=host，证书不校验，alpn 定协议档 b"h2" / b"http/1.1"）。
+pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
-    apply_cached_session(&mut ssl, host);
-    let addrs = super::resolve::system(host, 443).await?;
-    let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
-    let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    require_alpn(&tls, b"h2", "镜像")?;
-    Ok(tls)
-}
-
-/// 域名拨一条纯 h1（表外镜像域名专用：SNI=host，证书不校验，ALPN 只报 http/1.1）。
-pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl_h1()?;
+    if alpn == b"http/1.1" {
+        // 覆盖上下文默认的 h2 偏好，只报 http/1.1。
+        ssl.set_alpn_protos(alpn)
+            .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
+    }
     // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书不校验。
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
@@ -254,7 +238,7 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     let addrs = super::resolve::system(host, 443).await?;
     let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
     let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    require_alpn(&tls, b"http/1.1", "镜像")?;
+    require_alpn(&tls, alpn, "镜像")?;
     Ok(tls)
 }
 

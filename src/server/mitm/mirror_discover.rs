@@ -78,7 +78,7 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
                         .host()
                         .unwrap_or_default()
                         .to_lowercase();
-                    let tls = crate::robot::hands::dial_host_h1(&host)
+                    let tls = crate::robot::hands::dial_host(&host, b"http/1.1")
                         .await
                         .map_err(|e| format!("镜像拨号失败: {e}"))?;
                     upstream::h1_send(tokio_util::either::Either::Right(tls), req).await
@@ -144,29 +144,5 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{fill_template, UNRESERVED_SET};
-    use percent_encoding::utf8_percent_encode;
-
-    const ORIG: &str = "https://github.com/owner/repo/releases/download/v1/f.zip";
-
-    #[test]
-    fn url_noscheme_drops_scheme_but_keeps_full_path() {
-        assert_eq!(
-            fill_template("{mirror}/{url_noscheme}".to_string(), "https://gh.meali.top", ORIG),
-            "https://gh.meali.top/github.com/owner/repo/releases/download/v1/f.zip"
-        );
-    }
-
-    #[test]
-    fn legacy_templates_unchanged() {
-        assert_eq!(
-            fill_template("{mirror}/{url}".to_string(), "https://gh-proxy.org", ORIG),
-            format!("https://gh-proxy.org/{ORIG}")
-        );
-        assert_eq!(
-            fill_template("{mirror}/{url_enc}".to_string(), "https://m", ORIG),
-            format!("https://m/{}", utf8_percent_encode(ORIG, UNRESERVED_SET))
-        );
-    }
-}
+#[path = "../../tests/server/mitm/mirror_discover.rs"]
+mod tests;

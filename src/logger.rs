@@ -61,9 +61,9 @@ impl Logger {
             now_str(format_description!("[hour]:[minute]:[second]")),
             msg
         );
-        // 启动打点不进环形缓冲，只写 .cache/tray.log，headless 下仍回显 stdout。
+        // 启动打点不进环形缓冲，也不落盘；headless 下只回显 stdout 供排障。
         if msg.starts_with("[启动]") {
-            tray_log(&line);            if self.inner.lock().unwrap().echo_stdout {
+            if self.inner.lock().unwrap().echo_stdout {
                 println!("{line}");
             }
             return;
@@ -102,18 +102,6 @@ impl Logger {
             .collect();
         (out, g.seq)
     }
-}
-
-/// 启动打点/托盘失败共用落点：只落本地文件，不占 WebUI 日志流。
-pub(crate) fn tray_log(line: &str) {
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(".cache/tray.log")
-    else {
-        return;
-    };
-    let _ = writeln!(f, "{line}");
 }
 
 /// 崩溃取证落点：未 set_crash_path 前静默丢弃。

@@ -57,11 +57,6 @@ function route() {
 window.onhashchange = route;
 
 /* 状态轮询 */
-function badge(id, on, onText, offText) {
-  const b = $(id);
-  b.textContent = on ? onText : offText;
-  b.classList.toggle('on', on);
-}
 async function refreshStatus() {
   let s;
   try { s = await (await fetch('/api/status')).json(); } catch (e) { return; }
@@ -74,7 +69,9 @@ async function refreshStatus() {
   if (s.version) $('footVer').textContent = 'v' + s.version;
   $('addr').textContent = '127.0.0.1:' + s.port;
 
-  badge('bMitm', s.mitm, 'MITM 开', 'MITM 关');
+  const bMitm = $('bMitm');
+  bMitm.textContent = s.mitm ? 'MITM 开' : 'MITM 关';
+  bMitm.classList.toggle('on', s.mitm);
   $('sDomains').textContent = '分流域名 ' + s.domainCount + ' 个';
 
   $('mitmBtn').className = 'btn ' + (s.mitm ? 'danger' : 'primary');
@@ -198,8 +195,8 @@ function applySettings(s) {
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
   $('dlPath').value = s.downloadPath || '';
-  if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
-  if ($('swDlOpen')) $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
+  $('swDlHide').checked = s.downloadDoneHideWindow === true;
+  $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -220,8 +217,8 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
-if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
-if ($('swDlOpen')) $('swDlOpen').onchange = e => setSetting('/api/settings/downloadOpen', e.target.checked, e.target);
+$('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
+$('swDlOpen').onchange = e => setSetting('/api/settings/downloadOpen', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {
   const path = $('dlPath').value.trim();
   try {

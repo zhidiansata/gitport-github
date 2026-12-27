@@ -1,6 +1,6 @@
 [package]
 name = "gitport-github"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 description = "GitHub 加速器 —— 路由二部图驱动的本地加速代理"
 license = "Apache-2.0"
@@ -24,6 +24,8 @@ brotli-decompressor = "4"
 ruzstd = "0.8"
 tokio-util = "0.7"
 bytes = "1"
+# 单文件 SQLite 缓存库（bundled：编入 SQLite，不依赖系统库）。
+rusqlite = { version = "0.32", features = ["bundled"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

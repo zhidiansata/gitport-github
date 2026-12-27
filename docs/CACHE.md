@@ -1,6 +1,6 @@
 # 缓存体系全解
 
-当前架构：**数据请求一律回源，不做数据缓存**（浏览器会话内的内存缓存仍兜底同标签复用）；代理这层只做本地库存——**资产**（`.cache/assets/` 大夹下按域名分 `githubassets/`、`viewscreen/`、`github/`（主站 worker）三个子夹，各自独立记账）、**首页**（`.cache/keep/`）。图片/媒体已不入库（旧图库退役，routes.json 里归分片直拉）。缓存层代码在 `server/mitm/cache/`，六个文件各管一件事：`take.rs`（取）、`store.rs`（存）、`manage.rs`（管：清扫+超量淘汰）、`fetch.rs`（分片拉取器）、`entry.rs`（条目格式）、`index.rs`（时间戳索引），调用方向只有一条：总机 → 取 → 存 → 拉取器 → 通道池/上游。管无常驻任务、无邮箱——取命中首页过期当场删条目，管只剩节流清扫与超量淘汰入口。
+当前架构：**数据请求一律回源，不做数据缓存**（浏览器会话内的内存缓存仍兜底同标签复用）；代理这层只做本地库存——**资产**（githubassets、viewscreen、主站 worker 三个独立容量域）、**首页**（keep，仅 7 天过期）。图片/媒体已不入库（旧图库退役，routes.json 里归分片直拉）。全部库存存在单个 SQLite 文件 `.cache/cache.db` 里（`blob` 与 `meta` 分表），放在 `server/mitm/cache/`：`cache_db.rs`（缓存库：读连接池 + 单写线程 + 启动/退出/损坏恢复）、`take.rs`（取）、`store.rs`（存）、`manage.rs`（管：节流清扫）、`fetch.rs`（分片拉取器），调用方向只有一条：总机 → 取 → 存 → 拉取器 → 通道池/上游。
 
 ---
 
@@ -8,8 +8,8 @@
 
 | 库 | 存什么 | 存在哪 | 保鲜期 | 拉法 |
 | --- | --- | --- | --- | --- |
-| 资产库 | githubassets 的 js/css/font（`.cache/assets/githubassets/`）、viewscreen 的 js/css/font（`.cache/assets/viewscreen/`）、主站 worker 的 js/css/font（`.cache/assets/github/`，即 `github.com/assets-cdn/worker/` 路径） | 三个夹层各自独立记账 | 永不过期（URL 即内容指纹），只超量淘汰 | 分片（githubassets、主站 worker）/ 整包直答（viewscreen：存自己取通道，自管停滞界） |
-| 首页库 | `https://github.com/` 一个精确 URL（worker 路径归资产库，不算首页） | `.cache/keep/` | 7 天 | 随请求 |
+| 资产库 | githubassets 的 js/css/font（shelf `assets/githubassets`，上限 15MiB）、viewscreen 的 js/css/font（`assets/viewscreen`，上限 1.5MiB）、主站 worker 的 js/css/font（`assets/github`，`github.com/assets-cdn/worker/` 路径，上限 100KiB） | 同一个 `.cache/cache.db`，按 `meta.shelf` 各自独立统计与淘汰 | 永不过期（URL 即内容指纹），只超量淘汰 | 分片（githubassets、主站 worker）/ 整包直答（viewscreen：存自己取通道，自管停滞界） |
+| 首页库 | `https://github.com/` 一个精确 URL（worker 路径归资产库，不算首页） | 同一个 `.cache/cache.db`，shelf `keep` | 7 天 | 随请求 |
 
 **不缓存**：所有数据响应（JSON、文本、通知、计数、搜索结果）一律回源；仓库页等整页 HTML 零转换直出；`github.com` 首页以外的路径与带查询串的首页变体（`/?tab=…`）、图片/媒体（归分片直拉，不入库）、未列入表内的资源、非 200 响应、闸门页、资产类型门以外的响应（viewscreen 的非 js/css/font）。
 
@@ -28,13 +28,13 @@
 
 ## 2. 取/存/管三流程
 
-- **取（take.rs）**：表内行按 URL 查索引条目（时间戳读内存索引表，条目文件 mtime 不再作数）：**旧版先交回顶上**（不管新旧），然后按行分流——资产行命中就地 `touch` 刷新索引时间戳；首页行超 7 天当场删条目（索引一并删），旧版这次照常交回。
-- **存（store.rs）**：两个来源——自己拉的行（资产）登记在途合并、起独立任务拉取入库（任务与浏览器连接解耦，跳转掐断不伤入库，**浏览器断开无所谓，任务总会自己拉完**）；**随请求行（首页）不走登记、不派任务**——响应是这次请求自己的直连拿回来的，门检过了解压存明文、原响应照常交回浏览器。资产类入库过类型门（js/css/font），**单条无大小上限**；入库后看台账，超量当场唤起管的超量淘汰。入库即在索引表登记现在时刻（`index::put`）。**没有续期机制**：资产永不过期（URL 即内容指纹，换内容即换 URL），唯一管理动作是超量淘汰；过期（本地算术）只存在于首页行，过期即删不问 GitHub——后台没有登录态，问出来的结果不对版。
-- **管（manage.rs）**：按需唤起的维修包，**无常驻任务、无邮箱**，只剩两件事。**超量淘汰**：存入库后看台账，githubassets 超 15MB、viewscreen 超 1.5MB、主站 worker 超 1MB → 当场按时间戳从最旧删到留 1/8 余量——命中已刷新时间戳，所以时间戳序即"最久未用先删"（事件驱动，不等清扫轮）。**节流清扫**：取的路径上发现距上次超 10 分钟（原子 CAS 抢占，并发只赢一个，闲时不空转）才丢阻塞线程池跑一轮——keep 超 7 天删；资产夹层不在这里扫（超量淘汰已事件驱动）。**过期 ≠ 失效**在这里只剩过期：过期是本地算术（取就能判，仅首页行，过期即删）；资产侧没有"失效"概念。时间戳唯一载体 = **内存索引表**（`cache_index.json`，5 秒 debounce 落盘）——入库登记、命中资产行就地刷新（`touch`），文件 mtime 不再作数；索引缺失/损坏时扫条目文件头自动重建。
+- **取（take.rs）**：表内行按 URL 查 `cache.db`（`meta JOIN blob`，经读连接池并发读）：**先交旧**（不管新旧）；资产/整包命中在 SELECT **之前**把 URL 记入内存 TOUCH 脏表（由写线程批量刷 `meta.accessed_at`，命中不直接写库、不改 BLOB），首页命中不刷访问时间；首页行超 7 天当场发删除命令（下一请求未命中随请求存新）。
+- **存（store.rs）**：两个来源——自己拉的行（资产）登记在途合并、起独立任务拉取入库（任务与浏览器连接解耦，跳转掐断不伤入库，**浏览器断开无所谓，任务总会自己拉完**）；**随请求行（首页）不走登记、不派任务**——响应是这次请求自己的直连拿回来的，门检过了解压存明文、原响应照常交回浏览器。资产类入库过类型门（js/css/font），**单条无大小上限**。入库发给写线程，在**同一个事务**内完成：upsert `blob`+`meta` → 刷入内存 TOUCH → 按 `meta.shelf` 统计 `SUM(size)`，超上限则按 `accessed_at` 从最旧删到 `floor = cap - cap/8` 以下（`blob`/`meta` 同删）并记审计日志。**没有续期机制**：资产永不过期（URL 即内容指纹，换内容即换 URL），唯一管理动作是超量淘汰；过期（本地算术）只存在于首页行，过期即删不问 GitHub——后台没有登录态，问出来的结果不对版。
+- **管（manage.rs）**：按需唤起的维修包，**无常驻任务、无邮箱**。**节流清扫**：取的路径上发现距上次超 10 分钟（原子 CAS 抢占，并发只赢一个，闲时不空转）才丢阻塞线程池发一条 `SweepKeep` 给写线程——`keep` 夹层 `created_at` 超 7 天删（`blob`/`meta` 同事务删）；资产夹层不在这里扫（超量淘汰已由入库同事务完成）。**过期 ≠ 失效**在这里只剩过期：过期是本地算术（取就能判，仅首页行，过期即删）；资产侧没有"失效"概念。时间戳唯一载体 = `cache.db` 的 `meta` 表（`created_at` 入库时间、`accessed_at` 最近访问时间）。
 
 ---
 
-## 3. 首页随请求（磁盘，`.cache/keep/`）
+## 3. 首页随请求（cache.db，shelf `keep`）
 
 - **收录范围**：`https://github.com/` 一个精确 URL（总机行限定按字面判：路径恰好 `/` 且无查询串才进首页行）。其余 `github.com` 路径与带查询串的变体一律直连不缓存。
 - **为什么随请求**：首页内容看登录态，后台任务不带 cookie，拉回来的是未登录落地页。所以首页没命中时用这次请求自己走直连拿回来的响应入库，过期也不后台重拉、取当场直接删——下一次请求未命中，随请求存新。代价是每 7 天有一次首页按正常速度加载。
@@ -44,12 +44,16 @@
 
 ---
 
-## 4. 条目格式与目录
+## 4. 存储格式与目录
 
-- **格式**：`[4B 头长][头 JSON：key/headers][体]`，状态码恒 200 才入库（状态码不落盘）。无伪头——**时间戳唯一载体 = 内存索引表**：入库登记、命中资产行 `touch` 刷新；文件 mtime 不再作数，索引缺失/损坏扫条目头自动重建。
-- **目录**：统一根在 `exe_dir/.cache/`：`assets/githubassets/`、`assets/viewscreen/`、`assets/github/`（三个资产子夹各自独立记账：15MB/1.5MB/1MB）、`keep/`、索引 `cache_index.json`（5 秒 debounce 落盘）。图片/媒体不入库（旧 `images/` 板块已退役，残留索引行在载入时一次性剔除）。原子写是同目录唯一名 `.tmp` 文件 + rename（断电不留半截），没有独立 tmp 目录。
-- **键**：URL 的稳定哈希。资源行键含查询串；首页键就是 `https://github.com/`。
-- **ACL**：首次触达目录时用 Windows 原生 API 套 DACL：仅当前用户与 SYSTEM 完全控制，目录 ACE 带 `(OI)(CI)` 继承标志。测试用 `icacls` 读回验证继承结果；全程无子进程。
+- **单文件库**：`.cache/cache.db`（SQLite，WAL 模式，`synchronous = NORMAL`，新库建表前设 `auto_vacuum = INCREMENTAL`；空闲页达 256 才增量回收，退出时 `wal_checkpoint(TRUNCATE)`）。
+  - `blob(url PRIMARY KEY, headers BLOB, body BLOB)`：响应头 JSON + 正文；**刷新访问时间只改 meta，不重写 BLOB**。
+  - `meta(url PRIMARY KEY, shelf, size, created_at, accessed_at)` + 索引 `idx_meta_shelf_acc(shelf, accessed_at)`：`size = headers 长度 + body 长度`，用于各 shelf 逻辑容量统计。
+- **并发模型**：读走读连接池（最多 4 条连接，`query_only=ON`；池锁只借还连接，查询在锁外并发执行）；写、删、清扫、TOUCH 批量刷新全部进同一个写线程串行执行，入库与淘汰同事务。命中先在 SELECT 前记入内存 TOUCH，写线程在最后一次命中安静 500ms 后（入库事务内则顺带）批量 `UPDATE meta SET accessed_at`；进程强杀已提交事务不丢（WAL 恢复），掉电可能丢最近提交，缓存可重下故可接受。
+- **容量是逻辑数据量**：15MiB / 1.5MiB / 100KiB 限制的是各 shelf 的 `SUM(meta.size)`，不是 `cache.db` 实际文件大小（页结构、索引、空闲页和 WAL 文件另计）；`keep` 不设容量、仅 7 天过期。
+- **损坏恢复**：打开失败或 `quick_check` 不过时，停写线程/弃读连接后把 `cache.db`、`cache.db-wal`、`cache.db-shm` 一起改名为 `cache.db.bad-<ts>*` 隔离，再重建空库；旧版散文件（`assets/`、`keep/`、`cache_index.json`）不迁移，首次启动整体清掉。
+- **键**：完整 URL 字符串（含查询串）；首页键就是 `https://github.com/`。状态码恒 200 才入库（不落盘）。
+- **单实例**：`.cache/cache.db.lock` 文件锁防止两个进程同时写同一个库。
 
 ---
 
@@ -57,8 +61,11 @@
 
 | 日志 | 含义 | 健康判读 |
 | --- | --- | --- |
-| `[缓存] 实例就绪` | 启动时缓存实例登记完成（只登记根目录，不预热不扫描） | 启动一条，正常 |
-| `[缓存] 索引载入 N 条` / `索引重建 N 条` | 启动时读内存索引表；索引文件缺失/损坏才扫条目头重建 | 载入秒回正常；重建只在首次升级或索引损坏时出现（付一次扫盘） |
+| `[缓存] cache.db 就绪（githubassets 15MiB / viewscreen 1.5MiB / github 100KiB，逻辑容量）` | 启动时缓存库初始化完成（单实例锁、校验、清理旧版产物、起写线程） | 启动一条，正常 |
+| `[缓存] 已清理旧版散文件缓存（不迁移）` | 首次升级时清掉旧 `assets/`、`keep/`、`cache_index.json` | 升级后只会出现一次 |
+| `[缓存] 淘汰 shelf=... 前=..B 目标≤..B 删除=..个/..B 后=..B` | 某 shelf 逻辑容量超上限，同事务按最久未用淘汰到留 1/8 余量 | 发版日拉一波新资产时偶发，正常 |
+| `[缓存] cache.db 完整性检查失败，准备重建空库` | 库损坏，`cache.db`/`-wal`/`-shm` 一起改名隔离后重建 | 非正常掉电/磁盘错误时出现，旧缓存丢弃可重下 |
+| `[缓存] cache.db 被占用或无法加锁` | 另一个实例正持有 `.cache/cache.db.lock` | 多开实例时出现，本实例缓存停用 |
 | `[库存] xxx 后台拉取入库 (NB)` | 资产未命中首次拉取入库 | 偶发正常 |
 | `[缓存] 首页快照过期, 删除条目, 下次访问随请求存新` | 首页 7 天保鲜期到，取当场删 | 每 7 天一次，正常 |
 | `[缓存] 首页不落盘(原因)` | 随请求响应没过门检（闸门页/超 2MB/不完整） | 反复出现需排查登录态 |

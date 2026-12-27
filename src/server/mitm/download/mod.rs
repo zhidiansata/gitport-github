@@ -600,35 +600,6 @@ fn publish(cov: &Shared, stage: &str, speed: u64, finished: bool, error: Option<
     }));
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cut_even_and_gaps() {
-        let spans = cut_even_spans(0, 24, 10);
-        assert_eq!(spans.len(), 10);
-        assert_eq!(spans[0], Span { start: 0, end: 3 });
-        assert_eq!(spans[9], Span { start: 22, end: 24 });
-        assert_eq!(spans.windows(2).all(|w| w[0].end == w[1].start), true);
-
-        let gaps = vec![Span { start: 10, end: 20 }, Span { start: 30, end: 35 }];
-        let got = gaps_even_spans(gaps, 5);
-        assert_eq!(got.iter().map(|s| s.end - s.start).sum::<u64>(), 15);
-    }
-
-    /// 单任务闸门：进行中第二次 start 必须被拒；复位后放行（真实占位由 start/run 负责）。
-    #[tokio::test]
-    async fn second_start_rejected_while_running() {
-        RUNNING.store(true, Ordering::SeqCst);
-        let err = start("https://x/y".into(), false, std::sync::Arc::new(|_| {}))
-            .err()
-            .expect("进行中应被拒");
-        assert!(err.contains("已有下载任务进行中"), "实际: {err}");
-        RUNNING.store(false, Ordering::SeqCst);
-    }
-}
-
 /// URL 末尾文件名（去掉 query）。
 fn file_name_of(url: &str) -> String {
     let path = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -640,3 +611,7 @@ fn file_name_of(url: &str) -> String {
         seg.to_string()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/server/mitm/download/mod.rs"]
+mod tests;

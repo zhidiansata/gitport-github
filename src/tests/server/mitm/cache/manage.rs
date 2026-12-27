@@ -1,5 +1,6 @@
-//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、keep 超龄清扫、首页过期条目删除；目录覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、keep 超龄清扫、首页过期条目删除；每个用例独立临时缓存库，全局状态用例共用一把锁串行。
 
+use super::super::cache_db;
 use super::super::store;
 use super::super::tmpdir;
 use std::sync::atomic::Ordering;
@@ -8,9 +9,17 @@ use std::sync::MutexGuard;
 fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     let guard = tmpdir::dir_guard();
     let dir = tmpdir::fresh_dir("gitport_manage_", tag);
-    *store::STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
-    super::super::index::init_test(&dir);
+    cache_db::test_support::init_test(&dir);
     (dir, guard)
+}
+
+fn cleanup(dir: &std::path::Path) {
+    cache_db::shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn html_hdrs() -> Vec<Vec<String>> {
+    vec![vec!["content-type".to_string(), "text/html".to_string()]]
 }
 
 // 清扫节流
@@ -41,50 +50,39 @@ async fn sweep_if_due_claims_and_updates() {
         (after as i64 - crate::util::now_ms() as i64).abs() < 5000,
         "周期内再调不许重新盖戳"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn put_home(dir: &std::path::Path, url: &str) -> std::path::PathBuf {
-    let name = crate::util::stable_hash16(url);
-    let path = dir.join(&name);
-    std::fs::create_dir_all(dir).unwrap();
-    let hdrs = vec![vec!["content-type".to_string(), "text/html".to_string()]];
-    std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"<html></html>")).unwrap();
-    super::super::index::put(url, "keep", name, crate::util::now_ms());
-    path
+    cleanup(&dir);
 }
 
 fn log_sink() -> crate::util::LogFn {
     std::sync::Arc::new(|_: &str| {})
 }
 
-/// 首页过期条目删除：remove 直接删文件，下一次请求未命中随请求存新。
+/// 首页过期条目删除：remove 直接删库中条目，下一次请求未命中随请求存新。
 #[test]
-fn remove_deletes_entry_file() {
+fn remove_deletes_entry() {
     let (dir, _g) = own_dir("home-exp");
     let url = "https://github.com/";
-    let path = put_home(&dir, url);
-    store::remove(url, "github.com");
-    assert!(!path.exists(), "过期的首页条目必须被删除");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = store::put(url, "github.com", 200, &html_hdrs(), b"<html></html>");
+    assert!(store::take(url, false).is_some(), "入库后应命中");
+    store::remove(url);
+    assert!(store::take(url, false).is_none(), "过期的首页条目必须被删除");
+    assert_eq!(cache_db::test_support::test_table_counts(), (0, 0), "两张表同事务删干净");
+    cleanup(&dir);
 }
 
-/// keep 清扫钉子：索引时间戳超 7 天的清掉，新近的不动；目录覆盖下文件直接写在覆盖根。
+/// keep 清扫钉子：created_at 超 7 天的清掉，新近的不动。
 #[test]
-fn sweep_keep_deletes_only_old_mtime() {
+fn sweep_keep_deletes_only_old_entries() {
     let (dir, _g) = own_dir("keep-sweep");
     let old_url = "https://github.com/old";
     let fresh_url = "https://github.com/fresh";
-    let old = dir.join(crate::util::stable_hash16(old_url));
-    let fresh = dir.join(crate::util::stable_hash16(fresh_url));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&old, b"x").unwrap();
-    std::fs::write(&fresh, b"x").unwrap();
+    let _ = store::put(old_url, "github.com", 200, &html_hdrs(), b"<html>old</html>");
+    let _ = store::put(fresh_url, "github.com", 200, &html_hdrs(), b"<html>fresh</html>");
     let past = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
-    super::super::index::put(old_url, "keep", crate::util::stable_hash16(old_url), past);
-    super::super::index::put(fresh_url, "keep", crate::util::stable_hash16(fresh_url), crate::util::now_ms());
+    cache_db::test_support::test_set_created(old_url, past);
     store::sweep_keep();
-    assert!(!old.exists(), "索引时间戳超 7 天的 keep 条目应被清扫");
-    assert!(fresh.exists(), "新近的 keep 条目必须保留");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(store::take(old_url, false).is_none(), "created_at 超 7 天的 keep 条目应被清扫");
+    assert!(store::take(fresh_url, false).is_some(), "新近的 keep 条目必须保留");
+    assert_eq!(cache_db::test_support::test_table_counts(), (1, 1), "清扫后两表仍一致");
+    cleanup(&dir);
 }

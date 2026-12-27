@@ -210,7 +210,6 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
 #[test]
 fn write_upstream_no_store_follows_inventory_mark() {
     let log: LogFn = std::sync::Arc::new(|_| {});
-    let info = UpstreamInfo::default();
     let mk = |cc: &str| {
         hyper::Response::builder()
             .status(200)
@@ -221,7 +220,7 @@ fn write_upstream_no_store_follows_inventory_mark() {
     // 有库存承接标记：覆写 no-store，哪怕 host 根本不在库存表里——判据只看标记。
     let mut marked = mk("public, max-age=31536000, immutable");
     marked.extensions_mut().insert(InventoryBacked);
-    let resp = write_upstream(&log, marked, "store", &info, "www.pixiv.net", "/a.js");
+    let resp = write_upstream(&log, marked, "store", "www.pixiv.net", "/a.js");
     assert_eq!(
         resp.headers().get("cache-control").unwrap(),
         "no-store",
@@ -232,7 +231,6 @@ fn write_upstream_no_store_follows_inventory_mark() {
         &log,
         mk("public, max-age=31536000"),
         "direct",
-        &info,
         "github.githubassets.com",
         "/assets/a.js",
     );

@@ -82,14 +82,6 @@ async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
 /// 风控重试上限 24 ≈ 路由候选全试一遍；后续请求共享边冷却不重扫。
 const DEFUSE_MAX_TRIES: usize = 24;
 
-/// 解风控单步：归属缺失最多重试 3 次，正常分支试满 DEFUSE_MAX_TRIES。
-fn defuse_retry(ip_empty: bool, empty_retries: u8, tried: usize) -> bool {
-    if ip_empty {
-        return empty_retries <= 3;
-    }
-    tried < DEFUSE_MAX_TRIES
-}
-
 /// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，zstd→ruzstd 流式解码，deflate→先按 zlib 包裹解、解不动退裸 deflate；其余原样截取。
 pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
     use std::io::Read;
@@ -146,19 +138,18 @@ pub(super) async fn gh_defuse(
         // 调用侧只认 github.com/api.github.com（proxy_http 已挡非受管域），host 恒在表内。
         if ip.is_empty() {
             empty_ip_retries += 1;
-            if !defuse_retry(true, empty_ip_retries, tried) {
+            // 归属缺失最多重试 3 次。
+            if empty_ip_retries > 3 {
                 return Ok(resp);
             }
-            resp = match get_direct(log, out, host, info, body).await {
-                Ok(r) => r,
-                Err(e) => return Err(e),
-            };
+            resp = get_direct(log, out, host, info, body).await?;
             continue;
         }
         pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;
         seen.push(ip.to_string());
-        if !defuse_retry(false, empty_ip_retries, tried) {
+        // 正常分支试满 DEFUSE_MAX_TRIES。
+        if tried >= DEFUSE_MAX_TRIES {
             // 这是 GitHub 对本机出口 IP 的人机验证，不是本程序故障。
             if !giveup_logged_recently(host) {
                 (log)(&format!(
@@ -169,10 +160,7 @@ pub(super) async fn gh_defuse(
             return Ok(resp);
         }
         // 静默重试（物理换 IP 有拨号日志）。
-        resp = match get_direct(log, out, host, info, body).await {
-            Ok(r) => r,
-            Err(e) => return Err(e),
-        };
+        resp = get_direct(log, out, host, info, body).await?;
     }
 }
 

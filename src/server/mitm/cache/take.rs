@@ -28,20 +28,20 @@ pub(in crate::server::mitm) async fn get(
     // URL 表：按 host 找行（行路径限定已在总机判过）。
     if let Some(kind) = store::kind(host, path) {
         let url = format!("https://{host}{path}");
-        // 表内行统一先查库存：旧版先交回顶上（不管新旧），首页过期删条目，资产刷新时间戳。
-        if let Some((cached, ts)) = store::take(&url) {
+        // 表内行统一先查库存：旧版先交回顶上（不管新旧），首页过期删条目，资产命中记访问时间（见 store::take）。
+        let touch = matches!(kind, store::Kind::Assets | store::Kind::Whole);
+        if let Some((cached, ts)) = store::take(&url, touch) {
             match kind {
                 store::Kind::Home => {
                     // 首页：索引时间戳超 7 天 = 过期 → 通知管删条目（下次随请求存新），旧版交回。
                     if store::is_expired(ts, crate::util::now_ms()) {
-                        store::remove(&url, "github.com");
+                        store::remove(&url);
                         (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
                     }
                 }
-                // 资产（Assets/Whole）：命中就地刷新索引时间戳（改内存、不写盘），供超量淘汰按最近使用排序。
-                super::store::Kind::Assets | super::store::Kind::Whole => {
-                    super::index::touch(&url);
-                }
+                // 资产（Assets/Whole）：命中时间戳已在 store::take 查库前记入内存 TOUCH，由写线程批量落库，
+                // 淘汰按最近访问排序（这里不再额外处理）。
+                super::store::Kind::Assets | super::store::Kind::Whole => {}
             }
             let resp = store::response_from_strings(cached.status, &cached.hdrs, cached.body);
             return Some(Ok((resp, "store")));

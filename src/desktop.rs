@@ -208,7 +208,7 @@ unsafe extern "system" fn tray_proc(
         // 定时器每 2s 重挂直到成功（开机 Explorer 未就绪时 NIM_ADD 会失败）。
         if msg == WM_TIMER && wp.0 == TRAY_RETRY_TIMER {
             let n = TRAY_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
-            let (ok, err) = tray_add(
+            let (ok, _) = tray_add(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HICON(
                     TRAY_ICON.load(Ordering::Relaxed) as *mut _,
@@ -217,15 +217,9 @@ unsafe extern "system" fn tray_proc(
             if ok {
                 TRAY_RETRIES.store(0, Ordering::Relaxed);
                 let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
-                tray_log("[托盘] 重试成功, 已入通知区");
             } else if n >= 10 {
                 // err=5 = 系统拒绝注册，停止重试。
                 let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
-                tray_log(&format!(
-                    "[托盘] 重试 {n} 次仍失败(err={err}), 停止重试; 重启程序或资源管理器可恢复"
-                ));
-            } else if n <= 3 {
-                tray_log(&format!("[托盘] 注册重试 {n}: err={err}"));
             }
             return LRESULT(0);
         }
@@ -240,13 +234,12 @@ unsafe extern "system" fn tray_proc(
         let restart = TASKBAR_CREATED.load(Ordering::Relaxed);
         if restart != 0 && msg == restart {
             // explorer 重启：重新挂图标。
-            let (ok, err) = tray_add(
+            let _ = tray_add(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HICON(
                     TRAY_ICON.load(Ordering::Relaxed) as *mut _
                 ),
             );
-            tray_log(&format!("[托盘] explorer 重启后重挂: {ok} err={err}"));
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
@@ -267,13 +260,7 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
                 IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG, WNDCLASSW, WS_EX_TOOLWINDOW,
                 WS_OVERLAPPED,
             };
-            let note = |s: String| {
-                thread_log(&s);
-                // [启动] 行由 logger 统一落盘，这里不重复写。
-                if !s.starts_with("[启动]") {
-                    tray_log(&s);
-                }
-            };
+            let note = |s: String| thread_log(&s);
             unsafe {
                 let Ok(hmod) = GetModuleHandleW(None) else {
                     note("[启动] 托盘: 取模块句柄失败".to_string());
@@ -394,9 +381,6 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
     }
     rx
 }
-
-// 托盘/窗口失败统一走 logger::tray_log（GUI 无 stdout）。
-use crate::logger::tray_log;
 
 /// 单实例守卫：已有实例则弹提示并返回 true；mutex 句柄用 static 锚住。
 struct SingleMutexHandle {
@@ -611,13 +595,9 @@ fn create_window(
             match renamed {
                 Ok(()) => {
                     let _ = std::fs::create_dir_all(&data_dir);
-                    tray_log(&format!(
-                        "[窗口] WebView2 profile 疑似损坏, 已轮换 -> {}",
-                        aside.display()
-                    ));
                     built = build_wv(&data_dir);
                 }
-                Err(e) => tray_log(&format!("[窗口] WebView2 profile 轮换失败: {e}")),
+                Err(_) => {}
             }
         }
     }
@@ -635,7 +615,6 @@ fn create_window(
             window.set_title("GitPort — WebView2 不可用，请安装或修复 WebView2 Runtime");
             g.win = Some(window);
             WIN_ALIVE.store(true, Ordering::SeqCst);
-            tray_log(&format!("[窗口] WebView2 建失败: {e}"));
             (log)(&format!(
                 "WebView2 不可用({e}), 已保留提示窗口, 未打开浏览器"
             ));

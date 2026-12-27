@@ -1513,28 +1513,33 @@ fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
     save_logged();
 }
 
+/// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用，None 只读不写）。
+const ENCODING_CODES: &[(Encoding, &str)] = &[
+    (Encoding::Br, "br"),
+    (Encoding::Zstd, "zstd"),
+    (Encoding::Gzip, "gzip"),
+    (Encoding::Deflate, "deflate"),
+    (Encoding::None, "none"),
+];
+
 /// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate"/"none" 五态；查不到即"不知道"（Any）。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
     match state().encoding_table.get(&h).map(|s| s.as_str()) {
-        Some("br") => Encoding::Br,
-        Some("zstd") => Encoding::Zstd,
-        Some("gzip") => Encoding::Gzip,
-        Some("deflate") => Encoding::Deflate,
-        Some("none") => Encoding::None,
-        _ => Encoding::Any,
+        Some(code) => ENCODING_CODES
+            .iter()
+            .find(|(_, s)| *s == code)
+            .map(|(e, _)| *e)
+            .unwrap_or(Encoding::Any),
+        None => Encoding::Any,
     }
 }
 
 /// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
 fn record_encoding(host: &str, enc: Encoding) -> bool {
-    let value = match enc {
-        Encoding::Br => "br",
-        Encoding::Zstd => "zstd",
-        Encoding::Gzip => "gzip",
-        Encoding::Deflate => "deflate",
-        // None 只从旧 settings.json 读侧兼容（infer_encoding 恒不产出），写侧不记。
-        Encoding::None | Encoding::Any => return false,
+    // None 只从旧 settings.json 读侧兼容（infer_encoding 恒不产出），写侧不记。
+    let Some((_, value)) = ENCODING_CODES.iter().find(|(e, _)| *e == enc) else {
+        return false;
     };
     let h = host.to_ascii_lowercase();
     let mut g = state();

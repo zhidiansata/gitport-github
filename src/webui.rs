@@ -309,14 +309,7 @@ async fn api_probe_status() -> Response {
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
     let log = st.logs.log_fn();
     if !crate::robot::probe::probe_begin() {
-        return (
-            [
-                ("content-type", "text/plain; charset=utf-8"),
-                ("cache-control", "no-store"),
-            ],
-            "IP 测速已在后台进行中，请等当前测速结束（进度见运行日志页）".to_string(),
-        )
-            .into_response();
+        return text_plain("IP 测速已在后台进行中，请等当前测速结束（进度见运行日志页）");
     }
     tokio::spawn(async move {
         // 护栏：panic/提前返回也复位"进行中"标志。
@@ -324,14 +317,20 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
         let report = crate::robot::probe::probe_serial_domains(&log).await;
         crate::robot::probe::set_probe_report(Some(report));
     });
+    text_plain(
+        "IP 串发测速已在后台开始：逐 IP 串发建通道（建完即断），建连耗时写入排序基线并清空游标。\
+             进度与结果见「运行日志」页，关闭窗口进托盘不影响任务。",
+    )
+}
+
+/// text/plain + no-store 应答样板（应答样板收口）。
+fn text_plain(msg: &str) -> Response {
     (
         [
             ("content-type", "text/plain; charset=utf-8"),
             ("cache-control", "no-store"),
         ],
-        "IP 串发测速已在后台开始：逐 IP 串发建通道（建完即断），建连耗时写入排序基线并清空游标。\
-             进度与结果见「运行日志」页，关闭窗口进托盘不影响任务。"
-            .to_string(),
+        msg.to_string(),
     )
         .into_response()
 }

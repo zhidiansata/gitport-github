@@ -1,18 +1,6 @@
 use super::*;
 use crate::server::upstream;
 
-#[test]
-fn defuse_retry_decision() {
-    // 空归属：重试上限 3 次
-    assert!(defuse_retry(true, 0, 0));
-    assert!(defuse_retry(true, 3, 0));
-    assert!(!defuse_retry(true, 4, 0));
-    // 有归属：试满 DEFUSE_MAX_TRIES 才停；同 IP 再现不提前放弃。
-    assert!(defuse_retry(false, 0, 0));
-    assert!(defuse_retry(false, 0, DEFUSE_MAX_TRIES - 1));
-    assert!(!defuse_retry(false, 0, DEFUSE_MAX_TRIES));
-}
-
 #[tokio::test]
 async fn gzip_sniff_detects_block_and_keeps_raw_prefix() {
     use std::io::Write;

@@ -5,8 +5,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GENERIC_ALL, LocalFree, ERROR_SUCCESS, HLOCAL, HANDLE,
 };
 use windows::Win32::Security::{
-    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, PSID,
+    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, PSID, PROTECTED_DACL_SECURITY_INFORMATION,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
     Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SetEntriesInAclW,
@@ -16,21 +15,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// 受保护 DACL（文件版）：仅 SYSTEM 与当前用户完全控制。
+/// 受保护 DACL：仅 SYSTEM 与当前用户完全控制。
 pub fn restrict_to_current_user(path: &str) -> Result<(), String> {
-    restrict(path, GENERIC_ALL.0, ACE_FLAGS(0))
-}
-
-/// 受保护 DACL（目录版）：完全控制 + 对象/容器继承；继承标志须放 grfInheritance 字段。
-pub fn restrict_dir_to_current_user(path: &str) -> Result<(), String> {
-    restrict(
-        path,
-        GENERIC_ALL.0,
-        ACE_FLAGS(OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0),
-    )
-}
-
-fn restrict(path: &str, rights: u32, inheritance: ACE_FLAGS) -> Result<(), String> {
     unsafe {
         // 1) 当前用户 SID 从进程令牌直取；SID 指向 _sid_buf，须活到 SetEntriesInAclW 之后。
         let mut token = HANDLE::default();
@@ -46,8 +32,13 @@ fn restrict(path: &str, rights: u32, inheritance: ACE_FLAGS) -> Result<(), Strin
 
         // 3) 两条授权条目：当前用户 + SYSTEM；基线传 None 从零构建 DACL，PROTECTED 断继承。
         let entries = [
-            explicit_access(&user_sid, rights, inheritance, TRUSTEE_IS_USER),
-            explicit_access(&system_sid, rights, inheritance, TRUSTEE_IS_WELL_KNOWN_GROUP),
+            explicit_access(&user_sid, GENERIC_ALL.0, ACE_FLAGS(0), TRUSTEE_IS_USER),
+            explicit_access(
+                &system_sid,
+                GENERIC_ALL.0,
+                ACE_FLAGS(0),
+                TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ),
         ];
         let mut new_dacl: *mut ACL = std::ptr::null_mut();
         let ret = SetEntriesInAclW(Some(&entries), None, &mut new_dacl);

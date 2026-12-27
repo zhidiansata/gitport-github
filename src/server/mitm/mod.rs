@@ -102,7 +102,7 @@ fn client_gone_text(msg: &str) -> bool {
         || msg.contains("connection reset")
         || msg.contains("connection closed")
 }
-/// 实际命中的上游 (ip, id)：IP 回填 X-GitPort-Upstream，编号供风控重试精确摘通道；ip 空 = 无效，id 为该通道在池中的唯一编号；单写者，收尾读一次。
+/// 实际命中的上游 (ip, id)：编号供风控重试精确摘通道；ip 空 = 无效，id 为该通道在池中的唯一编号；单写者，收尾读一次。
 pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
@@ -205,7 +205,7 @@ async fn proxy_http(
             HeaderValue::from_static("no-store"),
         );
     }
-    write_upstream(&log, resp, route, &info, &host, &path)
+    write_upstream(&log, resp, route, &host, &path)
 }
 /// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在，甩给 codeload 应答）。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
@@ -317,7 +317,7 @@ async fn stream_passthrough(
                 t0.elapsed().as_millis()
             ));
             // git 智能协议 POST：请求侧流式，不在掐断诊断范围。
-            write_upstream(&log, resp, "stream", info, host, &path)
+            write_upstream(&log, resp, "stream", host, &path)
         }
         Ok(Err(e)) => {
             if let Some(h) = &pump {
@@ -363,7 +363,6 @@ fn write_upstream(
     log: &LogFn,
     resp: hyper::Response<BoxBody>,
     route: &str,
-    info: &UpstreamInfo,
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
@@ -382,16 +381,6 @@ fn write_upstream(
         parts
             .headers
             .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    // 调用点恒传非空路由名，直写头。
-    parts
-        .headers
-        .insert("x-gitport-route", HeaderValue::from_str(route).unwrap());
-    let ip = info.lock().unwrap().0.clone();
-    if !ip.is_empty() {
-        parts
-            .headers
-            .insert("x-gitport-upstream", HeaderValue::from_str(&ip).unwrap());
     }
     let prefix = parts
         .extensions

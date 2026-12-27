@@ -65,7 +65,8 @@ cargo test                  ; 全量测试
 
 ## 4. config 里已固化的坑，别删
 
-- `CMAKE_GENERATOR = "Ninja"`：MSBuild 18 的 VS 生成器跑 nasm 会报特权错误，BoringSSL 编译中断
-- `[profile.dev.package.boring-sys]` opt-level=1/debug=0：不设则 CMake 走 Debug CRT，链接报 `LNK2019 __imp__CrtDbgReport`
-- CC 必须是 clang-cl：cl.exe 在项目子树内被构建脚本拉起会报 D8050/LNK1104（背景见 config.toml 注释）
-- INCLUDE/LIB 必须指向**完整**版本：残缺版本会让 clang-cl 找不到头文件
+- **CC 必须是 clang-cl**（`.cargo/config.toml` 四行）：本机 MSVC 工具集（v145 14.51 与 v143 14.44 均实测）的 cl.exe / link.exe 在「本项目子树内」被 cargo 构建脚本（cc-rs/cmake）拉起时，cl 的 c1.dll 报 D8050、link 报 LNK1104；同一命令手工执行、或把构建目录挪到项目子树外就正常——判定为有进程对项目子树做文件监控/过滤，与工具集版本无关，clang-cl 的 IO 模式不同不受影响。
+  - **切回原生 MSVC 的条件**：项目子树的文件监控消失 + 下条的 v145 修复完好，删掉 `[env]` 里 CC/CXX 四行即验。
+- **INCLUDE/LIB 指向完好的 v143(14.44) + SDK 10.0.26100.0**：2026-11-07 的 VS 更新把 v145(14.51) 更新残了（cl.exe 新、include/lib 大半缺失），修复也没补回来；v143(14.44) 完整。用途：clang-cl / libclang(bindgen) 的自动探测、rustc 拉起的 link.exe 库解析，避免它们探测到 v145 的空目录。**必须指向完整版本**：残缺版本会让 clang-cl 找不到头文件；换 SDK/工具集版本时同步改 config。
+- `CMAKE_GENERATOR = "Ninja"`：MSBuild 18 的 VS 生成器跑 nasm 会报 "XamlTaskFactory … 客户端没有所需的特权"，BoringSSL 编译中断；Ninja 直接调 nasm，不经过 MSBuild。前提：ninja.exe 与 nasm.exe 在 PATH（见上文第 2 节④）。
+- `[profile.dev.package.boring-sys]` opt-level=1/debug=0：boring-sys 按 OPT_LEVEL/DEBUG 推 CMAKE_BUILD_TYPE，dev 默认 Debug → /MDd，而 Rust 固定 /MD，链接报 `LNK2019 __imp__CrtDbgReport`。只把 boring-sys 抬到 opt-level=1、关调试信息，让 CMake 走 Release CRT；主 crate 与其他依赖的 dev 调试信息不受影响。
