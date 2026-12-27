@@ -2,19 +2,7 @@
 /target/
 
 # ---- dist 交付物中的本地生成与敏感文件（源码 assets/icon.ico 保留入库）----
-/dist/*.exe
-/dist/*.exe.bak*
-/dist/icon.ico
-/dist/ca.crt
-/dist/ca.key
-/dist/plans.json
-/dist/plans.json.bak*
-/dist/routes.json
-/dist/routes.json.bak*
-/dist/settings.json
-/dist/*.WebView2/
-/dist/*.log
-/dist/*.txt
+/dist
 
 # ---- 测试进程在仓库根写出的运行态配置（serial 测试副作用）----
 /settings.json

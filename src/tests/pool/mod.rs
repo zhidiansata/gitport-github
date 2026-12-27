@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 use super::*;
 use crate::robot::route_store::{
-    build_node, encode_routes, install_seed_routes, parse_routes_tolerant, seed_db, serial_load,
+    build_node, encode_routes, parse_routes, save_routes_now, seed_db, serial_load,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +20,15 @@ fn tmpdir() -> PathBuf {
     d
 }
 
+/// 把测试夹具种子写成 routes.json 再走真实装载路径。
+fn write_seed_routes(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("routes.json"),
+        include_str!("../fixtures/routes_seed.json"),
+    )
+    .unwrap();
+}
+
 /// 当前路由键下的候选 IP 序列（便捷断言用）。
 fn target_ips(host: &str) -> Vec<String> {
     route::dial_targets(host)
@@ -30,96 +39,74 @@ fn target_ips(host: &str) -> Vec<String> {
 }
 
 #[test]
-fn bad_route_row_does_not_wipe_table() {
-    // 单条写坏只丢那一条，其余节点原样保留；原文件先备份。
+fn invalid_route_row_rejects_whole_table() {
+    // 严格校验：任一条写坏整表拒绝、空表直连；日志指明位置，原文件一个字节不动、无备份、测速也不写回。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
+    let bad = r#"{
   "ips": [
-    {"ip": "1.2.3.4", "sni": "baidu.com", "hosts": ["github.com"]},
-    {"ip": "999.9.9.9", "hosts": ["github.com"]},
-    {"ip": "5.6.7.8", "hosts": []}
-  ],
-  "routes": [{"key": "github.com", "kind": "session"}]
-}"#,
-    )
-    .unwrap();
+    {"ip": "1.2.3.4", "hosts": ["github.com"]},
+    {"ip": "999.9.9.9", "hosts": ["github.com"]}
+  ]
+}"#;
+    std::fs::write(dir.join("routes.json"), bad).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
     serial_load(&dir, Vec::new(), Some(log));
 
-    let ips = target_ips("github.com");
-    assert_eq!(
-        ips,
-        vec!["1.2.3.4".to_string()],
-        "只读磁盘：坏行剔除，内置表不补边: {ips:?}"
-    );
-    assert!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("ips[999.9.9.9] 丢弃")),
-        "日志应指明坏的是哪条: {:?}",
-        seen.lock().unwrap()
-    );
-    assert!(dir.join("routes.json.bak").exists(), "有行写坏应备份原文件");
-    let b = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    assert!(
-        b.contains("1.2.3.4") && !b.contains("999.9.9.9"),
-        "内容坏应写回清理后的表: {b}"
-    );
+    assert!(target_ips("github.com").is_empty(), "整表拒绝后应空表直连");
+    {
+        let got = seen.lock().unwrap();
+        assert!(
+            got.iter().any(|l| l.contains("ips[1]") && l.contains("单个点分地址")),
+            "日志应指明位置与原因: {got:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), bad);
+    assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
+    save_routes_now();
+    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), bad, "测速落盘必须拒绝写");
+
+    // 清场：装回种子并把禁止写标志复位，避免影响并行用例。
+    write_seed_routes(&dir);
+    serial_load(&dir, Vec::new(), None);
 }
 
-/// 旧格式路由行按种子重建、原文件备份 .bak，不静默半重建。
+/// 旧数组格式 routes 不再接受：整表拒绝、不按种子重建、原文件不动。
 #[test]
-fn old_format_routes_rebuild_from_seeds() {
+fn old_format_routes_rejected_not_rebuilt() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
+    let old = r#"{
   "routes": [
     {"match": "(.*\\.)?github\\.com", "pac": "github.com", "plans": [{"ip": "9.9.9.1", "sni": "baidu.com"}]}
   ]
-}"#,
-    )
-    .unwrap();
+}"#;
+    std::fs::write(dir.join("routes.json"), old).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
     serial_load(&dir, Vec::new(), Some(log));
 
+    assert!(route::route_for("github.com").is_none(), "不得按种子重建");
     assert!(
-        route::route_for("github.com").is_some(),
-        "旧格式文件路由行按种子重建, github.com 照常可路由"
-    );
-    assert!(!target_ips("github.com").is_empty(), "种子 IP 边应就位");
-    assert!(
-        dir.join("routes.json.bak").exists(),
-        "旧格式原文件应备份为 routes.json.bak"
-    );
-    assert!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("无 ips 节点")),
-        "日志应说清按种子重建: {:?}",
+        seen.lock().unwrap().iter().any(|l| l.contains("缺少 ips")),
+        "日志应说明旧格式具体缺什么: {:?}",
         seen.lock().unwrap()
     );
+    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), old);
+    assert!(!dir.join("routes.json.bak").exists());
 }
 
 #[test]
 fn former_direct_domains_now_pooled() {
     // 原直连域进池：受管且有路由 IP 边，不再直连。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::install_seed_routes();
     for host in [
         "objects-origin.githubusercontent.com",
         "uploads.github.com",
@@ -140,7 +127,7 @@ fn healthy_start_reads_disk_only() {
     crate::settings::save_worker_mirrors(Vec::new());
     let raw = r#"{
   "ips": [{"ip": "9.9.9.9", "hosts": ["*.githubusercontent.com"]}],
-  "routes": [{"key": "*.githubusercontent.com", "kind": "content"}]
+  "routes": {"content": []}
 }"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -153,8 +140,8 @@ fn healthy_start_reads_disk_only() {
         "只用磁盘表，内置表不补边"
     );
     assert!(
-        !seen.lock().unwrap().iter().any(|l| l.contains("重建")),
-        "健康启动不该触发重建: {:?}",
+        !seen.lock().unwrap().iter().any(|l| l.contains("routes.json 无效")),
+        "健康启动不该报错: {:?}",
         seen.lock().unwrap()
     );
     assert_eq!(
@@ -166,31 +153,39 @@ fn healthy_start_reads_disk_only() {
 }
 
 #[test]
-fn unreadable_routes_triggers_rebuild_and_write() {
-    // 读不到（文件缺失 / 内容写坏）→ 用内置表重建并写盘，坏文件留 .bak。
+fn invalid_routes_start_empty_and_leave_file_untouched() {
+    // 文件缺失或内容写坏：空表直连、不写盘、不生成备份，修正后重启即可。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
-    let first = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    assert!(first.contains("\"ips\"") && first.contains("\"routes\""));
-    assert!(!target_ips("github.com").is_empty(), "重建后应有路由");
+    assert!(target_ips("github.com").is_empty(), "缺文件应空表直连");
+    save_routes_now();
+    assert!(!dir.join("routes.json").exists(), "缺文件启动后测速不得凭空写表");
 
-    // 写坏内容再启动：备份 + 重建 + 写回。
     std::fs::write(dir.join("routes.json"), "{ 这不是 JSON").unwrap();
-    serial_load(&dir, Vec::new(), None);
-    assert_eq!(
-        std::fs::read_to_string(dir.join("routes.json.bak")).unwrap(),
-        "{ 这不是 JSON",
-        "坏文件应留 .bak"
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
+    serial_load(&dir, Vec::new(), Some(log));
+    assert!(target_ips("github.com").is_empty(), "坏 JSON 应空表直连");
+    assert!(
+        seen.lock().unwrap().iter().any(|l| l.contains("不是合法 JSON")),
+        "日志应说明解析错误: {:?}",
+        seen.lock().unwrap()
     );
-    let rebuilt = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    assert_eq!(rebuilt, first, "重建写盘结果应与种子一致");
-    let (doc, _) = parse_routes_tolerant(&rebuilt, None).expect("写回的表应可解析");
-    assert!(!doc.ips.is_empty() && !doc.content.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("routes.json")).unwrap(),
+        "{ 这不是 JSON",
+        "坏文件一个字节不动"
+    );
+    assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
+
+    write_seed_routes(&dir);
+    serial_load(&dir, Vec::new(), None);
 }
 
-/// 分诊表真源在 routes.json：种子可解析、回写不丢，非法行丢弃不污染表。
+/// 分诊表真源在 routes.json：种子可解析、回写不丢；非法行/未知去向整表拒绝。
 #[test]
 fn intent_table_lives_in_routes_json() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -198,24 +193,23 @@ fn intent_table_lives_in_routes_json() {
     assert_eq!(seed.intent_table.len(), 4, "种子应带四键分诊表");
     assert_eq!(seed.intent_table[0].intent, "intercept");
 
-    // 非法行（键名不对 / patterns 空）应被丢弃，合法行保留。
+    // 非法行（未知去向 / patterns 空 / 非字符串）直接报错，不再静默丢弃。
     let raw = r#"{
-      "ips": [],
+      "ips": [{"ip": "1.1.1.1", "hosts": ["github.com"]}],
       "intentTable": {
         "intercept": ["collector.github.com"],
         "bogus": ["x.com"],
         "cache": []
       }
     }"#;
-    let (doc, _) = parse_routes_tolerant(raw, None).expect("坏行只丢该行, 整段仍可解析");
-    assert_eq!(doc.intent_table.len(), 1, "只保留合法行");
-    assert_eq!(doc.intent_table[0].intent, "intercept");
+    let err = parse_routes(raw).expect_err("非法分诊表应拒绝");
+    assert!(err.contains("去向名"), "实际: {err}");
 
     // 回写：装载种子表后写盘，intentTable 段应带出、且再解析回同样四行。
     crate::robot::route_store::install_seed_routes();
     let out = encode_routes();
     assert!(out.contains("\"intentTable\""), "回写应带 intentTable 段: {out}");
-    let (re, _) = parse_routes_tolerant(&out, None).expect("回写表应可解析");
+    let re = parse_routes(&out).expect("回写表应可解析");
     assert_eq!(re.intent_table, seed.intent_table, "回写往返分诊表应一致");
 }
 
@@ -263,7 +257,7 @@ fn encode_routes_roundtrip() {
         b.contains("\"hosts\": [\"github.com\"]"),
         "节点 hosts 数组必须单行: {b}"
     );
-    let (doc, _) = parse_routes_tolerant(&b, None).expect("编码结果应可解析");
+    let doc = parse_routes(&b).expect("编码结果应可解析");
     assert_eq!(
         doc.ips
             .iter()
@@ -315,23 +309,22 @@ fn encode_routes_roundtrip() {
 }
 
 #[test]
-fn legacy_routes_array_still_readable() {
-    // 旧数组格式照读，且健康启动不改写文件（老用户手改表不遭重建）。
+fn legacy_routes_array_rejected_strictly() {
+    // 旧数组格式 routes 不再照读：整表拒绝、原文件不动。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
     serial_load(&dir, Vec::new(), None);
-    assert_eq!(
-        target_ips("github.com"),
-        vec!["9.9.9.9".to_string()],
-        "旧格式应能装表"
-    );
+    assert!(target_ips("github.com").is_empty(), "旧数组格式应整表拒绝");
     assert_eq!(
         std::fs::read_to_string(dir.join("routes.json")).unwrap(),
         raw,
-        "旧格式读得到就不写盘"
+        "原文件一个字节不动"
     );
+    assert!(!dir.join("routes.json.bak").exists());
+    write_seed_routes(&dir);
+    serial_load(&dir, Vec::new(), None);
 }
 
 #[test]
@@ -367,6 +360,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
+    write_seed_routes(&dir);
     serial_load(&dir, Vec::new(), None);
     let row = route::route_for("github.com").expect("github.com 应有路由");
     let key = row.key.clone();
@@ -396,6 +390,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
+    write_seed_routes(&dir);
     serial_load(&dir, Vec::new(), None);
     let row = route::route_for("github.com").expect("github.com 应有路由");
     let key = row.key.clone();
@@ -444,6 +439,7 @@ fn content_host_success_never_parks_cursor() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
+    write_seed_routes(&dir);
     serial_load(&dir, Vec::new(), None);
     let host = "raw.githubusercontent.com";
     let ip = target_ips(host)[0].clone();
@@ -480,7 +476,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     {"ip": "127.0.0.1", "hosts": ["github.com"]},
     {"ip": "127.0.0.2", "hosts": ["github.com"]}
   ],
-  "routes": [{"key": "github.com", "kind": "session"}]
+  "routes": {"content": []}
 }"#,
     )
     .unwrap();
@@ -565,8 +561,10 @@ fn codeload_route_isolated_to_verified_ips() {
     assert_eq!(declared.len(), 2, "codeload 只该挂两个实测可用的 IP");
     assert!(verified.iter().all(|ip| declared.contains(ip)));
 
-    // 加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；空目录与 dist 现有表都验。
-    let mut dirs = vec![tmpdir()];
+    // 加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；种子夹具与 dist 现有表都验。
+    let first = tmpdir();
+    write_seed_routes(&first);
+    let mut dirs = vec![first];
     if let Ok(raw) = std::fs::read_to_string("dist/routes.json") {
         let d = tmpdir();
         std::fs::write(d.join("routes.json"), raw).unwrap();
@@ -592,26 +590,19 @@ fn codeload_route_isolated_to_verified_ips() {
 #[test]
 fn mirror_chains_no_disk_write() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let raw = r#"{
-  "ips": [],
-  "mirrors_small": {
-    "raw.githubusercontent.com": ["https://a.example.com"],
-    "media.githubusercontent.com": ["https://vid.example.com", "https://vid2.example.com"]
-  }
-}"#;
-    let (doc, salvaged) = parse_routes_tolerant(raw, None).expect("v2 表必须能解析");
-    assert!(!salvaged);
-    assert!(doc.ips.is_empty());
-
-    // 落盘不回写镜像：镜像只活在 settings 注册表。
-    install_seed_routes();
+    // 镜像只活在 settings 注册表，落盘不回写镜像键。
+    crate::robot::route_store::install_seed_routes();
     let encoded = encode_routes();
     assert!(
-        !encoded.contains("mirrors_small"),
+        !encoded.contains("\"mirrors\""),
         "镜像不再回写落盘: {encoded}"
     );
     assert!(
-        !encoded.contains("mirrors_big"),
+        !encoded.contains("\"mirrors_small\""),
+        "镜像不再回写落盘: {encoded}"
+    );
+    assert!(
+        !encoded.contains("\"mirrors_big\""),
         "大文件链不再回写落盘: {encoded}"
     );
 }

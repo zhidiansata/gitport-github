@@ -77,6 +77,13 @@ pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     (base, excludes)
 }
 
+/// 路由键语法校验（裸域名、`*.域名`、可选括号排除项）：只判合不合法，不改写原文。
+pub(crate) fn validate_key(raw: &str) -> Result<(), String> {
+    let (key, excludes) = split_rule(raw);
+    RouteRow::build(key, false, excludes)?;
+    Ok(())
+}
+
 /// host 的紧邻裸键段是否命中排除列表（如 viewscreen.githubusercontent.com → viewscreen）。
 fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     if excludes.is_empty() {

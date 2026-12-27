@@ -11,6 +11,10 @@ CXX_x86_64_pc_windows_msvc = 'D:\Runtimelibrary\Visual Studio\LLVM\bin\clang-cl.
 # 1) 头文件/库路径统一指向完好的 v143(14.44) 工具集 + Windows SDK 10.0.26100.0；换版本同步改这里（BUILD.md「2」「4」）
 INCLUDE = 'D:\Runtimelibrary\Visual Studio\buildtools\VC\Tools\MSVC\14.44.35207\include;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\ucrt;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\um;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\winrt;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\cppwinrt'
 LIB = 'D:\Runtimelibrary\Visual Studio\buildtools\VC\Tools\MSVC\14.44.35207\lib\x64;C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\ucrt\x64;C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64'
+# SQLite 编译裁剪：libsqlite3-sys 的 build.rs 硬编码开启了一堆本项目没有用到的模块，
+# cc crate 会把环境里的 CFLAGS 放在构建脚本参数之后，因此这里用 -U 撤掉对应宏、
+# 并用 SQLITE_OMIT_* 关闭默认内置的 JSON 与扩展加载。均为 SQLite 专用宏，不影响其余 C 依赖。
+CFLAGS = '-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_MEMORY_MANAGEMENT -USQLITE_SOUNDEX -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_JSON -DSQLITE_OMIT_LOAD_EXTENSION'
 
 # 2) BoringSSL 用 Ninja 生成（MSBuild 18 的 nasm 特权坑：BUILD.md「4」）
 CMAKE_GENERATOR = "Ninja"
@@ -19,3 +23,8 @@ CMAKE_GENERATOR = "Ninja"
 [profile.dev.package.boring-sys]
 opt-level = 1
 debug = 0
+
+# 4) SQLite 的 C 代码单独走体积优化（clang-cl 的 -O1 等价 /O1，最小化代码体积），
+# 不影响其他原生依赖；发布体积对比见交付说明。
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"

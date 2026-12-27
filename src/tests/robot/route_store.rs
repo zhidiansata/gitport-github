@@ -1,16 +1,9 @@
-//! routes.json 容错解析与节点构造钉子：坏段不拖垮好段、重复/空域名标 salvaged、intentTable 固定键序且不因坏行触发回写、节点 IP/hosts/ECH 规范化与拒绝条件。
+//! routes.json 严格校验钉子：坏 JSON/坏段/坏节点直接报错说清位置，不清洗不改写；节点构造不做静默规范化；装载失败空表直连且拒绝写回。
 
 use super::*;
-use crate::robot::route::{IpSpec, IpNode};
+use crate::robot::route::{IpNode, IpSpec};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-
-fn capture() -> (LogFn, Arc<Mutex<Vec<String>>>) {
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let sink = lines.clone();
-    let log: LogFn = Arc::new(move |s: &str| sink.lock().unwrap().push(s.to_string()));
-    (log, lines)
-}
 
 fn spec(ip: &str, hosts: &[&str], latency: Option<u64>, ech: Option<&str>) -> IpSpec {
     IpSpec {
@@ -23,86 +16,84 @@ fn spec(ip: &str, hosts: &[&str], latency: Option<u64>, ech: Option<&str>) -> Ip
 
 #[test]
 fn parse_rejects_non_json_and_non_object() {
-    assert!(parse_routes_tolerant("not json", None).is_none());
-    assert!(parse_routes_tolerant("[]", None).is_none());
-    assert!(parse_routes_tolerant("null", None).is_none());
+    for raw in ["not json", "[]", "null"] {
+        assert!(parse_routes(raw).is_err(), "{raw:?} 应解析失败");
+    }
+    let err = parse_routes("not json").unwrap_err();
+    assert!(err.contains("不是合法 JSON"), "实际: {err}");
 }
 
-/// 缺段是合法默认值且不算 salvaged（启动时不该因此回写磁盘）。
+/// ips 缺失/非数组/空数组均拒绝；最小合法表可解析。
 #[test]
-fn parse_missing_sections_is_clean_default() {
-    let (doc, salvaged) = parse_routes_tolerant("{}", None).expect("空对象应可解析");
-    assert!(!salvaged);
-    assert!(doc.ips.is_empty());
+fn parse_requires_non_empty_ips() {
+    assert!(parse_routes("{}").unwrap_err().contains("缺少 ips"));
+    assert!(parse_routes(r#"{"ips":"oops"}"#).unwrap_err().contains("ips 必须是数组"));
+    assert!(parse_routes(r#"{"ips":[]}"#).unwrap_err().contains("ips 不能为空数组"));
+
+    let doc = parse_routes(r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com"]}]}"#).unwrap();
+    assert_eq!(doc.ips.len(), 1);
     assert!(doc.content.is_empty());
     assert!(doc.intent_table.is_empty());
 }
 
-/// ips 段类型错：只丢该段并标 salvaged；routes.content 正常段仍保留。
+/// 节点逐项报错：带 ips[序号] 与具体原因。
 #[test]
-fn parse_bad_ips_section_salvages_but_keeps_content() {
-    let (log, lines) = capture();
-    let raw = r#"{
-        "ips": [{"ip": "1.1.1.1", "hosts": ["a.example"]}, {"ip": 123}],
-        "routes": {"content": ["githubassets.com"]}
-    }"#;
-    let (doc, salvaged) = parse_routes_tolerant(raw, Some(&log)).expect("对象应可解析");
-    assert!(salvaged, "ips 段坏应标 salvaged");
-    assert!(doc.ips.is_empty(), "整段 ips 丢弃");
-    assert_eq!(doc.content, vec!["githubassets.com".to_string()]);
-    let got = lines.lock().unwrap();
-    assert!(got.iter().any(|l| l.contains("routes.json ips 段写坏")), "实际: {got:?}");
+fn parse_rejects_bad_ips_with_position() {
+    let cases: &[(&str, &str)] = &[
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["a.example"]},{"ip":123}]}"#, "ips[1]"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["a.example"]},{"ip":"999.1.1.1","hosts":["a.example"]}]}"#, "ips[1]"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["GitHub.com"]}]}"#, "必须全小写"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com."]}]}"#, "尾部"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":[" github.com"]}]}"#, "含空白"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com","github.com"]}]}"#, "重复域名"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":[]}]}"#, "hosts 为空"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com"],"ech":null}]}"#, "ech 必须是字符串"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com"],"ech":"ECH.Example.com"}]}"#, "ech"),
+        (r#"{"ips":[{"ip":"1.1.1.1","hosts":["github.com"],"latency":"100"}]}"#, "ips[0]"),
+    ];
+    for (raw, want) in cases {
+        let err = parse_routes(raw).expect_err(raw);
+        assert!(err.contains(want), "raw={raw} 实际错误: {err}");
+    }
 }
 
-/// content 名单：trim 后去重、空/非字符串丢弃并标 salvaged；停读的旧 routes 段只记日志不标 salvaged。
+/// content 名单：非数组/非字符串/重复/不合规写法均报错；未知 routes 键忽略。
 #[test]
-fn parse_content_dedupes_and_drops_bad_rows() {
-    let (log, lines) = capture();
-    let raw = r#"{
-        "routes": {
-            "content": [" githubassets.com ", "githubassets.com", "", "   ", 7, "codeload.github.com"],
-            "legacy": [{"host": "x"}]
-        }
-    }"#;
-    let (doc, salvaged) = parse_routes_tolerant(raw, Some(&log)).expect("对象应可解析");
-    assert!(salvaged, "重复/空行应标 salvaged");
-    assert_eq!(
-        doc.content,
-        vec!["githubassets.com".to_string(), "codeload.github.com".to_string()]
+fn parse_rejects_bad_content_and_ignores_unknown_routes_keys() {
+    let base_ips = r#""ips":[{"ip":"1.1.1.1","hosts":["github.com"]}]"#;
+    let bad = [
+        (r#""routes":"oops""#, "routes 必须是对象"),
+        (r#""routes":{"content":"githubassets.com"}"#, "routes.content 必须是字符串数组"),
+        (r#""routes":{"content":["githubassets.com",7]}"#, "routes.content[1] 必须是字符串"),
+        (r#""routes":{"content":["githubassets.com","githubassets.com"]}"#, "重复域名"),
+        (r#""routes":{"content":[" githubassets.com "]}"#, "含空白"),
+        (r#""routes":{"content":["GitHubAssets.com"]}"#, "必须全小写"),
+    ];
+    for (rest, want) in bad {
+        let raw = format!("{{{base_ips},{rest}}}");
+        let err = parse_routes(&raw).expect_err(&raw);
+        assert!(err.contains(want), "raw={raw} 实际错误: {err}");
+    }
+
+    let raw = format!(
+        r#"{{{base_ips},"routes":{{"content":["codeload.github.com"],"legacy":[{{"host":"x"}}]}}}}"#
     );
-    let got = lines.lock().unwrap();
-    assert!(got.iter().any(|l| l.contains("重复域名 githubassets.com")), "实际: {got:?}");
-    assert!(got.iter().any(|l| l.contains("有空域名")), "实际: {got:?}");
-    assert!(got.iter().any(|l| l.contains("routes[legacy] 段已停读")), "实际: {got:?}");
+    let doc = parse_routes(&raw).unwrap();
+    assert_eq!(doc.content, vec!["codeload.github.com".to_string()]);
 }
 
-/// content 非数组：标 salvaged 并丢弃该段。
+/// intentTable：合法行按固定四键顺序装表；未知去向/空数组/非字符串/带首尾空白均报错。
 #[test]
-fn parse_content_wrong_type_salvages() {
-    let (log, lines) = capture();
-    let (doc, salvaged) =
-        parse_routes_tolerant(r#"{"routes": {"content": "githubassets.com"}}"#, Some(&log))
-            .expect("对象应可解析");
-    assert!(salvaged);
-    assert!(doc.content.is_empty());
-    assert!(lines.lock().unwrap().iter().any(|l| l.contains("routes[content] 格式不对")));
-}
-
-/// intentTable：serde_json 键序无序，输出必须固定 intercept → download → cache → shard；模式 trim 并去掉空/非字符串；非法行/空数组丢弃但不标 salvaged（绝不能触发写盘改手改表）。
-#[test]
-fn parse_intent_table_orders_keys_and_ignores_invalid_rows_without_salvage() {
-    let (log, lines) = capture();
+fn parse_intent_table_strict_and_ordered() {
     let raw = r#"{
+        "ips": [{"ip": "1.1.1.1", "hosts": ["github.com"]}],
         "intentTable": {
-            "shard": [" *.shard.test "],
-            "bogus": ["*.bogus.test"],
-            "cache": ["*.cache.test", "", 42],
-            "download": [],
-            "intercept": ["*.intercept.test", "  *.second.test  "]
+            "shard": ["*.shard.test"],
+            "cache": ["*.cache.test"],
+            "intercept": ["*.intercept.test", "*.second.test"]
         }
     }"#;
-    let (doc, salvaged) = parse_routes_tolerant(raw, Some(&log)).expect("对象应可解析");
-    assert!(!salvaged, "intentTable 坏行不该标 salvaged（避免回写手改表）");
+    let doc = parse_routes(raw).unwrap();
     let got: Vec<(&str, Vec<&str>)> = doc
         .intent_table
         .iter()
@@ -116,55 +107,142 @@ fn parse_intent_table_orders_keys_and_ignores_invalid_rows_without_salvage() {
             ("shard", vec!["*.shard.test"]),
         ]
     );
-    let logs = lines.lock().unwrap();
-    assert!(logs.iter().any(|l| l.contains("intentTable] 非法行丢弃")), "实际: {logs:?}");
+
+    let bad: &[(&str, &str)] = &[
+        (r#""intentTable": ["intercept"]"#, "intentTable 必须是对象"),
+        (r#""intentTable": {"bogus": ["x.com"]}"#, "去向名"),
+        (r#""intentTable": {"download": []}"#, "不能为空数组"),
+        (r#""intentTable": {"cache": ["*.cache.test", 42]}"#, "必须是字符串"),
+        (r#""intentTable": {"intercept": [" *.x.test "]}"#, "首尾空白"),
+    ];
+    for (section, want) in bad {
+        let raw = format!(
+            r#"{{"ips":[{{"ip":"1.1.1.1","hosts":["github.com"]}}],{section}}}"#
+        );
+        let err = parse_routes(&raw).expect_err(&raw);
+        assert!(err.contains(want), "section={section} 实际错误: {err}");
+    }
 }
 
-/// intentTable 整段不是对象：空表直连、不标 salvaged，并有日志。
+/// 节点构造：只校验不修改；合法原样保留，latency 缺省 0。
 #[test]
-fn parse_intent_table_non_object_is_empty_without_salvage() {
-    let (log, lines) = capture();
-    let (doc, salvaged) =
-        parse_routes_tolerant(r#"{"intentTable": ["intercept"]}"#, Some(&log))
-            .expect("对象应可解析");
-    assert!(!salvaged);
-    assert!(doc.intent_table.is_empty());
-    let got = lines.lock().unwrap();
-    assert!(got.iter().any(|l| l.contains("intentTable] 段写坏")), "实际: {got:?}");
-}
-
-/// 节点构造：ip/hosts/ech 规范化（trim、去尾点、小写、丢空 hosts、相邻重复合并），latency 保留。
-#[test]
-fn build_node_normalizes_fields() {
+fn build_node_keeps_fields_verbatim() {
     let node: IpNode = build_node(spec(
-        " 1.1.1.1 ",
-        &["  GitHubAssets.com. ", "", "   ", "githubassets.com", "API.GitHub.com."],
+        "1.1.1.1",
+        &["githubassets.com", "*.github.com(api,docs)"],
         Some(42),
-        Some("  ECH.Example.com. "),
+        Some("cloudflare-ech.com"),
     ))
     .expect("合法节点应构造成功");
     assert_eq!(node.ip, "1.1.1.1");
-    assert_eq!(node.hosts, vec!["githubassets.com", "api.github.com"]);
+    assert_eq!(node.hosts, vec!["githubassets.com", "*.github.com(api,docs)"]);
     assert_eq!(node.latency.load(Ordering::Relaxed), 42);
-    assert_eq!(node.ech.as_deref(), Some("ech.example.com"));
-}
+    assert_eq!(node.ech.as_deref(), Some("cloudflare-ech.com"));
 
-#[test]
-fn build_node_defaults_latency_and_blank_ech() {
-    let node = build_node(spec("8.8.8.8", &["x.example"], None, Some(" ... "))).unwrap();
+    let node = build_node(spec("8.8.8.8", &["x.example"], None, None)).unwrap();
     assert_eq!(node.latency.load(Ordering::Relaxed), 0);
-    assert_eq!(node.ech, None, "只有空白/点的 ECH 应视为未配置");
+    assert_eq!(node.ech, None);
 }
 
-/// 拒绝条件：非单个点分 IPv4、空 IP；hosts 全空；错误信息带原因便于日志定位。
+/// 拒绝条件：不再 trim/转小写/去尾点/去重；错误信息带原因便于日志定位。
 #[test]
-fn build_node_rejects_bad_specs() {
-    for bad_ip in ["", "1.2.3.4,5.6.7.8", "1.2.3.4/24", "256.1.1.1", "localhost"] {
+fn build_node_rejects_non_canonical_specs() {
+    for bad_ip in ["", " 1.1.1.1", "1.2.3.4,5.6.7.8", "1.2.3.4/24", "256.1.1.1", "localhost"] {
         let err = build_node(spec(bad_ip, &["a.example"], None, None))
             .expect_err(&format!("ip={bad_ip:?} 应拒绝"));
         assert!(err.contains("单个点分地址"), "ip={bad_ip:?} 实际: {err}");
     }
-    let err = build_node(spec("1.1.1.1", &["", "  "], None, None))
-        .expect_err("hosts 全空应拒绝");
-    assert!(err.contains("hosts 为空"), "实际: {err}");
+    let cases: &[(&[&str], Option<&str>, &str)] = &[
+        (&[], None, "hosts 为空"),
+        (&["  "], None, "含空白"),
+        (&["API.GitHub.com"], None, "必须全小写"),
+        (&["github.com."], None, "尾部"),
+        (&["github.com", "github.com"], None, "重复域名"),
+        (&["github.com"], Some(" ... "), "ech"),
+        (&["github.com"], Some("ECH.Example.com"), "ech"),
+    ];
+    for (hosts, ech, want) in cases {
+        let err = build_node(spec("1.1.1.1", hosts, None, *ech))
+            .expect_err(&format!("hosts={hosts:?} ech={ech:?} 应拒绝"));
+        assert!(err.contains(want), "hosts={hosts:?} 实际: {err}");
+    }
+}
+
+/// 装载失败（坏 JSON/坏节点/缺文件）：空表直连、日志写清原因、文件一个字节不动、之后测速落盘也拒绝写。
+#[test]
+fn serial_load_invalid_file_is_strict_and_never_rewrites() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_strict_routes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("routes.json");
+
+    let bad = r#"{
+  "ips": [
+    {"ip": "1.2.3.4", "hosts": ["github.com"]},
+    {"ip": "999.9.9.9", "hosts": ["github.com"]}
+  ]
+}"#;
+    std::fs::write(&path, bad).unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let log: LogFn = Arc::new(move |s: &str| sink.lock().unwrap().push(s.to_string()));
+    serial_load(&dir, Vec::new(), Some(log));
+
+    assert!(crate::robot::route::route_for("github.com").is_none(), "应空表直连");
+    {
+        let got = lines.lock().unwrap();
+        assert!(
+            got.iter().any(|l| l.contains("ips[1]") && l.contains("单个点分地址")),
+            "日志应指明位置与原因: {got:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), bad, "原文件字节不得改动");
+    assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
+
+    save_routes_now();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), bad, "装载无效时测速落盘也必须拒绝写");
+
+    // 文件不存在：同样空表 + 日志，且不新建文件。
+    let _ = std::fs::remove_file(&path);
+    serial_load(&dir, Vec::new(), None);
+    assert!(crate::robot::route::route_for("github.com").is_none());
+    save_routes_now();
+    assert!(!path.exists(), "缺文件启动后测速不得凭空写回空表");
+
+    // 清场：装回种子表并把禁止写标志复位，避免影响并行用例。
+    crate::robot::route_store::install_seed_routes();
+    let ok = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}]}"#;
+    std::fs::write(&path, ok).unwrap();
+    serial_load(&dir, Vec::new(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 合法文件：原样装载、启动零写盘、无 .bak。
+#[test]
+fn serial_load_valid_file_leaves_disk_untouched() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_strict_routes_ok_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = r#"{
+  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com", "*.githubusercontent.com"]}],
+  "routes": {"content": ["*.githubusercontent.com"]}
+}"#;
+    let path = dir.join("routes.json");
+    std::fs::write(&path, raw).unwrap();
+    serial_load(&dir, Vec::new(), None);
+    let targets: Vec<String> = crate::robot::route::dial_targets("github.com")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.ip)
+        .collect();
+    assert_eq!(targets, vec!["9.9.9.9".to_string()]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "健康启动零写盘");
+    assert!(!dir.join("routes.json.bak").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

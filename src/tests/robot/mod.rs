@@ -9,10 +9,7 @@ fn host_classes_split_race_and_session() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join("gitport_host_class_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::install_seed_routes();
 
     assert!(!is_content("github.com"));
     assert!(!is_content("api.github.com"), "api 也是会话域");

@@ -225,6 +225,8 @@ fn save_emits_full_schema_in_canonical_order() {
     };
     let json = serde_json::to_string_pretty(&f).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(saved.get("githubPAC").is_some(), "落盘键名必须是 githubPAC: {json}");
+    assert!(saved.get("githubPac").is_none(), "不得写成 githubPac: {json}");
     assert_eq!(
         saved["lastIp"][&first], "140.82.114.6",
         "落盘应按路由键序且保留值:\n{json}"
@@ -241,27 +243,21 @@ fn save_emits_full_schema_in_canonical_order() {
 }
 
 #[test]
-fn single_bad_field_does_not_wipe_file() {
+fn bad_field_is_rejected_strictly() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // winRect 写坏：只回退该字段，开关与游标照读。
-    let v = parse(
-        r#"{"closeToTray":true,"mitm":true,"winRect":"oops","lastIp":{"edge/io":"1.1.1.1"}}"#,
-    );
-    assert!(v.close_to_tray && v.mitm, "一个字段笔误不得连坐整份配置");
+    // 字段类型写错：整份报错，不静默回退该字段。
+    let err = parse_err(r#"{"closeToTray":true,"mitm":true,"winRect":"oops","lastIp":{"edge/io":"1.1.1.1"}}"#);
+    assert!(err.contains("winRect"), "错误信息应指明字段: {err}");
+    let err = parse_err("not json");
+    assert!(err.contains("expected"), "非 JSON 应报语法错误: {err}");
+    // 漏键是合法默认值。
+    let v = parse(r#"{"closeToTray":true,"mitm":true}"#);
+    assert!(v.close_to_tray && v.mitm);
     assert_eq!(v.win_rect, [0; 4]);
-    assert_eq!(
-        v.last_ip
-            .0
-            .iter()
-            .find(|(k, _)| k == "edge/io")
-            .map(|(_, ip)| ip.as_str()),
-        Some("1.1.1.1")
-    );
-    // 非 JSON 垃圾才整体回默认
-    assert!(!parse("not json").close_to_tray);
+    assert!(v.last_ip.0.is_empty());
 }
 
 #[test]
@@ -277,67 +273,43 @@ fn worker_mirrors_roundtrip() {
     // 缺键 = 空注册表
     let v2 = parse("{}");
     assert!(v2.worker_mirrors.is_empty());
-    // 整段写坏 = 回空表（不连坐其他字段）
-    let v3 = parse(r#"{"workerMirrors":"oops","mitm":true}"#);
-    assert!(v3.worker_mirrors.is_empty());
-    assert!(v3.mitm);
+    // 整段类型写坏 = 整份报错
+    let err = parse_err(r#"{"workerMirrors":"oops","mitm":true}"#);
+    assert!(err.contains("workerMirrors"), "实际: {err}");
 }
 
-/// 下载时自动打开下载页：旧文件缺键按开，显式 false 尊重。
+/// 下载时自动打开下载页：缺键按开，显式 false 尊重。
 #[test]
 fn download_open_page_defaults_on() {
     assert!(parse("{}").download_open_page);
     assert!(!parse(r#"{"downloadOpenPage":false}"#).download_open_page);
     assert!(parse(r#"{"downloadOpenPage":true}"#).download_open_page);
+    assert!(parse_settings(r#"{"downloadOpenPage":"yes"}"#).is_err());
 }
 
-/// 手写注册表要认：数组里只写 URL、省略 on；裸值/类型错只丢该段。
+/// 严格镜像校验：纯字符串旧格式、裸值、非 https、尾斜杠、带空白均报错；省略 on 仍默认启用。
 #[test]
-fn worker_mirrors_accepts_handwritten_forms() {
-    let v = parse(r#"{"workerMirrors":["https://only-url.example"]}"#);
-    assert_eq!(v.worker_mirrors.len(), 1);
-    assert_eq!(v.worker_mirrors[0].url, "https://only-url.example");
-    assert!(v.worker_mirrors[0].on, "只写 URL 应默认启用");
-
+fn worker_mirrors_strict_schema() {
+    for raw in [
+        r#"{"workerMirrors":["https://only-url.example"]}"#,
+        r#"{"workerMirrors":"https://one.example"}"#,
+        r#"{"workerMirrors":123,"mitm":true}"#,
+        r#"{"workerMirrors":[{"url":"http://plain.example"}]}"#,
+        r#"{"workerMirrors":[{"url":"https://trail.example/"}]}"#,
+        r#"{"workerMirrors":[{"url":"https://space.example/a b"}]}"#,
+        r#"{"workerMirrors":[{"url":" https://pad.example"}]}"#,
+    ] {
+        assert!(parse_settings(raw).is_err(), "应报错: {raw}");
+    }
     let v = parse(r#"{"workerMirrors":[{"url":"https://no-on.example"}]}"#);
-    assert!(v.worker_mirrors[0].on, "手写省略 on 应默认启用");
-
-    let v = parse(r#"{"workerMirrors":"https://one.example"}"#);
-    assert!(v.worker_mirrors.is_empty(), "裸字符串不成数组不认");
-
-    let v = parse(r#"{"workerMirrors":123,"mitm":true}"#);
-    assert!(v.worker_mirrors.is_empty(), "类型不对只丢这一段");
-    assert!(v.mitm);
+    assert!(v.worker_mirrors[0].on, "省略 on 应默认启用");
 }
 
-/// 坏 JSON 中 gitProxyBackup 值须原样捞回（夹具由 serde_json 生成）。
+/// UTF-8 BOM 不再容忍：严格按 JSON 解析报错。
 #[test]
-fn salvage_recovers_git_proxy_backup_from_broken_json() {
-    let sep = char::from_u32(1).unwrap();
-    let backup = format!("http://corp-proxy:8080{sep}http://corp2:3128");
-    let escaped = serde_json::to_string(&backup).unwrap();
-    let raw = format!(
-        r#"{{"closeToTray":true, "winRect": [1, 2, "坏" 3], "gitProxyBackup": {escaped}}}"#
-    );
-    assert_eq!(
-        super::salvage_str_field(&raw, "gitProxyBackup").as_deref(),
-        Some(backup.as_str()),
-        "键序在后/转义分隔符都要能捞"
-    );
-}
-
-/// 值本身被语法错误截断 / 缺引号 / 缺字段：捞不回就 None，绝不编造。
-#[test]
-fn salvage_gives_up_on_truncated_or_missing_value() {
-    assert_eq!(
-        super::salvage_str_field(r#"{"gitProxyBackup":"http://trunc"#, "gitProxyBackup"),
-        None
-    );
-    assert_eq!(
-        super::salvage_str_field(r#"{"gitProxyBackup":null}"#, "gitProxyBackup"),
-        None
-    );
-    assert_eq!(super::salvage_str_field(r#"{"mitm":true}"#, "gitProxyBackup"), None);
+fn bom_is_rejected_strictly() {
+    let err = parse_err("\u{feff}{}");
+    assert!(err.contains("expected value"), "实际: {err}");
 }
 
 // ---- gitconfig 文件编辑（替代 git.exe 子进程）----

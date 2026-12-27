@@ -549,7 +549,7 @@ pub fn set_mitm(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().mitm, |v| state().mitm = v, on)
 }
 
-/// 串发游标表：键位顺序为路由表全量，读兼容数组/对象、写只写对象。
+/// 串发游标表：键位顺序为路由表全量，读只认对象，写恒为对象。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
 
@@ -598,92 +598,43 @@ impl<'de> Deserialize<'de> for LastIpTable {
     }
 }
 
-/// 单字段容错：坏值只回退该字段。
-fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned + Default,
-{
-    let raw = serde_json::Value::deserialize(d)?;
-    Ok(T::deserialize(raw).unwrap_or_default())
-}
-
 /// 镜像地址清洗+校验（与界面同校验一处）：trim、去尾斜杠；须 https:// 开头且无空格。
 fn sanitize_mirror_url(raw: &str) -> Option<String> {
     let u = raw.trim().trim_end_matches('/');
     (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
 }
 
-/// 镜像注册表容错：数组元素字符串/对象都认，整段写坏只丢该段。
-fn lenient_mirrors<'de, D>(d: D) -> Result<Vec<WorkerMirror>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum One {
-        Url(String),
-        Full(WorkerMirror),
-    }
-    let list: Vec<One> = Vec::<One>::deserialize(d).unwrap_or_default();
-    Ok(list
-        .into_iter()
-        .filter_map(|one| {
-            let m = match one {
-                One::Url(url) => WorkerMirror {
-                    url,
-                    on: true,
-                    template: String::new(),
-                    invalid: false,
-                },
-                One::Full(m) => m,
-            };
-            let url = sanitize_mirror_url(&m.url)?;
-            Some(WorkerMirror {
-                url,
-                on: m.on,
-                template: m.template,
-                invalid: m.invalid,
-            })
-        })
-        .collect())
+/// 镜像地址严格校验（读盘不自动清洗）：须 https:// 开头、非空地址、无任何空白、无尾斜杠。
+fn valid_mirror_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.ends_with('/')
+        && !url.chars().any(char::is_whitespace)
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
-// 字段名(camelCase)即落盘格式不可改；容器 default 管漏键，字段 lenient 管坏值。
-#[serde(rename_all = "camelCase", default)]
+#[derive(Serialize, Default, Clone)]
+// 字段名(camelCase)即落盘格式不可改；逐字段严格校验，漏键取默认。
+#[serde(rename_all = "camelCase")]
 struct SettingsFile {
-    #[serde(deserialize_with = "lenient")]
     close_to_tray: bool,
-    #[serde(deserialize_with = "lenient")]
     mitm: bool,
-    #[serde(deserialize_with = "lenient")]
     win_rect: [i32; 4],
-    #[serde(rename = "githubPAC", deserialize_with = "lenient")]
+    #[serde(rename = "githubPAC")]
     github_pac: bool,
     /// 上次使用的下载保存目录。
-    #[serde(deserialize_with = "lenient")]
     download_path: String,
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
-    #[serde(deserialize_with = "lenient")]
     download_done_hide_window: bool,
-    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页；旧文件缺键按开。
-    #[serde(default = "on_by_default", deserialize_with = "lenient")]
+    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页；缺键按开。
     download_open_page: bool,
-    #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
-    #[serde(deserialize_with = "lenient")]
     git_proxy_backup: String,
-    #[serde(deserialize_with = "lenient")]
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
-    #[serde(deserialize_with = "lenient")]
     last_ip: LastIpTable, // 串发游标，恒全量键位、规范序
     /// 镜像注册表：settings.json 永久记录。
-    #[serde(deserialize_with = "lenient_mirrors")]
     worker_mirrors: Vec<WorkerMirror>,
     /// 域名压缩能力实测记忆："br"/"zstd"/"gzip"/"deflate"/"none"；查不到即"不知道"=全发后观察记下。
-    #[serde(deserialize_with = "lenient")]
     encoding_table: HashMap<String, String>,
 }
 
@@ -691,91 +642,117 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 坏 JSON 捞回单个字符串字段：按 key:value 定位后交给 serde_json 流式解析，截断/非字符串一律 None，绝不编造。
-fn salvage_str_field(raw: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let rest = &raw[raw.find(&pat)? + pat.len()..];
-    let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start();
-    serde_json::Deserializer::from_str(val)
-        .into_iter::<String>()
-        .next()?
-        .ok()
+/// 按字段名校验并取值：错误信息带字段名与原始 serde 原因。
+fn settings_field<T: serde::de::DeserializeOwned>(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<T>, String> {
+    match obj.get(name) {
+        None => Ok(None),
+        Some(v) => serde_json::from_value::<T>(v.clone())
+            .map(Some)
+            .map_err(|e| format!("字段 {name} 不合法: {e}")),
+    }
 }
 
-/// 读 settings.json：新旧实例退出交接窗口可能短暂共享冲突，重试 5×200ms；NotFound 立即返回（全新安装路径）。
-fn read_settings_with_retry() -> std::io::Result<String> {
-    let mut attempt = 0;
-    loop {
-        let e = match std::fs::read_to_string(settings_path()) {
-            Ok(s) => return Ok(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
-            Err(e) => e,
+/// 严格解析 settings.json：逐字段按 schema 校验类型、镜像地址逐条校验；不自动清洗。
+fn parse_settings(raw: &str) -> Result<SettingsFile, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
+    let mut v = SettingsFile {
+        download_open_page: true,
+        ..SettingsFile::default()
+    };
+    macro_rules! take {
+        ($field:ident, $name:literal, $ty:ty) => {
+            if let Some(x) = settings_field::<$ty>(obj, $name)? {
+                v.$field = x;
+            }
         };
-        attempt += 1;
-        if attempt == 5 {
-            return Err(e);
+    }
+    take!(close_to_tray, "closeToTray", bool);
+    take!(mitm, "mitm", bool);
+    take!(win_rect, "winRect", [i32; 4]);
+    take!(github_pac, "githubPAC", bool);
+    take!(download_path, "downloadPath", String);
+    take!(download_done_hide_window, "downloadDoneHideWindow", bool);
+    take!(download_open_page, "downloadOpenPage", bool);
+    take!(proxy_backup, "proxyBackup", String);
+    take!(git_proxy_backup, "gitProxyBackup", String);
+    take!(last_pac, "lastPac", String);
+    take!(last_ip, "lastIp", LastIpTable);
+    take!(worker_mirrors, "workerMirrors", Vec<WorkerMirror>);
+    take!(encoding_table, "encodingTable", HashMap<String, String>);
+    for (i, m) in v.worker_mirrors.iter().enumerate() {
+        if !valid_mirror_url(&m.url) {
+            return Err(format!(
+                "字段 workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
+                m.url
+            ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(v)
+}
+
+/// 本次设置未成功装载时使用的默认值（与全新安装一致：内置镜像表、自动打开下载页开）。
+fn default_settings() -> SettingsFile {
+    SettingsFile {
+        worker_mirrors: default_worker_mirrors(),
+        download_open_page: true,
+        ..SettingsFile::default()
     }
 }
 
 pub fn load() {
-    match read_settings_with_retry() {
-        Ok(raw) => {
-            // serde_json 不认 UTF-8 BOM。
-            let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-            match serde_json::from_str::<SettingsFile>(raw) {
-                Ok(v) => apply(v),
-                Err(e) => {
-                    // 回默认前留底坏文件：gitProxyBackup 仅此一份副本。
-                    let bak = settings_path().with_extension("json.bak");
-                    let bak_ok = std::fs::write(&bak, raw.as_bytes()).is_ok();
-                    // 从坏 JSON 捞回 gitProxyBackup 以便走还原。
-                    let v = SettingsFile {
-                        git_proxy_backup: salvage_str_field(raw, "gitProxyBackup")
-                            .unwrap_or_default(),
-                        download_open_page: true,
-                        ..SettingsFile::default()
-                    };
-                    crate::logger::crash(&format!(
-                        "[设置] settings.json 解析失败({e}), 已整份回默认{}; 原文件留底 {}{}",
-                        if v.git_proxy_backup.is_empty() {
-                            ""
-                        } else {
-                            "(已捞回 git 代理备份)"
-                        },
-                        bak.display(),
-                        if bak_ok { "" } else { "(留底写失败!)" }
-                    ));
-                    apply(v);
+    let path = settings_path();
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match parse_settings(&raw) {
+            Ok(v) => {
+                apply(v);
+                heal_stale_proxy();
+                // git 残留自愈：启动时清掉故障退出的代理/CA 键。
+                if !github_pac() {
+                    remove_git_proxy();
                 }
             }
-        }
+            Err(e) => {
+                LOAD_FAILED.store(true, Ordering::Relaxed);
+                apply(default_settings());
+                crate::logger::crash(&format!(
+                    "[设置] settings.json 解析失败({e}), 本次以默认设置运行，不写盘、不动系统代理/git，修正后重启"
+                ));
+            }
+        },
         // 全新安装首启落全键位空模板。
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             save_logged();
+            heal_stale_proxy();
+            if !github_pac() {
+                remove_git_proxy();
+            }
         }
-        // 读失败绝不静默：置拒绝写标志，本会话设置层只读不写（否则缺省值会在后续保存时整包顶掉用户文件）。
         Err(e) => {
             LOAD_FAILED.store(true, Ordering::Relaxed);
+            apply(default_settings());
             crate::logger::crash(&format!(
-                "[设置] settings.json 读取失败({e}), 本会话设置层拒绝写入, 保护磁盘文件不被缺省值覆盖"
+                "[设置] settings.json 读取失败({e}), 本次以默认设置运行，不写盘、不动系统代理/git，修正后重启"
             ));
         }
-    }
-    heal_stale_proxy();
-    // git 残留自愈：启动时清掉故障退出的代理/CA 键。
-    if !github_pac() {
-        remove_git_proxy();
     }
 }
 
 /// 测试诊断用小解析器。
 #[cfg(test)]
 fn parse(raw: &str) -> SettingsFile {
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    serde_json::from_str(raw).unwrap_or_default()
+    parse_settings(raw).expect("测试配置应为合法 JSON")
+}
+
+#[cfg(test)]
+fn parse_err(raw: &str) -> String {
+    parse_settings(raw).err().expect("测试配置应解析失败")
 }
 
 fn apply(v: SettingsFile) {
@@ -800,7 +777,7 @@ fn save() -> Result<(), String> {
 /// 调用方已持 SAVE_LOCK 时用此函数，锁不可重入。
 fn save_locked() -> Result<(), String> {
     if LOAD_FAILED.load(Ordering::Relaxed) {
-        return Err("settings.json 读取失败, 本会话拒绝覆盖写".into());
+        return Err("settings.json 本次未成功装载，拒绝覆盖写".into());
     }
     let json = serde_json::to_string_pretty(&*state()).map_err(|e| e.to_string())?;
     let p = settings_path();

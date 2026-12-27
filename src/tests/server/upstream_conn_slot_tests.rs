@@ -516,11 +516,8 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 清场：游标清零、边冷却清空，断言不依赖前序状态。
-    let dir = std::env::temp_dir().join("gitport_cursor_order_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
-    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
     crate::robot::route_store::install_seed_routes();
+    crate::robot::hands::serial_install(&[]);
     let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
