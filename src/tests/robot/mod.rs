@@ -1,8 +1,9 @@
-//! 机器人模块测试：类别判定与尝试顺序。
+//! 机器人模块测试：内容域判定与尝试顺序。
 
-use super::{host_class, dial_order, HostClass};
+use super::route::is_content;
+use super::{dial_order, route};
 
-/// host 两分类：内容域/下载域同归竞速；会话域单通道串发。
+/// 内容域/会话域二分：内容域（含下载域）归竞速；会话域单通道串发。
 #[test]
 fn host_classes_split_race_and_session() {
     let _g = crate::pool::TEST_LOCK
@@ -13,34 +14,26 @@ fn host_classes_split_race_and_session() {
     std::fs::create_dir_all(&dir).unwrap();
     crate::robot::route_store::serial_load(&dir, Vec::new(), None);
 
-    assert_eq!(host_class("github.com"), HostClass::Session);
-    assert_eq!(
-        host_class("api.github.com"),
-        HostClass::Session,
-        "api 也是会话域"
-    );
+    assert!(!is_content("github.com"));
+    assert!(!is_content("api.github.com"), "api 也是会话域");
     // 只主站族标 session；githubassets 归竞速域。
-    assert_eq!(host_class("githubassets.com"), HostClass::Race);
-    assert_eq!(host_class("github.githubassets.com"), HostClass::Race);
-    assert_eq!(host_class("github.io"), HostClass::Session);
-    assert_eq!(host_class("githubapp.com"), HostClass::Session);
+    assert!(is_content("githubassets.com"));
+    assert!(is_content("github.githubassets.com"));
+    assert!(!is_content("github.io"));
+    assert!(!is_content("githubapp.com"));
 
-    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
-    assert_eq!(host_class("avatars.githubusercontent.com"), HostClass::Race);
+    assert!(is_content("raw.githubusercontent.com"));
+    assert!(is_content("avatars.githubusercontent.com"));
 
     // codeload 已加进内容域名单，走竞速。
-    assert_eq!(host_class("codeload.github.com"), HostClass::Race);
-    assert_eq!(host_class("objects.githubusercontent.com"), HostClass::Race);
-    assert_eq!(
-        host_class("release-assets.githubusercontent.com"),
-        HostClass::Race
-    );
-    assert_eq!(
-        host_class("user-images.githubusercontent.com"),
-        HostClass::Race,
+    assert!(is_content("codeload.github.com"));
+    assert!(is_content("objects.githubusercontent.com"));
+    assert!(is_content("release-assets.githubusercontent.com"));
+    assert!(
+        is_content("user-images.githubusercontent.com"),
         "图片 CDN 靠 content 通配走竞速"
     );
-    assert_eq!(host_class("media.githubusercontent.com"), HostClass::Race);
+    assert!(is_content("media.githubusercontent.com"));
     // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。
     for h in [
         "docs.github.com",
@@ -56,9 +49,9 @@ fn host_classes_split_race_and_session() {
         "uploads.github.com",
         "api.mcp.github.com",
     ] {
-        assert_eq!(host_class(h), HostClass::Session, "{h} 应归串发域");
+        assert!(!is_content(h), "{h} 应归串发域");
     }
-    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
+    assert!(is_content("raw.githubusercontent.com"));
 }
 
 /// 拨号顺序：纯按实测延迟升序；未测(0)的垫底并保持表序；游标不在此插队。
@@ -67,7 +60,7 @@ fn dial_order_is_pure_latency_asc() {
     let _guard = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let mk = |ip: &str, latency: u64| crate::robot::route::NodeIp {
+    let mk = |ip: &str, latency: u64| route::NodeIp {
         ip: ip.into(),
         latency,
         ech: None,

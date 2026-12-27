@@ -64,7 +64,7 @@ fn remove_deletes_entry() {
     let url = "https://github.com/";
     let _ = store::put(url, "github.com", 200, &html_hdrs(), b"<html></html>");
     assert!(store::take(url, false).is_some(), "入库后应命中");
-    store::remove(url);
+    cache_db::delete(url).expect("删除应成功");
     assert!(store::take(url, false).is_none(), "过期的首页条目必须被删除");
     assert_eq!(cache_db::test_support::test_table_counts(), (0, 0), "两张表同事务删干净");
     cleanup(&dir);

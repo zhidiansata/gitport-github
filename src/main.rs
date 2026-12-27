@@ -34,6 +34,18 @@ fn main() {
 
 fn run() {
     let t0 = std::time::Instant::now();
+    // 参数先解析：唤醒旧实例时要用本次传入的 -webui 端口。
+    let args: Vec<String> = std::env::args().collect();
+    let headless = args.iter().any(|a| a == "-headless");
+    let tray_mode = args.iter().any(|a| a == "-tray");
+    // -nopac：测试实例专用，不接管系统代理（避免顶掉用户正在用的代理）。
+    let no_pac = args.iter().any(|a| a == "-nopac");
+    if let Some(p) = arg_value(&args, "-port") {
+        config::set_proxy_port(p);
+    }
+    if let Some(p) = arg_value(&args, "-webui") {
+        config::set_webui_port(p);
+    }
     if desktop::already_running() {
         if desktop::signal_show(config::webui_port()) {
             return;
@@ -63,17 +75,6 @@ fn run() {
     settings::load();
     let t_settings = t0.elapsed();
 
-    let args: Vec<String> = std::env::args().collect();
-    let headless = args.iter().any(|a| a == "-headless");
-    let tray_mode = args.iter().any(|a| a == "-tray");
-    // -nopac：测试实例专用，不接管系统代理（避免顶掉用户正在用的代理）。
-    let no_pac = args.iter().any(|a| a == "-nopac");
-    if let Some(p) = arg_value(&args, "-port") {
-        config::set_proxy_port(p);
-    }
-    if let Some(p) = arg_value(&args, "-webui") {
-        config::set_webui_port(p);
-    }
     let web_url = format!("http://127.0.0.1:{}", config::webui_port());
 
     let logs = Arc::new(logger::Logger::new(headless));
@@ -133,7 +134,7 @@ fn run() {
 
     let app = Arc::new(webui::App {
         logs: logs.clone(),
-        ca,
+        ca_ready: ca.is_some(),
         dir: exe_dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION"),
     });

@@ -4,7 +4,7 @@ use super::coverage::Span;
 use super::worker::{MirrorConn, dial, host_of};
 use super::Shared;
 use crate::server::upstream::{h2_request_head, empty_body, BROWSER_UA};
-use crate::util::LogFn;
+use crate::util::{lock, LogFn};
 use http::header::{
     ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_RANGE, LOCATION, RANGE, USER_AGENT,
 };
@@ -44,7 +44,7 @@ pub async fn open_range(
     first: u64,
     last: u64,
     budget: std::time::Duration,
-    slot: Option<&Mutex<Option<::h2::SendStream<bytes::Bytes>>>>,
+    slot: &Mutex<Option<::h2::SendStream<bytes::Bytes>>>,
 ) -> Result<(http::response::Parts, ::h2::RecvStream), String> {
     let out = http::Request::builder()
         .method(http::Method::GET)
@@ -64,9 +64,7 @@ pub async fn open_range(
     let (resp_fut, send_stream) = send
         .send_request(req, true)
         .map_err(|e| format!("h2 发送: {e}"))?;
-    if let Some(s) = slot {
-        *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(send_stream);
-    }
+    *lock(slot) = Some(send_stream);
     let resp = tokio::time::timeout(budget, resp_fut)
         .await
         .map_err(|_| "响应预算超时".to_string())?
@@ -92,10 +90,19 @@ pub fn disposition_name(s: &str) -> String {
     name.replace(['\\', '/', ':'], "_")
 }
 
-/// 相对 Location 转绝对 URL（支持 /开头、无斜杠相对、//协议相对；?/# 开头不处理）。
+/// 相对 Location 转绝对 URL（支持 /开头、无斜杠相对、//协议相对、?查询、#锚点）。
 pub fn resolve_location(base: &str, loc: &str) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return loc.to_string();
+    }
+    if loc.starts_with('?') {
+        let base = base.split('#').next().unwrap_or(base);
+        let base = base.split('?').next().unwrap_or(base);
+        return format!("{base}{loc}");
+    }
+    if loc.starts_with('#') {
+        let base = base.split('#').next().unwrap_or(base);
+        return format!("{base}{loc}");
     }
     let scheme = base.split_once("://").map(|(s, _)| s).unwrap_or("https");
     if let Some(rest) = loc.strip_prefix("//") {
@@ -161,7 +168,24 @@ pub fn spawn_stream(
             }
         }
     });
-    *ctrl.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    *lock(&ctrl.task) = Some(handle);
+}
+
+/// 跟跳自建连接的生命周期：任务退出（正常/失败/取消）都关闭，基础来源通道不在此列。
+struct OwnedConn(Option<MirrorConn>);
+
+impl OwnedConn {
+    fn close(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.close();
+        }
+    }
+}
+
+impl Drop for OwnedConn {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// 一片一流：在常驻 h2 上开 Range 流，逐帧写盘；掐流/缩片由 ctrl 原子控制，不重派。
@@ -175,10 +199,11 @@ async fn stream_task(
     log: &LogFn,
 ) -> Result<(), String> {
     let mut written = {
-        let g = cov.lock().unwrap_or_else(|e| e.into_inner());
+        let g = lock(cov);
         g.have_from(sp.start, sp.end)
     };
     let mut cur_conn = conn;
+    let mut redirected = OwnedConn(None);
     let mut hops = 0;
     loop {
         if hops >= 6 {
@@ -195,13 +220,16 @@ async fn stream_task(
             sp.start + written,
             end - 1,
             HEAD_BUDGET,
-            Some(&ctrl.send),
+            &ctrl.send,
         )
         .await?;
         if is_redirect(&parts) {
             let loc = location(&parts).ok_or_else(|| "跳转缺 Location".to_string())?;
             let next = resolve_location(&cur_conn.url, loc);
-            cur_conn = dial(next, log).await?;
+            redirected.close();
+            let next_conn = dial(next, log).await?;
+            cur_conn = next_conn.clone();
+            redirected.0 = Some(next_conn);
             continue;
         }
         if !is_206(&parts) {
@@ -239,13 +267,13 @@ async fn stream_task(
             let _ = recv.flow_control().release_capacity(chunk.len());
             let take = (end - have).min(chunk.len() as u64) as usize;
             let newly = {
-                let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = lock(cov);
                 g.write_at(have, &chunk[..take])
                     .map_err(|e| format!("写盘: {e}"))?
             };
             written += take as u64;
             if let Some(p) = points {
-                let mut v = p.lock().unwrap_or_else(|e| e.into_inner());
+                let mut v = lock(p);
                 let ms = t0.elapsed().as_millis() as u64;
                 let total = v.last().map(|x| x.1).unwrap_or(0) + newly;
                 v.push((ms, total));

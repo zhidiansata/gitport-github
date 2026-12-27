@@ -18,22 +18,6 @@ use std::time::{Duration, Instant};
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
-/// 建通道分类：内容域竞速、会话域串发，只有两类。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum HostClass {
-    Race,
-    Session,
-}
-
-/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发；总机的拦截/下载/缓存分诊与此无关，不查那张表。
-pub(crate) fn host_class(host: &str) -> HostClass {
-    if route::is_content(host) {
-        HostClass::Race
-    } else {
-        HostClass::Session
-    }
-}
-
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
 /// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序；游标不在此插队——有游标走 serial_dial_skip 第一段单独拨，候选表只在无游标时才加载。
@@ -92,8 +76,7 @@ async fn try_leg(
 ) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
     use hands::{claim_dial, dial_one, dial_one_ech, release_dial};
     // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
-    let claim = tls_handshake;
-    if claim && !claim_dial(ip) {
+    if tls_handshake && !claim_dial(ip) {
         return None;
     }
     let t0 = Instant::now();
@@ -101,7 +84,7 @@ async fn try_leg(
         (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
         _ => dial_one(ip, tls_handshake).await,
     };
-    if claim {
+    if tls_handshake {
         release_dial(ip);
     }
     Some((result, t0.elapsed()))
@@ -293,7 +276,7 @@ pub async fn h2_from_dialed(
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
     let (send, conn) = h2_handshake(conn_io, host).await?;
-    let session = host_class(host) == HostClass::Session;
+    let session = !route::is_content(host);
     // 使用说明：表内域名取该 IP 节点声明的全部 host，表外只有本次拨号的 host。
     let hosts = if route::route_for(host).is_some() {
         route::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()])
@@ -408,7 +391,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
                 }
             }
             Err(_) => {
-                // 窗到点：腿脱离托管，在途拨号照常走完，成品不入池由驱动闲置焚毁。
+                // 窗到点：中止全部在途腿，不等晚到连接。
                 break;
             }
         }
@@ -417,12 +400,10 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
     for h in &pending {
         h.abort();
     }
-    // 迟到腿收尸：斩令前已完成未认领的成品腿当场关闭，绝不入池。
+    // 收尸：斩前已完成并拿到成品的腿当场关闭，绝不入池。
     for h in pending {
-        if h.is_finished() {
-            if let Ok(Ok(leg)) = h.await {
-                leg.up.close.notify_one();
-            }
+        if let Ok(Ok(leg)) = h.await {
+            leg.up.close.notify_one();
         }
     }
     for ip in &started {
@@ -449,42 +430,38 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
     }
 }
 
-/// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
-async fn dial_h2_race(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
-    let host = host.to_string();
-    let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &log2, pool).await });
-    // 串发独立跑，超窗只影响本请求。
-    match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), handle).await {
-        Err(_) => Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS)),
-        Ok(Err(e)) => Err(format!("串发任务异常: {e}")),
-        Ok(Ok(result)) => result,
-    }
-    // 晚成腿已自入库，不等不补。
-}
-
-/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。成品登记进公共池。
-pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    build(host, log, true).await
-}
-
-/// 下载器直连来源专用：拨号、竞速、ECH 与 dial_upstream 同一段逻辑，但成品通道不进公共池，
-/// 不受闲置焚毁；由持有者用通道的 close 信号释放。
-pub async fn dial_detached(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    build(host, log, false).await
-}
-
-/// 建连共用体：pool 决定成品是否登记进公共池，其余一字不差。
-async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
+/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
+/// pool=true 成品登记进公共池（受闲置焚化）；pool=false 下载器直连来源专用，不进公共池、
+/// 不受闲置焚化，由持有者用通道的 close 信号释放。
+pub(crate) async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
         return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
-    if host_class(host) == HostClass::Race {
+    // 内容域竞速；总机的拦截/下载/缓存分诊与此无关，不查那张表。
+    if route::is_content(host) {
         return race_build(host, log, pool).await;
     }
-    dial_h2_race(host, log, pool).await
+    // 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
+    let host = host.to_string();
+    let log2 = log.clone();
+    let mut handle = tokio::spawn(async move { h2_dial(&host, &log2, pool).await });
+    // 串发独立跑，超窗只影响本请求；池内晚成腿已自入库，不等不补。
+    match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), &mut handle).await {
+        Err(_) => {
+            if !pool {
+                // 不在池里的通道没人替它收尾：中止并确认退出，晚到成品补发关闭。
+                handle.abort();
+                if let Ok(Ok(up)) = handle.await {
+                    up.close.notify_one();
+                }
+            }
+            Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS))
+        }
+        Ok(Err(e)) => Err(format!("串发任务异常: {e}")),
+        Ok(Ok(result)) => result,
+    }
 }
 
 #[cfg(test)]

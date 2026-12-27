@@ -2,27 +2,18 @@
 //! 只服务资产与首页快照：命中即交回（首页过期删除），未命中按行拉法叫存；图片/媒体在 routes.json 归 shard，不进这里；None = 缓存不管，总机走直连。
 
 use super::store;
-use crate::server::mitm::UpstreamInfo;
 use crate::server::upstream::BoxBody;
-use crate::util::LogFn;
-use bytes::Bytes;
 
 /// 返回值：None = 缓存不管，总机走直连；Ok((resp, route)) = 缓存应答；Err(bail) = 最终兜底页，不再回落直连。
-#[allow(clippy::too_many_arguments)]
 pub(in crate::server::mitm) async fn get(
-    log: &LogFn,
-    req: &hyper::Request<hyper::body::Incoming>,
-    out_body: &hyper::Request<BoxBody>,
-    host: &str,
-    path: &str,
-    info: &UpstreamInfo,
-    replay: &Option<Bytes>,
+    ctx: &crate::server::mitm::switchboard::Ctx<'_>,
 ) -> Option<
     Result<
         (axum::response::Response<BoxBody>, &'static str),
         axum::response::Response<BoxBody>,
     >,
 > {
+    let crate::server::mitm::switchboard::Ctx { log, req, host, path, .. } = *ctx;
     // 清扫按需唤起：距上次超 10 分钟才真跑一轮（见 manage.rs）。
     super::manage::sweep_if_due(log);
     // URL 表：按 host 找行（行路径限定已在总机判过）。
@@ -35,7 +26,9 @@ pub(in crate::server::mitm) async fn get(
                 store::Kind::Home => {
                     // 首页：索引时间戳超 7 天 = 过期 → 通知管删条目（下次随请求存新），旧版交回。
                     if store::is_expired(ts, crate::util::now_ms()) {
-                        store::remove(&url);
+                        if let Err(e) = super::cache_db::delete(&url) {
+                            (log)(&format!("[缓存] 过期条目删除失败: {e}"));
+                        }
                         (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
                     }
                 }
@@ -49,17 +42,7 @@ pub(in crate::server::mitm) async fn get(
         return Some(match kind {
             store::Kind::Home => {
                 // 随请求行：存不能自己拉（后台无登录态），用这次请求自己的直连响应交存门检落盘，原响应照常交回。
-                let resp = match super::super::switchboard::direct_full(
-                    log,
-                    req,
-                    out_body,
-                    host,
-                    path,
-                    info,
-                    replay,
-                )
-                .await
-                {
+                let resp = match super::super::switchboard::direct_full(ctx).await {
                     Ok(r) => r,
                     Err(bail) => return Some(Err(bail)),
                 };

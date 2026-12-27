@@ -1,5 +1,4 @@
 //! 管理界面：axum + 内嵌前端，REST API 驱动；本地管理面防护见 localGuard。
-use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
 use crate::settings;
@@ -16,7 +15,8 @@ const APP_JS: &str = include_str!("web/app.js");
 #[derive(Clone)]
 pub struct App {
     pub logs: Arc<Logger>,
-    pub ca: Option<Arc<Authority>>,
+    /// CA 就绪（MITM 开关前置检查用；证书本体归代理侧持有）。
+    pub ca_ready: bool,
     pub dir: String, // exe 目录（CA 证书所在）
     pub version: &'static str,
 }
@@ -47,14 +47,21 @@ fn should_hide_window(snap: &serde_json::Value, prev_finished: bool, hide_settin
     handoff && finished && stage == "完成" && error.is_empty()
 }
 
-fn local_origin(o: &str) -> bool {
+fn local_origin_for(o: &str, port: u16) -> bool {
     let lower = o.to_lowercase();
     let o = lower.trim_end_matches('/');
-    let port = config::webui_port();
     ["127.0.0.1", "localhost"].iter().any(|h| {
         let base = format!("http://{h}:{port}");
-        o == base || o.starts_with(&format!("{base}/"))
+        let bare = format!("http://{h}");
+        // 浏览器默认不写 80 端口；-webui 80 时 Origin/Referer 只有裸主机。
+        o == base
+            || o.starts_with(&format!("{base}/"))
+            || (port == 80 && (o == bare || o.starts_with(&format!("{bare}/"))))
     })
+}
+
+fn local_origin(o: &str) -> bool {
+    local_origin_for(o, config::webui_port())
 }
 
 /// 写操作来源校验：浏览器必须同源，无 Origin/Referer 的本机脚本须显式带 `X-GitPort-Request: 1`。
@@ -126,10 +133,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route(
             "/api/download",
             axum::routing::post(api_download_start).get(api_download_status),
-        )
-        .route(
-            "/api/download/status",
-            axum::routing::post(api_download_status_report),
         )
         .route(
             "/api/download/pick-folder",
@@ -402,16 +405,19 @@ async fn api_worker_mirrors(
 mod tests;
 
 async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBody>) -> Response {
-    if body.on {
-        if st.ca.is_none() {
-            return err_json("CA 未初始化");
-        }
-        if let Err(e) = crate::certgen::install_ca(&st.dir) {
-            return err_json(e);
-        }
+    if body.on && !st.ca_ready {
+        return err_json("CA 未初始化");
     }
+    let prev = settings::mitm();
     if let Err(e) = settings::set_mitm(body.on) {
         return err_json(e);
+    }
+    if body.on {
+        if let Err(e) = crate::certgen::install_ca(&st.dir) {
+            // 证书安装失败时恢复开关，避免只留下半边状态。
+            let _ = settings::set_mitm(prev);
+            return err_json(e);
+        }
     }
     st.logs.log(&format!(
         "MITM 解密纠错已{}",
@@ -600,11 +606,6 @@ pub(crate) fn report_download_status(body: serde_json::Value) {
     if hide {
         crate::desktop::hide_via_proxy();
     }
-}
-
-async fn api_download_status_report(axum::Json(body): axum::Json<serde_json::Value>) -> Response {
-    report_download_status(body);
-    ok_json()
 }
 
 /// 读内存中的总进度快照；无上报或终态超过 15s = 空闲。

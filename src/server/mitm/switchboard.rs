@@ -13,29 +13,16 @@ fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
     method == Method::GET && !headers.contains_key("range")
 }
 
-/// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
-enum Route {
-    Telemetry,
-    Download,
-    Cache,
-    Shard,
-    Direct,
-}
-
-/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态；缓存/分片各要求过对应门，任一不满足落直连。
-/// 下载类交内置下载器：只认请求，URL 拼装与镜像展开由下载器负责。
-fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
-    use crate::server::mitm::intent::{intent_of, Intent};
-    match intent_of(host, path) {
-        Some(Intent::Intercept) => Route::Telemetry,
-        Some(Intent::Download) if shard_gate_open(req.method(), req.headers()) => {
-            Route::Download
-        }
-        Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
-        // 通用分片：过分片门即走（GET、无 Range），不查库存不落盘。
-        Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => Route::Shard,
-        _ => Route::Direct,
-    }
+/// 一条已分诊请求的公共行李：分诊后的机构层共享只读上下文（进出请求、host/path、上游信息、重放体）。
+#[derive(Clone, Copy)]
+pub(super) struct Ctx<'a> {
+    pub log: &'a LogFn,
+    pub req: &'a hyper::Request<hyper::body::Incoming>,
+    pub out: &'a hyper::Request<BoxBody>,
+    pub host: &'a str,
+    pub path: &'a str,
+    pub info: &'a UpstreamInfo,
+    pub replay: &'a Option<Bytes>,
 }
 
 /// 盖库存承接标记：查表命中缓存键的响应，出口据此写 no-store（浏览器缓存让位库存）。
@@ -43,22 +30,19 @@ fn backed(resp: &mut axum::response::Response<BoxBody>) {
     resp.extensions_mut().insert(super::InventoryBacked);
 }
 
-/// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
+/// 全路由分诊：查一次静态表即定去向，命中哪支由哪支负责到底；缓存/分片各要求过对应门，任一不满足落直连。
+/// Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
 pub(super) async fn dispatch(
-    log: &LogFn,
-    req: &hyper::Request<hyper::body::Incoming>,
-    out_body: &hyper::Request<BoxBody>,
-    host: &str,
-    path: &str,
-    info: &UpstreamInfo,
-    replay: &Option<Bytes>,
+    ctx: &Ctx<'_>,
 ) -> Result<
     (axum::response::Response<BoxBody>, &'static str),
     axum::response::Response<BoxBody>,
 > {
-    match route_of(req, host, path) {
+    let Ctx { log, req, host, path, .. } = *ctx;
+    use crate::server::mitm::intent::{intent_of, Intent};
+    match intent_of(host, path) {
         // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
-        Route::Telemetry => {
+        Some(Intent::Intercept) => {
             let resp = hyper::Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(empty_body())
@@ -66,7 +50,7 @@ pub(super) async fn dispatch(
             Ok((resp, "telemetry"))
         }
         // 浏览器下载交内置下载器：递原始 (host, path_and_query)，由下载器拼 URL、展开镜像。
-        Route::Download => {
+        Some(Intent::Download) if shard_gate_open(req.method(), req.headers()) => {
             let full = format!("https://{host}{path}");
             match super::download::start(full, true, log.clone()) {
                 Ok(()) => {
@@ -84,8 +68,8 @@ pub(super) async fn dispatch(
             }
         }
         // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
-        Route::Cache => {
-            match cache::take::get(log, req, out_body, host, path, info, replay).await {
+        Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => {
+            match cache::take::get(ctx).await {
                 Some(Ok((mut resp, route))) => {
                     backed(&mut resp);
                     Ok((resp, route))
@@ -93,7 +77,7 @@ pub(super) async fn dispatch(
                 Some(Err(bail)) => Err(bail),
                 // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走；查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
                 None => {
-                    let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+                    let resp = direct_full(ctx).await;
                     resp.map(|mut r| {
                         backed(&mut r);
                         (r, "direct")
@@ -102,29 +86,31 @@ pub(super) async fn dispatch(
             }
         }
         // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
-        Route::Shard => cache::fetch::deliver(log, req, host, path).await,
-        // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
-        Route::Direct => {
-            let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+        Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => {
+            cache::fetch::deliver(log, req, host, path).await
+        }
+        // 表未命中或门未过：总机直连（get_direct + 风控页重试 + 兜底页）。
+        _ => {
+            let resp = direct_full(ctx).await;
             resp.map(|r| (r, "direct"))
         }
     }
 }
 
 /// 直连腿全套：get_direct + 风控页 gh_defuse 重试 + 兜底页；与缓存门随请求行共用同一条腿。
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn direct_full(
-    log: &LogFn,
-    req: &hyper::Request<hyper::body::Incoming>,
-    out_body: &hyper::Request<BoxBody>,
-    host: &str,
-    path: &str,
-    info: &UpstreamInfo,
-    replay: &Option<Bytes>,
-) -> Result<
+pub(super) async fn direct_full(ctx: &Ctx<'_>) -> Result<
     axum::response::Response<BoxBody>,
     axum::response::Response<BoxBody>,
 > {
+    let Ctx {
+        log,
+        req,
+        out: out_body,
+        host,
+        path,
+        info,
+        replay,
+    } = *ctx;
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
         Err(e) => {
@@ -161,7 +147,7 @@ const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话�
 
 /// 响应头预算按 host 分类：静态/其他 2s，会话域 2.5s。
 fn request_budget(host: &str) -> Duration {
-    if crate::robot::host_class(host) == crate::robot::HostClass::Session {
+    if !crate::robot::route::is_content(host) {
         SESSION_REQUEST_BUDGET
     } else {
         REQUEST_BUDGET
@@ -209,16 +195,7 @@ pub(super) async fn get_direct(
                         .headers()
                         .get("accept-encoding")
                         .and_then(|v| v.to_str().ok());
-                    let got = resp
-                        .headers()
-                        .get("content-encoding")
-                        .and_then(|v| v.to_str().ok());
-                    if super::super::upstream::observe_encoding(host, sent, got) {
-                        (log)(&format!(
-                            "[压缩] {host} 实测 {}, 已记入 settings.json",
-                            got.unwrap_or("identity")
-                        ));
-                    }
+                    upstream::observe(host, sent, resp.headers(), log);
                 }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。

@@ -246,40 +246,30 @@ pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 
 /// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
 fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
-    let Some(v) = req
-        .headers()
+    req.headers()
         .get("accept-encoding")
         .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    for item in v.split(',') {
-        // 去空白 + 小写（"gzip ; q=0" 合法）。
-        let item: String = item
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let Some(rest) = item.strip_prefix(token) else {
-            continue;
-        };
-        if rest.is_empty() {
-            return true;
-        }
-        let Some(params) = rest.strip_prefix(';') else {
-            continue; // 前缀误中（"gzipx" 之于 "gzip"），跳过
-        };
-        for kv in params.split(';') {
-            if let Some(q) = kv.strip_prefix("q=") {
-                let zero = q == "0"
-                    || q.strip_prefix("0.")
-                        .is_some_and(|rest| rest.chars().all(|c| c == '0'));
-                return !zero;
-            }
-        }
-        return true;
-    }
-    false
+        .is_some_and(|v| {
+            v.split(',').any(|item| {
+                // 分号切段、去空白（"gzip ; q=0" 合法）；首段须精确等于 token（"gzipx" 之于 "gzip" 不算命中）。
+                let parts: Vec<String> = item
+                    .split(';')
+                    .map(|p| p.chars().filter(|c| !c.is_whitespace()).collect())
+                    .collect();
+                match parts.first() {
+                    Some(p) if p.eq_ignore_ascii_case(token) => {}
+                    _ => return false,
+                }
+                // 有 q 参数时以第一个 q 为准；无参裸 token = 默认接受。
+                parts[1..]
+                    .iter()
+                    .find_map(|p| p.strip_prefix("q="))
+                    .map_or(true, |q| {
+                        !(q == "0"
+                            || q.strip_prefix("0.").is_some_and(|r| r.chars().all(|c| c == '0')))
+                    })
+            })
+        })
 }
 
 /// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)；单元不分大小写，总长 `*`（服务器不知长度）记 None，起点/区间不可读整体返回 None。
@@ -387,6 +377,18 @@ pub fn observe_encoding(
     };
     crate::settings::note_encoding(host, mark)
 }
+
+/// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
+pub(crate) fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
+    let got = headers.get("content-encoding").and_then(|v| v.to_str().ok());
+    if observe_encoding(host, sent, got) {
+        (log)(&format!(
+            "[压缩] {host} 实测 {}, 已记入 settings.json",
+            got.unwrap_or("identity")
+        ));
+    }
+}
+
 pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     use futures_util::StreamExt;
     let tail_stream = http_body_util::BodyExt::into_data_stream(tail);

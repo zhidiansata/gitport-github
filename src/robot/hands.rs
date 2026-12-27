@@ -80,10 +80,9 @@ pub(crate) async fn tls_handshake(
     ssl: Ssl,
     tcp: TcpStream,
     label: &str,
-    tls_ms: u64,
 ) -> std::io::Result<BoringTls> {
     tokio::time::timeout(
-        Duration::from_millis(tls_ms),
+        Duration::from_millis(TLS_HANDSHAKE_TIMEOUT_MS),
         tokio_boring::SslStreamBuilder::new(ssl, tcp).connect(),
     )
     .await
@@ -110,7 +109,7 @@ fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<
 /// 无 SNI + h2 握手（生产直连池用）。
 async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
     let ssl = client_ssl()?;
-    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    let tls = tls_handshake(ssl, tcp, "").await?;
     require_alpn(&tls, b"h2", "上游")?;
     Ok(tls)
 }
@@ -204,7 +203,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
             return Err(std::io::Error::other("ECH 公钥字节不被接受(格式非法)".to_string()));
         }
     }
-    let tls = tls_handshake(ssl, tcp, "ECH ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    let tls = tls_handshake(ssl, tcp, "ECH ").await?;
     // 内层必须被接受：拒收时连接是外层身份（公共名），内容必不对版。
     if unsafe { boring_sys::SSL_ech_accepted(tls.ssl().as_ptr()) } != 1 {
         super::resolve::invalidate(ech_name);
@@ -213,13 +212,13 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     Ok(Either::Right(tls))
 }
 
-/// IP 测速专用：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
-pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(Dialed, u64, u64)> {
+/// IP 测速专用（恒走 TLS）：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
+pub async fn dial_one_timed(ip: &str) -> std::io::Result<(Dialed, u64, u64)> {
     let t_wait = std::time::Instant::now();
     let _permit = gate_acquire().await;
     let queued_ms = t_wait.elapsed().as_millis() as u64;
     let t0 = std::time::Instant::now();
-    let d = dial_one_inner(ip, tls_handshake).await?;
+    let d = dial_one_inner(ip, true).await?;
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
@@ -237,7 +236,7 @@ pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
     apply_cached_session(&mut ssl, host);
     let addrs = super::resolve::system(host, 443).await?;
     let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
-    let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    let tls = tls_handshake(ssl, tcp, "镜像 ").await?;
     require_alpn(&tls, alpn, "镜像")?;
     Ok(tls)
 }
@@ -281,18 +280,9 @@ pub fn cursor_note(host: &str, ip: &str) {
     }
 }
 
-/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记不碰延迟；先放 SERIAL 锁再取 TABLE 锁（别处是 TABLE→SERIAL），避免锁序反转。
+/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记不碰延迟。
 pub fn cursor_clear(host: &str) {
-    let Some(row) = route::route_for(host) else {
-        return;
-    };
-    let key = row.key.clone();
-    if row.content {
-        return;
-    }
-    if let Some(t) = lock(&SERIAL).as_mut() {
-        t.insert(key, String::new());
-    }
+    cursor_note(host, "");
 }
 
 /// 读游标（机器人起步用）。

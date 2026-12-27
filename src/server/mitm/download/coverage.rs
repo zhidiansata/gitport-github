@@ -69,11 +69,6 @@ impl Coverage {
         self.total > 0 && self.covered_bytes >= self.total
     }
 
-    /// 从 start 起连续盖到的终点。
-    pub fn covered_run_end(&self, pos: u64) -> u64 {
-        run_end_of(&self.covered, pos)
-    }
-
     /// start 起连续已落盘字节数，钳在 end 内。
     pub fn have_from(&self, start: u64, end: u64) -> u64 {
         (run_end_of(&self.covered, start).min(end)).saturating_sub(start)

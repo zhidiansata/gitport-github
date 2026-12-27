@@ -1,7 +1,7 @@
 //! 路由表装载与落盘：读 routes.json、容错解析、坏表兜底、节点构造；归属机器人，路由表是拨号拓扑，实测延迟由这里读写。
 
 use crate::util::{lock, LogFn};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -41,12 +41,20 @@ fn recover_broken(log: Option<&LogFn>) -> (TopoDoc, bool) {
     (doc, seeded)
 }
 
+/// 覆盖前把原 routes.json 备份为 routes.json.bak（备份成功才打日志）。
+fn backup_routes_file(path: &Path, log: Option<&LogFn>) {
+    if std::fs::copy(path, path.with_extension("json.bak")).is_ok() {
+        if let Some(l) = log {
+            l("[串发] 原文件已备份为 routes.json.bak");
+        }
+    }
+}
+
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
 /// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单；真源在 routes.json 人手可改，settings.json 不再持有此表。
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IntentRow {
     pub(crate) intent: String,
     pub(crate) patterns: Vec<String>,
@@ -164,7 +172,7 @@ pub(crate) fn encode_routes() -> String {
         .map(|n| {
             let hosts: Vec<String> = n.hosts.iter().map(json_of).collect();
             let mut fields: Vec<String> = vec![
-                format!("      \"ip\": {}", json_of(&n.raw)),
+                format!("      \"ip\": {}", json_of(&n.ip)),
                 format!("      \"hosts\": [{}]", hosts.join(", ")),
             ];
             let ms = n.latency.load(Ordering::Relaxed);
@@ -258,10 +266,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
         if let Some(l) = log.as_ref() {
             l(&format!("[串发] routes.json {why}"));
         }
-        if raw.is_some() && std::fs::copy(&path, path.with_extension("json.bak")).is_ok() {
-            if let Some(l) = log.as_ref() {
-                l("[串发] 原文件已备份为 routes.json.bak");
-            }
+        if raw.is_some() {
+            backup_routes_file(&path, log.as_ref());
         }
         let (seeds, ok) = recover_broken(log.as_ref());
         seeded = ok;
@@ -284,11 +290,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     }
     // 健康表里的坏行也当内容坏：备份 + 写回清理后的表。
     if dropped > 0 && !path.with_extension("json.bak").exists() {
-        if std::fs::copy(&path, path.with_extension("json.bak")).is_ok() {
-            if let Some(l) = log.as_ref() {
-                l("[串发] 原文件已备份为 routes.json.bak");
-            }
-        }
+        backup_routes_file(&path, log.as_ref());
     }
     let need_write = seeded || dropped > 0;
     route::install(nodes, doc.content);
@@ -320,7 +322,6 @@ pub(crate) fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
         return Err("hosts 为空(节点不服务任何路由键)".to_string());
     }
     Ok(route::IpNode {
-        raw: ip.clone(),
         ip,
         hosts,
         latency: AtomicU64::new(spec.latency.unwrap_or(0)),

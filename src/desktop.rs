@@ -77,11 +77,6 @@ static WIN_ALIVE: AtomicBool = AtomicBool::new(false);
 static TRAY_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn tray_send(ev: AppEvent) {
-    // 同一个事件代理（EVENT_PROXY 在主线程建循环后即就位，托盘菜单点击随到随投）。
-    let _ = proxy_send(ev);
-}
-
 /// 挂图标，返回 (成功, GetLastError)。
 unsafe fn tray_add(
     hwnd: windows::Win32::Foundation::HWND,
@@ -119,7 +114,7 @@ fn tray_delete(hwnd: windows::Win32::Foundation::HWND) {
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-/// NIM_ADD 的 TRUE 可能是假成功：反查 GetRect 才算数，失败删残留重挂再定时重试。
+/// NIM_ADD 的 TRUE 可能是假成功：反查 GetRect 才算数，失败删残留重挂（仍失败由调用方设定时重试）。
 fn tray_self_check(
     hwnd: windows::Win32::Foundation::HWND,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
@@ -135,8 +130,6 @@ fn tray_self_check(
             Err(e) => return Some(format!("重加后仍查不到: {e}")),
         }
     }
-    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
-    let _ = unsafe { SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None) };
     Some(format!("重加失败 err={err}, 已转后台重试"))
 }
 
@@ -187,8 +180,12 @@ unsafe fn tray_popup(hwnd: windows::Win32::Foundation::HWND) {
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         match cmd.0 as usize {
-            ID_TRAY_SHOW => tray_send(AppEvent::ShowWindow),
-            ID_TRAY_QUIT => tray_send(AppEvent::RequestQuit),
+            ID_TRAY_SHOW => {
+                proxy_send(AppEvent::ShowWindow);
+            }
+            ID_TRAY_QUIT => {
+                proxy_send(AppEvent::RequestQuit);
+            }
             _ => {}
         }
     }
@@ -225,7 +222,9 @@ unsafe extern "system" fn tray_proc(
         }
         if msg == WM_TRAY_NOTIFY {
             match lp.0 as u32 {
-                WM_LBUTTONUP => tray_send(AppEvent::ShowWindow),
+                WM_LBUTTONUP => {
+                    proxy_send(AppEvent::ShowWindow);
+                }
                 WM_RBUTTONUP => tray_popup(hwnd),
                 _ => {}
             }
@@ -395,6 +394,7 @@ static EVENT_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<AppEvent
     std::sync::OnceLock::new();
 
 /// 向主事件循环投递事件；事件循环未起（false）调用方自行兜底。
+/// 同一个事件代理（EVENT_PROXY 在主线程建循环后即就位，托盘菜单点击随到随投），托盘侧直接用它。
 fn proxy_send(ev: AppEvent) -> bool {
     EVENT_PROXY
         .get()

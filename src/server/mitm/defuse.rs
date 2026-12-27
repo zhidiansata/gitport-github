@@ -129,21 +129,14 @@ pub(super) async fn gh_defuse(
     let mut resp = get_direct(log, out, host, info, body).await?;
     let mut tried = 0; // 已重试候选数（仅日志）
     let mut seen: Vec<String> = Vec::new(); // 本轮已试 IP（仅日志链）
-    let mut empty_ip_retries = 0u8; // 归属缺失分支重试计数
     loop {
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
         }
-        let (ip, id) = info.lock().unwrap().clone();
-        // 调用侧只认 github.com/api.github.com（proxy_http 已挡非受管域），host 恒在表内。
+        // 调用侧只认 github.com/api.github.com（proxy_http 已挡非受管域），host 恒在表内；get_direct 成功必回填归属，空值说明内部状态异常，明确报错不静默放行。
+        let (ip, id) = crate::util::lock(info).clone();
         if ip.is_empty() {
-            empty_ip_retries += 1;
-            // 归属缺失最多重试 3 次。
-            if empty_ip_retries > 3 {
-                return Ok(resp);
-            }
-            resp = get_direct(log, out, host, info, body).await?;
-            continue;
+            return Err("内部状态异常: 上游归属未回填".to_string());
         }
         pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;

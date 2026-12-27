@@ -65,6 +65,7 @@ pub(crate) fn handle(conn: &mut Connection, cmd: TestCmd) {
 }
 
 pub(crate) fn init_test(root: &Path) {
+    shutdown();
     init(root, Arc::new(|_| {}));
 }
 

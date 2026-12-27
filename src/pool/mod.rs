@@ -39,9 +39,9 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// 建造等待超时统一文案：同一句换尾巴（在途等待/总窗两处超时共用开头）。
-fn build_timeout_err(host: &str, tail: &str) -> String {
-    format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")
+/// 建造等待超时统一文案（在途等待/总窗两处超时共用）。
+fn build_timeout_err(host: &str) -> String {
+    format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底")
 }
 
 /// 排队等建造锁：窗口已尽/等锁超时统一报错；成功返回守卫，持锁期间才准拨号。
@@ -49,16 +49,15 @@ async fn wait_turn<'a>(
     host: &str,
     gate: &'a Arc<tokio::sync::Mutex<()>>,
     deadline: Instant,
-    tail: &str,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
     let wait = deadline.saturating_duration_since(Instant::now());
     // 窗口已尽（含恰好归零）不再等锁——宁可不拨也不越过硬窗。
     if wait.is_zero() {
-        return Err(build_timeout_err(host, tail));
+        return Err(build_timeout_err(host));
     }
     match tokio::time::timeout(wait, gate.lock()).await {
         Ok(g) => Ok(g),
-        Err(_) => Err(build_timeout_err(host, tail)),
+        Err(_) => Err(build_timeout_err(host)),
     }
 }
 
@@ -79,7 +78,7 @@ pub async fn get_or_build(
         if let Some(up) = ledger::cached_for_host(host) {
             return Ok((up, false)); // 排队期间被喂饱了
         }
-        let _guard = wait_turn(host, &gate, deadline, ", 走兜底").await?;
+        let _guard = wait_turn(host, &gate, deadline).await?;
         // 双检：轮到我时前一位可能刚建成。
         if let Some(up) = ledger::cached_for_host(host) {
             return Ok((up, false));
@@ -87,9 +86,9 @@ pub async fn get_or_build(
         // 建造（内容域竞速/其余串发）也受同一硬窗；串发超窗只影响本请求。
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
-            return Err(build_timeout_err(host, ", 走兜底"));
+            return Err(build_timeout_err(host));
         }
-        match tokio::time::timeout(remain, crate::robot::dial_upstream(host, log)).await {
+        match tokio::time::timeout(remain, crate::robot::build(host, log, true)).await {
             Ok(Err(e)) if e == crate::robot::ERR_ALL_CLAIMED => {
                 // 候选全被别的 host 在拨：松锁，50ms 后重查。
                 drop(_guard);

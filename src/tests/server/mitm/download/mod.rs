@@ -18,11 +18,37 @@ fn cut_even_and_gaps() {
 /// 单任务闸门：进行中第二次 start 必须被拒；复位后放行（真实占位由 start/run 负责）。
 #[tokio::test]
 async fn second_start_rejected_while_running() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     RUNNING.store(true, Ordering::SeqCst);
     let err = start("https://x/y".into(), false, std::sync::Arc::new(|_| {}))
         .err()
         .expect("进行中应被拒");
     assert!(err.contains("已有下载任务进行中"), "实际: {err}");
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+/// 无来源提前报错也要复位单任务闸门，不能第一次失败后永久卡“进行中”。
+#[tokio::test]
+async fn start_without_sources_releases_running_flag() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    RUNNING.store(false, Ordering::SeqCst);
+    let saved = crate::settings::worker_mirrors();
+    crate::settings::save_worker_mirrors(Vec::new());
+    let log: crate::util::LogFn = std::sync::Arc::new(|_| {});
+    let url = "https://no-source.invalid/file.bin";
+    let e1 = start(url.into(), false, log.clone())
+        .err()
+        .expect("没有来源应报错");
+    assert!(e1.contains("没有启用的镜像"), "实际: {e1}");
+    let e2 = start(url.into(), false, log)
+        .err()
+        .expect("第二次仍应报无来源");
+    assert!(e2.contains("没有启用的镜像"), "不得卡在已有任务: {e2}");
+    crate::settings::save_worker_mirrors(saved);
     RUNNING.store(false, Ordering::SeqCst);
 }
 

@@ -154,15 +154,11 @@ fn lru_eviction_keeps_recent() {
 #[tokio::test]
 async fn pending_merge_and_finish() {
     let (dir, _g) = own_dir("pend");
-    let rx1 = match begin("https://x/inflight.js") {
-        Begin::Started(rx) => rx,
-        Begin::Joined(_) => panic!("首者应是 Started"),
-    };
-    let rx2 = match begin("https://x/inflight.js") {
-        Begin::Joined(rx) => rx,
-        Begin::Started(_) => panic!("后来者应是 Joined"),
-    };
-    assert!(matches!(begin("https://x/other.js"), Begin::Started(_)));
+    let (rx1, first) = begin("https://x/inflight.js");
+    assert!(first, "首者应是 Started");
+    let (rx2, joined) = begin("https://x/inflight.js");
+    assert!(!joined, "后来者应是 Joined");
+    assert!(begin("https://x/other.js").1);
 
     let c = Cached {
         status: 200,
@@ -175,7 +171,7 @@ async fn pending_merge_and_finish() {
         let got = got.expect("结果应为 Ok");
         assert_eq!(got.body, c.body);
     }
-    assert!(matches!(begin("https://x/inflight.js"), Begin::Started(_)), "收尾后摘牌");
+    assert!(begin("https://x/inflight.js").1, "收尾后摘牌");
     cleanup(&dir);
 }
 
@@ -228,6 +224,31 @@ fn take_returns_timestamp_and_serves_stale() {
     assert!((ts as i64 - stale_ms as i64).abs() < 5000, "返回的时间戳应等于 meta.access_at");
     assert!(is_expired(ts, crate::util::now_ms()), "8 天前应判过期");
     cleanup(&dir);
+}
+
+/// 拉取任务 panic 时也要摘牌并通知等待者，不能把同 URL 永久楔死。
+#[tokio::test]
+async fn fetch_panic_finishes_pending_and_returns_502() {
+    async fn panicking_fetch(
+        _url: String,
+        _log: crate::util::LogFn,
+    ) -> Result<Cached, String> {
+        panic!("simulated fetch panic");
+    }
+    let log: crate::util::LogFn = std::sync::Arc::new(|_| {});
+    let host = "github.githubassets.com";
+    let path = "/assets/panic-pending.js";
+    let url = format!("https://{host}{path}");
+    let fut = serve_via(&log, host, path, panicking_fetch);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+        .await
+        .expect("panic 后等待者必须被唤醒");
+    let resp = res.err().expect("拉取异常应按失败返回");
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(
+        !PENDING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&url),
+        "异常收尾后登记必须清掉"
+    );
 }
 
 /// 正文编码识别：四档压缩各归各位，其余（含 identity/bogus）当明文。

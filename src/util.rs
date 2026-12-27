@@ -12,6 +12,6 @@ pub fn now_ms() -> u64 {
 }
 
 /// 锁中毒自愈：取内层值继续。
-pub(crate) fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }

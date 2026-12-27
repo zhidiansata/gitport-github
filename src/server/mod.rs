@@ -119,15 +119,18 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
 }
 
 impl ProxyServer {
-    async fn handle(&self, mut client: TcpStream, cancel: CancellationToken) -> std::io::Result<()> {
+    async fn handle(&self, mut client: TcpStream, cancel: CancellationToken) {
         let _ = client.set_nodelay(true);
-        let head = read_head(&mut client).await?;
+        // 读头失败（对端空手断开）同归一行：连接关闭，无事可做。
+        let Ok(head) = read_head(&mut client).await else {
+            return;
+        };
         // 空行后的字节是同包体首段，须原样续传。
         let Some(end) = find_head_end(&head) else {
-            return Ok(()); // 头块不完整：直接断开
+            return; // 头块不完整：直接断开
         };
         let Some(idx) = find_crlf(&head[..end]) else {
-            return Ok(());
+            return;
         };
         let line = String::from_utf8_lossy(&head[..idx]).to_string();
         let headers = &head[(idx + 2).min(end)..end];
@@ -142,7 +145,6 @@ impl ProxyServer {
             self.handle_http(client, &method, &target, headers, body_prefix, cancel)
                 .await;
         }
-        Ok(())
     }
 
     async fn handle_connect(
@@ -292,7 +294,8 @@ impl ProxyServer {
         } else {
             0
         };
-        if crate::robot::route::is_managed(&host) && ip != "system-dns" {
+        // 受管闸在上方已把过关；ip == "system-dns" 是 80 口走系统 DNS 的腿，不记游标。
+        if ip != "system-dns" {
             if recv > 0 {
                 pool::cursor_note(&host, &ip);
             } else {
@@ -325,10 +328,9 @@ async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         if buf.len() >= 65536 || find_head_end(&buf).is_some() {
             break;
         }
-        let read = tokio::time::timeout_at(deadline, client.read(&mut chunk)).await;
-        let n = match read {
-            Err(_) => break,
-            Ok(Err(_)) => {
+        // 超时/读错误/连接关闭同归一路：有内容按已有内容续传，空手而归才报 EOF。
+        let n = match tokio::time::timeout_at(deadline, client.read(&mut chunk)).await {
+            Err(_) | Ok(Err(_)) | Ok(Ok(0)) => {
                 if buf.is_empty() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -337,18 +339,7 @@ async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
                 }
                 break;
             }
-            Ok(Ok(n)) => {
-                if n == 0 {
-                    if buf.is_empty() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "连接关闭",
-                        ));
-                    }
-                    break;
-                }
-                n
-            }
+            Ok(Ok(n)) => n,
         };
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -401,7 +392,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && crate::robot::route::is_managed(host) {
         // 按类分流：竞速域 TCP 竞速，会话域串发+游标。
-        return if crate::robot::host_class(host) == crate::robot::HostClass::Race {
+        return if crate::robot::route::is_content(host) {
             crate::robot::tcp_race_connect(host).await
         } else {
             crate::robot::serial_dial_skip(

@@ -88,6 +88,8 @@ async fn pull_whole_on(
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let path = path_of_url(url);
+    // 本次申请的编码：请求头与响应观察共用一份。
+    let accept = background_accept(host);
     // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
     let resp = retry_on_refused(
         || async {
@@ -96,7 +98,7 @@ async fn pull_whole_on(
                 .uri(url)
                 .header("accept", "*/*")
                 .header("user-agent", upstream::BROWSER_UA);
-            if let Some(enc) = background_accept(host) {
+            if let Some(enc) = accept.as_deref() {
                 b = b.header("accept-encoding", enc);
             }
             let req = b
@@ -116,7 +118,7 @@ async fn pull_whole_on(
     )
     .await?;
     let (parts, body) = resp.into_parts();
-    observe(host, background_accept(host).as_deref(), &parts.headers, log);
+    upstream::observe(host, accept.as_deref(), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -124,22 +126,12 @@ async fn pull_whole_on(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；后台无客户端头可交集，按浏览器全能力申请，响应由 observe 记表。
+/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；后台无客户端头可交集，按浏览器全能力申请，响应由 upstream::observe 记表。
 fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
-/// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
-fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
-    let got = headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok());
-    if crate::server::upstream::observe_encoding(host, sent, got) {
-        let text = got.unwrap_or("identity");
-        (log)(&format!("[压缩] {host} 实测 {text}, 已记入 settings.json"));
-    }
-}
-
+/// 剥 query（入参本就是 path，不含 host）；供本层分流用。
 fn path_of_url(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
@@ -199,12 +191,14 @@ async fn fetch_bytes(
     referer: Option<&str>,
     conds: &[(&'static str, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    // 本次申请的编码：初片请求与响应观察共用一份。
+    let accept = background_accept(host);
     // 初片请求：按压缩标记申请 + Range 首段；防盗链域（如 pximg）带上 Referer。
     let req2 = range_request(
         url,
         0,
         SEGMENT_BYTES - 1,
-        background_accept(host).as_deref(),
+        accept.as_deref(),
         referer,
         conds,
     )?;
@@ -215,9 +209,9 @@ async fn fetch_bytes(
     .await
     .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
-    observe(
+    upstream::observe(
         host,
-        background_accept(host).as_deref(),
+        accept.as_deref(),
         &parts.headers,
         log,
     );

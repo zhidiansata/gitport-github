@@ -123,13 +123,36 @@ fn wait_reply<T>(rx: Receiver<Result<T, String>>) -> Result<T, String> {
     rx.recv().map_err(|_| "缓存写线程已退出".to_string())?
 }
 
+/// 发命令给写线程并等回执：写接口共用的通道样板。
+fn send_cmd<T>(make: impl FnOnce(mpsc::SyncSender<Result<T, String>>) -> Cmd) -> Result<T, String> {
+    let tx = writer_tx()?;
+    let (dtx, drx) = mpsc::sync_channel(1);
+    tx.send(make(dtx))
+        .map_err(|_| "缓存写线程已退出".to_string())?;
+    wait_reply(drx)
+}
+
+/// 隔离损坏库并重建空库；失败已记日志，None = 缓存停用。
+fn recreate_db(root: &Path, db_path: &Path, log: &LogFn) -> Option<Connection> {
+    if let Err(qe) = quarantine(root) {
+        (log)(&format!("[缓存] 隔离损坏库失败({qe})"));
+        return None;
+    }
+    match open_configured(db_path, true) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            (log)(&format!("[缓存] 重建 cache.db 失败({e})，缓存停用"));
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 生命周期：启动 / 退出 / 损坏恢复
 // ---------------------------------------------------------------------------
 
-/// 启动缓存库：单实例锁 → 打开/校验/必要时重建 → 清旧版散文件产物 → 起写线程与读池。可重复调用（会先关闭旧实例，供测试隔离）。
+/// 启动缓存库：单实例锁 → 打开/校验/必要时重建 → 起写线程与读池。进程生命周期只调用一次（测试重复初始化在 init_test 里先 shutdown）。
 pub(crate) fn init(root: &Path, log: LogFn) {
-    shutdown();
     if let Err(e) = std::fs::create_dir_all(root) {
         (log)(&format!("[缓存] 缓存目录创建失败({e})，缓存停用"));
         return;
@@ -150,35 +173,20 @@ pub(crate) fn init(root: &Path, log: LogFn) {
         Ok(c) => c,
         Err(e) => {
             (log)(&format!("[缓存] cache.db 打开失败({e})，准备重建空库"));
-            if let Err(qe) = quarantine(root) {
-                (log)(&format!("[缓存] 隔离损坏库失败({qe})"));
+            let Some(c) = recreate_db(root, &db_path, &log) else {
                 return;
-            }
-            match open_configured(&db_path, true) {
-                Ok(c) => c,
-                Err(e2) => {
-                    (log)(&format!("[缓存] 重建 cache.db 失败({e2})，缓存停用"));
-                    return;
-                }
-            }
+            };
+            c
         }
     };
     if existed && !quick_ok(&conn) {
         (log)("[缓存] cache.db 完整性检查失败，准备重建空库");
         drop(conn);
-        if let Err(qe) = quarantine(root) {
-            (log)(&format!("[缓存] 隔离损坏库失败({qe})"));
+        let Some(c) = recreate_db(root, &db_path, &log) else {
             return;
-        }
-        match open_configured(&db_path, true) {
-            Ok(c) => conn = c,
-            Err(e2) => {
-                (log)(&format!("[缓存] 重建 cache.db 失败({e2})，缓存停用"));
-                return;
-            }
-        }
+        };
+        conn = c;
     }
-    cleanup_legacy(root, &log);
     let reader = match open_reader(&db_path) {
         Ok(c) => Arc::new(Mutex::new(c)),
         Err(e) => {
@@ -269,24 +277,7 @@ fn quarantine(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 旧版散文件缓存与 JSON 索引不迁移，首次启动整体清掉（不碰 tmp/、日志等其它运行态文件）。
-fn cleanup_legacy(root: &Path, log: &LogFn) {
-    let mut removed = false;
-    let idx = root.join("cache_index.json");
-    if idx.is_file() && std::fs::remove_file(&idx).is_ok() {
-        removed = true;
-    }
-    for d in ["assets", "keep"] {
-        let p = root.join(d);
-        if p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
-            removed = true;
-        }
-    }
-    if removed {
-        (log)("[缓存] 已清理旧版散文件缓存（不迁移）");
-    }
-}
-
+/// 旧版散文件缓存与 JSON 索引（assets/、keep/、cache_index.json）不读也不迁移，原样留在 .cache 里由用户自行处理。
 // ---------------------------------------------------------------------------
 // 读连接
 // ---------------------------------------------------------------------------
@@ -336,7 +327,8 @@ pub(crate) fn get(url: &str) -> Option<Row> {
             }),
             Err(_) => {
                 drop(conn);
-                delete(url);
+                // 坏头行清库：尽力而为，失败下轮命中再清。
+                let _ = delete(url);
                 None
             }
         },
@@ -352,45 +344,26 @@ pub(crate) fn store(
     headers_json: Vec<u8>,
     body: Vec<u8>,
 ) -> Result<(), String> {
-    let tx = writer_tx()?;
-    let (dtx, drx) = mpsc::sync_channel(1);
-    tx.send(Cmd::Store {
+    send_cmd(|done| Cmd::Store {
         url: url.to_string(),
         shelf,
         headers: headers_json,
         body,
-        done: dtx,
+        done,
     })
-    .map_err(|_| "缓存写线程已退出".to_string())?;
-    wait_reply(drx)
 }
 
-/// 删除一条（两张表同事务删）。
-pub(crate) fn delete(url: &str) {
-    if let Ok(tx) = writer_tx() {
-        let (dtx, drx) = mpsc::sync_channel(1);
-        if tx
-            .send(Cmd::Delete {
-                url: url.to_string(),
-                done: dtx,
-            })
-            .is_ok()
-        {
-            let _ = drx.recv();
-        }
-    }
+/// 删除一条（两张表同事务删）；失败返回 Err 交调用方记日志。
+pub(crate) fn delete(url: &str) -> Result<(), String> {
+    send_cmd(|done| Cmd::Delete {
+        url: url.to_string(),
+        done,
+    })
 }
 
 /// 清扫 keep 夹层中 created_at 早于 cutoff 的条目。
 pub(crate) fn sweep_keep(cutoff_ms: u64) -> Result<u64, String> {
-    let tx = writer_tx()?;
-    let (dtx, drx) = mpsc::sync_channel(1);
-    tx.send(Cmd::SweepKeep {
-        cutoff_ms,
-        done: dtx,
-    })
-    .map_err(|_| "缓存写线程已退出".to_string())?;
-    wait_reply(drx)
+    send_cmd(|done| Cmd::SweepKeep { cutoff_ms, done })
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@
 use crate::robot::route_store::IntentRow;
 use std::sync::{LazyLock, Mutex};
 
-/// 去向（表的三个键）。
+/// 去向（表的四个键）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Intent {
     /// 拦截：本地吞掉，回 204。
@@ -123,7 +123,7 @@ fn glob_match(pat: &str, text: &str) -> bool {
     i == p.len()
 }
 
-/// 查表：给域名和路径（可带查询串），返回命中的去向；三键都不中返回 None（直连）。
+/// 查表：给域名和路径（可带查询串），返回命中的去向；四键都不中返回 None（直连）。
 pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
     let h = host.to_ascii_lowercase();
     let mut clean = path.split('?').next().unwrap_or(path).to_ascii_lowercase();

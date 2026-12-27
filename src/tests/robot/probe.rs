@@ -29,8 +29,8 @@ fn probe_begin_guard_roundtrip() {
 }
 
 // 真实拨号：对全部 IP 串发建通道，验证延迟落盘与游标清空。
+#[cfg(feature = "manual-probes")]
 #[test]
-#[ignore = "真实网络：串发拨号全部节点 IP"]
 fn probe_serial_domains_real_network() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let log: LogFn = Arc::new(|m| println!("{m}"));

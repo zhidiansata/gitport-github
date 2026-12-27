@@ -187,8 +187,16 @@ async fn proxy_http(
         None => out,
     };
     // 路由名随响应返回，统一包一次诊断头。
-    let (mut resp, route) =
-        match switchboard::dispatch(&log, &req, &out_body, &host, &path, &info, &replay).await {
+    let ctx = switchboard::Ctx {
+        log: &log,
+        req: &req,
+        out: &out_body,
+        host: &host,
+        path: &path,
+        info: &info,
+        replay: &replay,
+    };
+    let (mut resp, route) = match switchboard::dispatch(&ctx).await {
             Ok(v) => v,
             Err(bail) => {
                 (log)(&format!(
@@ -287,7 +295,7 @@ async fn stream_passthrough(
             }
         }
         // 缓存腿开流失败必须全新拨号（body 无副本）。
-        match crate::robot::dial_upstream(host, log).await {
+        match crate::robot::build(host, log, true).await {
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {

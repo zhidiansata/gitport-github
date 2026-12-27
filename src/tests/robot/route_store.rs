@@ -143,7 +143,6 @@ fn build_node_normalizes_fields() {
         Some("  ECH.Example.com. "),
     ))
     .expect("合法节点应构造成功");
-    assert_eq!(node.raw, "1.1.1.1");
     assert_eq!(node.ip, "1.1.1.1");
     assert_eq!(node.hosts, vec!["githubassets.com", "api.github.com"]);
     assert_eq!(node.latency.load(Ordering::Relaxed), 42);

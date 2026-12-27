@@ -8,6 +8,7 @@ use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+use crate::util::lock;
 use winreg::RegKey;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -25,8 +26,6 @@ pub enum Encoding {
     Zstd,
     Gzip,
     Deflate,
-    /// 上游不提供压缩（裸奔）。
-    None,
     /// 未知：全发 br,zstd,gzip,deflate，拿到响应后观察记下。
     Any,
 }
@@ -45,7 +44,6 @@ impl Encoding {
             Encoding::Zstd => client_zstd.then(|| "zstd".to_string()),
             Encoding::Gzip => client_gzip.then(|| "gzip".to_string()),
             Encoding::Deflate => client_deflate.then(|| "deflate".to_string()),
-            Encoding::None => None,
             Encoding::Any => {
                 let mut got = Vec::new();
                 if client_br {
@@ -74,10 +72,8 @@ pub struct WorkerMirror {
     /// 不写 on 视为启用。
     #[serde(default = "on_by_default")]
     pub on: bool,
-    #[serde(default)]
     pub template: String,
     /// 探测失败：标红、不进镜像链，不删条目。
-    #[serde(default)]
     pub invalid: bool,
 }
 
@@ -535,7 +531,7 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
 
 /// 开关统一写法：存内存+落盘；落盘失败回滚内存（SAVE_LOCK 全程持锁，prev 即真前值）。
 fn save_with_rollback<T>(get: impl Fn() -> T, set: impl Fn(T), val: T) -> Result<(), String> {
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = lock(&SAVE_LOCK);
     let prev = get();
     set(val);
     if let Err(e) = save_locked() {
@@ -575,9 +571,6 @@ impl LastIpTable {
         LastIpTable(rows)
     }
 
-    fn marks(&self) -> &[(String, String)] {
-        &self.0
-    }
 }
 
 // 全新安装也铺满键位，落盘为空串而非空对象。
@@ -712,16 +705,19 @@ fn salvage_str_field(raw: &str, key: &str) -> Option<String> {
 
 /// 读 settings.json：新旧实例退出交接窗口可能短暂共享冲突，重试 5×200ms；NotFound 立即返回（全新安装路径）。
 fn read_settings_with_retry() -> std::io::Result<String> {
-    let mut last: Option<std::io::Error> = None;
-    for _ in 0..5 {
-        match std::fs::read_to_string(settings_path()) {
+    let mut attempt = 0;
+    loop {
+        let e = match std::fs::read_to_string(settings_path()) {
             Ok(s) => return Ok(s),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
-            Err(e) => last = Some(e),
+            Err(e) => e,
+        };
+        attempt += 1;
+        if attempt == 5 {
+            return Err(e);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("读取失败")))
 }
 
 pub fn load() {
@@ -797,7 +793,7 @@ fn save_logged() {
 }
 
 fn save() -> Result<(), String> {
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = lock(&SAVE_LOCK);
     save_locked()
 }
 
@@ -910,11 +906,6 @@ fn unescape_into(
     }
 }
 
-/// 值反转义：\\ \" \n \t \b 之外一律拒绝（同 git）。
-fn git_unescape(s: &str) -> Result<String, String> {
-    Ok(unescape_into(&mut s.chars(), false, None, "")?.0)
-}
-
 /// 引号段读取：读到未转义的 `"` 为止，内嵌转义就地解码（sub=true 为段头子节，只认 \\ \"）。
 fn read_quoted<'a>(s: &'a str, sub: bool, what: &str, body: &str) -> Result<(String, &'a str), String> {
     let mut it = s.chars();
@@ -1012,7 +1003,7 @@ fn git_parse_line(body: &str) -> Result<GitLine, String> {
                     i += 1;
                 }
                 let text: String = chars[..end.min(chars.len())].iter().collect();
-                git_unescape(text.trim_end())?
+                unescape_into(&mut text.trim_end().chars(), false, None, "")?.0
             }
         }
         None => String::new(), // 无等号布尔键读空值（proxy/sslCAInfo 不会如此）
@@ -1095,8 +1086,9 @@ fn git_apply(
                     if *value == v {
                         return false;
                     }
-                    *value = v.clone();
-                    entries[i].raw = format!("{indent}{key} = {}\n", git_escape_value(&v));
+                    let raw_val = git_escape_value(&v);
+                    *value = v;
+                    entries[i].raw = format!("{indent}{key} = {raw_val}\n");
                     return true;
                 }
             }
@@ -1282,15 +1274,19 @@ fn ensure_git_proxy() -> String {
     };
     let ours = git_proxy_url();
     let mut backups: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for key in GIT_PROXY_KEYS {
         let cur = git_get(&map, key).unwrap_or_default();
         backups.push(if cur == ours { String::new() } else { cur });
     }
-    if backups.iter().any(|b| !b.is_empty()) {
+    let had_backup = backups.iter().any(|b| !b.is_empty());
+    if had_backup {
         state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
-        let _ = git_edit_key(key, GitEdit::Set(ours.to_string()));
+        if let Err(e) = git_edit_key(key, GitEdit::Set(ours.to_string())) {
+            errors.push(format!("{key}: {e}"));
+        }
     }
     let ca = exe_dir().join("ca.crt");
     if ca.exists() {
@@ -1299,11 +1295,15 @@ fn ensure_git_proxy() -> String {
             // 用户自己的 CA 信任不动。
             let cur = git_get(&map, key).unwrap_or_default();
             if cur.is_empty() || cur == ca_str {
-                let _ = git_edit_key(key, GitEdit::Set(ca_str.clone()));
+                if let Err(e) = git_edit_key(key, GitEdit::Set(ca_str.clone())) {
+                    errors.push(format!("{key}: {e}"));
+                }
             }
         }
     }
-    let had_backup = backups.iter().any(|b| !b.is_empty());
+    if !errors.is_empty() {
+        return format!("git 代理写入失败: {}", errors.join("; "));
+    }
     if had_backup {
         "git 代理已接管(原配置已备份)".to_string()
     } else {
@@ -1365,7 +1365,7 @@ fn remove_git_proxy() -> String {
 }
 
 pub fn last_ips() -> Vec<(String, String)> {
-    state().last_ip.marks().to_vec()
+    state().last_ip.0.clone()
 }
 
 /// 记录驻留 IP 并同步落盘。
@@ -1384,7 +1384,6 @@ pub fn set_last_ips(marks: Vec<(String, String)>) {
 pub fn autostart_enabled() -> bool {
     autostart_state()
         .ok()
-        .filter(|v| !v.is_empty())
         .is_some_and(|v| autostart_exe_exists(&v))
 }
 
@@ -1513,16 +1512,15 @@ fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
     save_logged();
 }
 
-/// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用，None 只读不写）。
+/// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用；Any 无码不落盘）。
 const ENCODING_CODES: &[(Encoding, &str)] = &[
     (Encoding::Br, "br"),
     (Encoding::Zstd, "zstd"),
     (Encoding::Gzip, "gzip"),
     (Encoding::Deflate, "deflate"),
-    (Encoding::None, "none"),
 ];
 
-/// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate"/"none" 五态；查不到即"不知道"（Any）。
+/// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate" 四态；查不到（含旧档遗留 "none"）即"不知道"（Any）。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
     match state().encoding_table.get(&h).map(|s| s.as_str()) {
@@ -1537,7 +1535,7 @@ pub fn encoding_of(host: &str) -> Encoding {
 
 /// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
 fn record_encoding(host: &str, enc: Encoding) -> bool {
-    // None 只从旧 settings.json 读侧兼容（infer_encoding 恒不产出），写侧不记。
+    // Any 无对照码（"不知道"不落盘），写侧不记。
     let Some((_, value)) = ENCODING_CODES.iter().find(|(e, _)| *e == enc) else {
         return false;
     };

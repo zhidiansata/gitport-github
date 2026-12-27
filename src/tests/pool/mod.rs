@@ -352,14 +352,12 @@ fn grouped_routes_format_readable_and_content_classed() {
         vec!["9.9.9.9".to_string()],
         "分组格式应能装表"
     );
-    assert_eq!(
-        crate::robot::host_class("codeload.github.com"),
-        crate::robot::HostClass::Race,
+    assert!(
+        crate::robot::route::is_content("codeload.github.com"),
         "content 名单应落成竞速域"
     );
-    assert_eq!(
-        crate::robot::host_class("api.github.com"),
-        crate::robot::HostClass::Session,
+    assert!(
+        !crate::robot::route::is_content("api.github.com"),
         "未标注的落成会话域"
     );
 }

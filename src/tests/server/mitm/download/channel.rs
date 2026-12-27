@@ -43,6 +43,15 @@ fn resolve_location_shapes() {
         resolve_location("http://a.example:8080/x/f", "/img/a.png"),
         "http://a.example:8080/img/a.png"
     );
+    // 查询参数/锚点相对跳转：保留原路径，旧查询被替换。
+    assert_eq!(
+        resolve_location("https://a.example/x/f?old=1#frag", "?token=2"),
+        "https://a.example/x/f?token=2"
+    );
+    assert_eq!(
+        resolve_location("https://a.example/x/f?old=1#frag", "#top"),
+        "https://a.example/x/f?old=1#top"
+    );
 }
 
 /// Content-Disposition 解析：filename* 优先、普通 filename 兼容大小写/引号、路径分隔符消毒。

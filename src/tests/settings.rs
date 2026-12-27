@@ -154,7 +154,7 @@ fn last_ip_preserved_before_routes_load() {
     );
     assert!(v.close_to_tray && v.mitm && v.github_pac, "其他字段被连坐");
     // 对象形态顺序不保证，只验内容原样保留。
-    let mut marks = v.last_ip.marks().to_vec();
+    let mut marks = v.last_ip.0.to_vec();
     marks.sort();
     assert_eq!(
         marks,
@@ -168,7 +168,7 @@ fn last_ip_preserved_before_routes_load() {
     // 整段缺失 = 空表。
     let none = parse(r#"{"mitm":true}"#);
     assert!(none.mitm);
-    assert!(none.last_ip.marks().is_empty());
+    assert!(none.last_ip.0.is_empty());
 }
 
 /// 路由表装好之后：按路由表顺序规范化，缺位补空串，表外旧键丢弃。
@@ -179,7 +179,7 @@ fn last_ip_canonicalizes_once_routes_are_loaded() {
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
     let v = parse(r#"{"lastIp":{"core/all":"1.1.1.1","stale/key":"9.9.9.9"}}"#);
-    let marks = v.last_ip.marks().to_vec();
+    let marks = v.last_ip.0.to_vec();
     let expect = crate::robot::route::cursor_keys();
     assert_eq!(marks.len(), expect.len(), "应铺满路由键位");
     assert_eq!(marks[0].0, expect[0]);
@@ -230,13 +230,13 @@ fn save_emits_full_schema_in_canonical_order() {
         "落盘应按路由键序且保留值:\n{json}"
     );
     assert_eq!(
-        f.last_ip.marks().len(),
+        f.last_ip.0.len(),
         keys.len(),
         "落盘 schema 应覆盖全部路由键"
     );
     // 落盘 → 再读必须回同值（写读闭环）
     let back = parse(&json);
-    assert_eq!(back.last_ip.marks(), f.last_ip.marks());
+    assert_eq!(back.last_ip.0, f.last_ip.0);
     assert_eq!(back.win_rect, [1, 2, 3, 4]);
 }
 
@@ -254,7 +254,7 @@ fn single_bad_field_does_not_wipe_file() {
     assert_eq!(v.win_rect, [0; 4]);
     assert_eq!(
         v.last_ip
-            .marks()
+            .0
             .iter()
             .find(|(k, _)| k == "edge/io")
             .map(|(_, ip)| ip.as_str()),
@@ -587,7 +587,8 @@ fn encoding_table_states_and_unknown() {
     assert_eq!(super::encoding_of("b.example"), Encoding::Zstd);
     assert_eq!(super::encoding_of("c.example"), Encoding::Gzip);
     assert_eq!(super::encoding_of("d.example"), Encoding::Deflate);
-    assert_eq!(super::encoding_of("e.example"), Encoding::None);
+    // 旧档遗留 "none" 键：四态表查不到，按"不知道"（Any）处理。
+    assert_eq!(super::encoding_of("e.example"), Encoding::Any);
     // 坏值/未知字符串按"不知道"处理。
     super::set_encoding_for_test("f.example", "br;q=1");
     assert_eq!(super::encoding_of("f.example"), Encoding::Any);
@@ -615,7 +616,6 @@ fn encoding_accept_intersects_client_ability() {
         Encoding::Deflate.accept_value(true, true, true, true),
         Some("deflate".to_string())
     );
-    assert_eq!(Encoding::None.accept_value(true, true, true, true), None);
     // 未知全发 br,zstd,gzip,deflate，仅客户端支持的进交集。
     assert_eq!(
         Encoding::Any.accept_value(true, true, true, true),

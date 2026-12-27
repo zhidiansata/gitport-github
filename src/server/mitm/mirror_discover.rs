@@ -63,74 +63,64 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
     ));
     let probes = USAGE_TEMPLATES.iter().map(|tpl| async move {
         let url = fill_template((*tpl).to_string(), mirror, SAMPLE);
-        let mut verdict = String::new();
-        match hyper::Request::builder()
+        let req = match hyper::Request::builder()
             .method(http::Method::GET)
             .uri(&url)
             .header(http::header::USER_AGENT, MIRROR_UA)
             .body(upstream::empty_body())
         {
-            Err(e) => verdict = format!("请求构造失败: {e}"),
-            Ok(req) => {
-                match tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                    let host = req
-                        .uri()
-                        .host()
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    let tls = crate::robot::hands::dial_host(&host, b"http/1.1")
-                        .await
-                        .map_err(|e| format!("镜像拨号失败: {e}"))?;
-                    upstream::h1_send(tokio_util::either::Either::Right(tls), req).await
-                })
+            Ok(r) => r,
+            Err(e) => return (*tpl, format!("请求构造失败: {e}")),
+        };
+        // 超时覆盖拨号、响应头、正文读取整段；正文用同一份 identity 内容判定是否真拿到测试文件。
+        let probe = async {
+            let host = req.uri().host().unwrap_or_default().to_lowercase();
+            let tls = crate::robot::hands::dial_host(&host, b"http/1.1")
                 .await
-                {
-                    Err(_) => verdict = "响应头预算超时".to_string(),
-                    Ok(resp) => {
-                        let resp = match resp {
-                            Ok(r) => r,
-                            Err(e) => {
-                                verdict = format!("拉取失败: {e}");
-                                return (*tpl, verdict);
-                            }
-                        };
-                        let status = resp.status();
-                        let html = resp
-                            .headers()
-                            .get(http::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|t| t.contains("text/html"));
-                        if !matches!(status, http::StatusCode::OK | http::StatusCode::PARTIAL_CONTENT) {
-                            verdict = format!("状态 {status}");
-                        } else if html {
-                            verdict = "响应是 HTML(挑战/错误页)".to_string();
-                        } else {
-                            let mut body = resp.into_body();
-                            let mut n = 0usize;
-                            loop {
-                                match http_body_util::BodyExt::frame(&mut body).await {
-                                    Some(Ok(f)) => {
-                                        n += f.data_ref().map(|d| d.len()).unwrap_or(0);
-                                    }
-                                    Some(Err(e)) => {
-                                        verdict = format!("体流错误: {e}");
-                                        break;
-                                    }
-                                    None => break,
-                                }
-                                if n >= 16 {
-                                    break;
-                                }
-                            }
-                            if verdict.is_empty() && n < 16 {
-                                verdict = format!("数据只收到 {n}B");
-                            }
-                        }
+                .map_err(|e| format!("镜像拨号失败: {e}"))?;
+            let resp = upstream::h1_send(tokio_util::either::Either::Right(tls), req)
+                .await
+                .map_err(|e| format!("拉取失败: {e}"))?;
+            let status = resp.status();
+            let ct = resp
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(status, http::StatusCode::OK | http::StatusCode::PARTIAL_CONTENT) {
+                return Err(format!("状态 {status}"));
+            }
+            if ct.contains("text/html") {
+                return Err("响应是 HTML(挑战/错误页)".to_string());
+            }
+            if ct.contains("json") {
+                return Err(format!("响应是 JSON(错误页/接口返回): {ct}"));
+            }
+            let mut body = resp.into_body();
+            let mut n = 0usize;
+            loop {
+                match http_body_util::BodyExt::frame(&mut body).await {
+                    Some(Ok(f)) => {
+                        n += f.data_ref().map(|d| d.len()).unwrap_or(0);
                     }
+                    Some(Err(e)) => return Err(format!("体流错误: {e}")),
+                    None => break,
+                }
+                if n >= 16 {
+                    break;
                 }
             }
+            if n < 16 {
+                return Err(format!("数据只收到 {n}B"));
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(8), probe).await {
+            Err(_) => (*tpl, "响应预算超时".to_string()),
+            Ok(Ok(())) => (*tpl, String::new()),
+            Ok(Err(e)) => (*tpl, e),
         }
-        (*tpl, verdict)
     });
     let results = futures_util::future::join_all(probes).await;
     for (tpl, verdict) in &results {

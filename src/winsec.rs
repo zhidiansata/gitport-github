@@ -22,8 +22,9 @@ pub fn restrict_to_current_user(path: &str) -> Result<(), String> {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
             .map_err(|e| format!("打开进程令牌失败: {e}"))?;
-        let (user_sid, _sid_buf) = get_token_user_sid(token)?;
+        let sid_result = get_token_user_sid(token);
         let _ = CloseHandle(token);
+        let (user_sid, _sid_buf) = sid_result?;
 
         // 2) SYSTEM SID（S-1-5-18）：ConvertStringSidToSidW 分配，用完 LocalFree。
         let mut system_sid = PSID::default();
@@ -43,6 +44,7 @@ pub fn restrict_to_current_user(path: &str) -> Result<(), String> {
         let mut new_dacl: *mut ACL = std::ptr::null_mut();
         let ret = SetEntriesInAclW(Some(&entries), None, &mut new_dacl);
         if ret != ERROR_SUCCESS {
+            let _ = LocalFree(Some(HLOCAL(system_sid.0.cast())));
             return Err(format!("构建新 DACL 失败: {}", ret.0));
         }
 

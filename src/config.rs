@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicU16, Ordering};
 
 /// 默认端口（-port / -webui 可覆盖）。
-pub const DEFAULT_PORT: u16 = 7810;
-pub const WEBUI_PORT: u16 = 7811;
+const DEFAULT_PORT: u16 = 7810;
+const WEBUI_PORT: u16 = 7811;
 
 static PROXY_PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
 static UI_PORT: AtomicU16 = AtomicU16::new(WEBUI_PORT);

@@ -142,9 +142,9 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
     let _ = lock(conn_pool()).remove(&donor_id);
 }
 
-/// 一次性探针（手动跑真网）：每个边缘 IP 对每个内容域名建 h2 发 HEAD 看状态码；cargo test probe_content_edges -- --ignored --nocapture
+/// 一次性探针（手动跑真网）：每个边缘 IP 对每个内容域名建 h2 发 HEAD 看状态码；cargo test --features manual-probes probe_content_edges -- --nocapture
+#[cfg(feature = "manual-probes")]
 #[tokio::test]
-#[ignore]
 async fn probe_content_edges() {
     use crate::robot::hands::dial_one;
     use crate::server::upstream::empty_body;
@@ -221,9 +221,9 @@ async fn probe_content_edges() {
     }
 }
 
-/// 一次性探针（手动跑真网）：为 4 个无边域名实测候选 IP 与证书锚点；cargo test probe_new_hosts -- --ignored --nocapture
+/// 一次性探针（手动跑真网）：为 4 个无边域名实测候选 IP 与证书锚点；cargo test --features manual-probes probe_new_hosts -- --nocapture
+#[cfg(feature = "manual-probes")]
 #[tokio::test]
-#[ignore]
 async fn probe_new_hosts() {
     use crate::robot::hands::dial_one;
     use crate::server::upstream::empty_body;
@@ -297,9 +297,9 @@ async fn probe_new_hosts() {
     }
 }
 
-/// 一次性探针：同一连接（SNI=api.mcp）改发其它 :authority 看是否 421，决定池能否按 IP 复用不同 SNI 节点；cargo test probe_cross_sni_reuse -- --ignored --nocapture
+/// 一次性探针：同一连接（SNI=api.mcp）改发其它 :authority 看是否 421，决定池能否按 IP 复用不同 SNI 节点；cargo test --features manual-probes probe_cross_sni_reuse -- --nocapture
+#[cfg(feature = "manual-probes")]
 #[tokio::test]
-#[ignore]
 async fn probe_cross_sni_reuse() {
     use crate::robot::hands::dial_one;
     use crate::server::upstream::empty_body;
@@ -336,9 +336,9 @@ async fn probe_cross_sni_reuse() {
     }
 }
 
-/// 一次性探针：验证基线节点是否服务三个域名；cargo test probe_baseline_actions -- --ignored --nocapture
+/// 一次性探针：验证基线节点是否服务三个域名；cargo test --features manual-probes probe_baseline_actions -- --nocapture
+#[cfg(feature = "manual-probes")]
 #[tokio::test]
-#[ignore]
 async fn probe_baseline_actions() {
     use crate::robot::hands::dial_one;
     use crate::server::upstream::empty_body;

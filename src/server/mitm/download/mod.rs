@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use worker::{Branch, ProbeMsg, Source, host_of, probe_task, routed, source_order};
 
 use crate::server::mitm::mirror_discover::fill_template;
-use crate::util::LogFn;
+use crate::util::{lock, LogFn};
 
 const SLICE_COUNT: u64 = 32;
 // 整个探路阶段（拨号到分出分支）共用的时间预算。
@@ -49,6 +49,7 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     {
         return Err("已有下载任务进行中".to_string());
     }
+    let running = RunningGuard;
     let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
         .into_iter()
         .filter(|m| m.on && !m.invalid)
@@ -63,10 +64,7 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
         })
         .collect();
     // 直连来源：原地址的域名在路由表里才加（robot 才能拨）
-    if host_of(&url)
-        .and_then(|h| h.split(':').next().map(str::to_string))
-        .is_some_and(|h| routed(&h))
-    {
+    if host_of(&url).is_some_and(|h| routed(h.split(':').next().unwrap_or(&h))) {
         mirrors.push(("直连".to_string(), url.clone()));
     }
     if mirrors.is_empty() {
@@ -83,7 +81,10 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     if handoff && crate::settings::download_open_page() {
         crate::desktop::show_download_page_via_proxy();
     }
-    tokio::spawn(run(url, handoff, log, mirrors, cov));
+    tokio::spawn(async move {
+        let _running = running;
+        run(url, handoff, log, mirrors, cov).await;
+    });
     Ok(())
 }
 
@@ -94,7 +95,6 @@ async fn run(
     mirrors: Vec<(String, String)>,
     cov: Shared,
 ) {
-    let _running = RunningGuard;
     let save_dir = crate::settings::download_path();
     let sources: Vec<Arc<Source>> = mirrors
         .into_iter()
@@ -154,7 +154,7 @@ async fn run_inner(
         name
     };
     {
-        let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = lock(cov);
         g.open(total).map_err(|e| format!("覆盖表初始化: {e}"))?;
         g.write_at(0, &first[..head as usize])
             .map_err(|e| format!("首包落盘: {e}"))?;
@@ -209,7 +209,7 @@ async fn run_inner(
     loop {
         tick.tick().await;
         let (done, complete) = {
-            let g = cov.lock().unwrap_or_else(|e| e.into_inner());
+            let g = lock(cov);
             (g.done(), g.is_complete())
         };
         let now = Instant::now();
@@ -223,9 +223,7 @@ async fn run_inner(
         publish(cov, "下载中", speed, false, None, handoff);
 
         if complete {
-            let full = cov
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let full = lock(cov)
                 .finish(std::path::Path::new(&save_dir), &name)?;
             (log)(&format!("[收尾] 完成: {full} ({total}B)"));
             publish(cov, "完成", 0, true, None, handoff);
@@ -261,7 +259,7 @@ async fn run_inner(
                 committed = true;
                 cur = idx;
                 commit_at = Instant::now();
-                commit_done = cov.lock().unwrap_or_else(|e| e.into_inner()).done();
+                commit_done = lock(cov).done();
             }
         } else if committed {
             if done.saturating_sub(commit_done) >= FAILOVER_MIN {
@@ -280,7 +278,7 @@ async fn run_inner(
                     .await;
                     cur = idx;
                     commit_at = Instant::now();
-                    commit_done = cov.lock().unwrap_or_else(|e| e.into_inner()).done();
+                    commit_done = lock(cov).done();
                 }
             }
         }
@@ -372,8 +370,7 @@ async fn stream_to_end(
     handoff: bool,
     log: &LogFn,
 ) -> Result<(), String> {
-    cov.lock()
-        .unwrap_or_else(|e| e.into_inner())
+    lock(cov)
         .open(total.unwrap_or(0))
         .map_err(|e| format!("覆盖表初始化: {e}"))?;
     publish(cov, "下载中", 0, false, None, handoff);
@@ -390,7 +387,7 @@ async fn stream_to_end(
         }
         let _ = recv.flow_control().release_capacity(chunk.len());
         {
-            let mut g = cov.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = lock(cov);
             g.write_at(pos, &chunk)
                 .map_err(|e| format!("写盘: {e}"))?;
         }
@@ -403,9 +400,7 @@ async fn stream_to_end(
             return Err(format!("文件长度不符: 实际 {pos}, 期望 {t}"));
         }
     }
-    let full = cov
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let full = lock(cov)
         .finish(std::path::Path::new(save_dir), name)?;
     (log)(&format!("[收尾] 完成: {full} ({pos}B)"));
     publish(cov, "完成", 0, true, None, handoff);
@@ -438,11 +433,9 @@ async fn commit(
     let keep = match (&win, start_spans[idx]) {
         (Some(ctrl), Some(sp)) => {
             let orig_end = ctrl.cur_end.load(Ordering::Relaxed);
-            let cov_end = cov
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .covered_run_end(sp.start)
-                .min(orig_end);
+            let cov_end = sp.start
+                + lock(cov)
+                    .have_from(sp.start, orig_end);
             if cov_end < orig_end {
                 let new_end = if orig_end - cov_end > WINNER_KEEP {
                     cov_end + WINNER_KEEP
@@ -464,7 +457,7 @@ async fn commit(
     tried[idx] = true;
 
     // 从磁盘已落盘字节推缺口：扣掉胜出片保留段，其余均分 sliceCount 份
-    let gaps = cov.lock().unwrap_or_else(|e| e.into_inner()).gaps();
+    let gaps = lock(cov).gaps();
     let gaps = subtract_span(gaps, keep);
     let remain: u64 = gaps.iter().map(|s| s.end - s.start).sum();
     let spans = gaps_even_spans(gaps, SLICE_COUNT);
@@ -588,7 +581,7 @@ fn gaps_even_spans(gaps: Vec<Span>, x: u64) -> Vec<Span> {
 }
 
 fn publish(cov: &Shared, stage: &str, speed: u64, finished: bool, error: Option<&str>, handoff: bool) {
-    let g = cov.lock().unwrap_or_else(|e| e.into_inner());
+    let g = lock(cov);
     crate::webui::report_download_status(serde_json::json!({
         "done": g.done(),
         "total": g.total(),

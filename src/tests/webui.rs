@@ -18,6 +18,16 @@ fn local_host_and_origin_gate() {
 }
 
 #[test]
+fn local_origin_accepts_bare_host_on_port_80() {
+    assert!(local_origin_for("http://127.0.0.1", 80));
+    assert!(local_origin_for("http://localhost", 80));
+    assert!(local_origin_for("http://127.0.0.1:80", 80), "带显式 :80 也兼容");
+    assert!(local_origin_for("http://127.0.0.1/page", 80));
+    assert!(!local_origin_for("http://127.0.0.1", 7811), "非默认端口仍须带端口");
+    assert!(!local_origin_for("http://evil.com", 80));
+}
+
+#[test]
 fn hide_window_decision_only_for_browser_success_once() {
     let ok = serde_json::json!({"handoff": true, "finished": true, "stage": "完成"});
     assert!(should_hide_window(&ok, false, true), "浏览器转交成功完成且开关开应触发");

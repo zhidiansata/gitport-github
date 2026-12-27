@@ -194,15 +194,7 @@ fn ca_key_acl_only_current_user_and_system() {
         "私钥内容应完整写入"
     );
 
-    let script = format!(
-        "(Get-Acl -LiteralPath '{}').Access | ForEach-Object {{ $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}",
-        key.display()
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .expect("调用 powershell 读 ACL 失败");
-    let sids = String::from_utf8_lossy(&out.stdout);
+    let sids = read_dacl_sids(&key).join(" ");
     for bad in ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"] {
         assert!(
             !sids.contains(bad),
@@ -210,4 +202,54 @@ fn ca_key_acl_only_current_user_and_system() {
         );
     }
     assert!(sids.contains("S-1-5-18"), "应保留 SYSTEM: {sids}");
+}
+
+/// 直接读文件 DACL 的 ACE SID（不依赖 PowerShell 模块，测试环境免外部进程）。
+fn read_dacl_sids(path: &std::path::Path) -> Vec<String> {
+    use std::ffi::c_void;
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows::Win32::Security::{
+        GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let name = HSTRING::from(path.to_string_lossy().as_ref());
+        let ret = GetNamedSecurityInfoW(
+            &name,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        assert_eq!(ret, ERROR_SUCCESS, "读取安全描述符失败: {}", ret.0);
+        let mut out = Vec::new();
+        if !dacl.is_null() {
+            for i in 0..(*dacl).AceCount as u32 {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                GetAce(dacl, i, &mut ace).expect("读取 ACE 失败");
+                let a = ace as *const ACCESS_ALLOWED_ACE;
+                if (*a).Header.AceType != 0 {
+                    continue;
+                }
+                let mut s = PWSTR::null();
+                ConvertSidToStringSidW(
+                    PSID(&(*a).SidStart as *const u32 as *mut c_void),
+                    &mut s,
+                )
+                .expect("SID 转字符串失败");
+                out.push(s.to_string().expect("SID 文本非法"));
+                let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+            }
+        }
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        out
+    }
 }

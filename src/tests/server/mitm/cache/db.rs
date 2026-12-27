@@ -1,4 +1,4 @@
-//! 缓存库钉子：库持久化重开 / WAL 与增量 auto_vacuum / 并发入库不超删且两表一致 / 损坏库连同 WAL·SHM 一起隔离重建 / 分 shelf 容量隔离 / 坏条目自愈 / 旧版产物清理。
+//! 缓存库钉子：库持久化重开 / WAL 与增量 auto_vacuum / 并发入库不超删且两表一致 / 损坏库连同 WAL·SHM 一起隔离重建 / 分 shelf 容量隔离 / 坏条目自愈 / 旧版产物保留不动。
 
 use super::*;
 use super::super::store;
@@ -271,19 +271,26 @@ fn capacity_exact_boundary_does_not_evict() {
     cleanup(&dir);
 }
 
-/// 旧版产物清理：cache_index.json / assets / keep 被清掉；tmp 等其它运行态目录不碰。
+/// 旧版产物保留：cache_index.json / assets / keep 原样留在 .cache 里，不删不动；tmp 等其它运行态目录同样不碰。
 #[test]
-fn legacy_artifacts_removed_on_init() {
+fn legacy_artifacts_left_untouched_on_init() {
     let _guard = tmpdir::dir_guard();
     let dir = tmpdir::fresh_dir("gitport_db_", "legacy");
     std::fs::create_dir_all(dir.join("assets/githubassets")).unwrap();
     std::fs::create_dir_all(dir.join("keep")).unwrap();
     std::fs::create_dir_all(dir.join("tmp")).unwrap();
+    std::fs::write(dir.join("assets/githubassets/p.js"), b"old-asset").unwrap();
+    std::fs::write(dir.join("keep/index.html"), b"old-keep").unwrap();
     std::fs::write(dir.join("cache_index.json"), b"{}").unwrap();
     init_test(&dir);
-    assert!(!dir.join("assets").exists(), "旧散文件 assets 应清理");
-    assert!(!dir.join("keep").exists(), "旧散文件 keep 应清理");
-    assert!(!dir.join("cache_index.json").exists(), "旧 JSON 索引应清理");
-    assert!(dir.join("tmp").exists(), "tmp 等其它运行态目录不清理");
+    assert_eq!(std::fs::read(dir.join("cache_index.json")).unwrap(), b"{}", "旧 JSON 索引应原样保留");
+    assert_eq!(std::fs::read(dir.join("assets/githubassets/p.js")).unwrap(), b"old-asset", "旧散文件 assets 应原样保留");
+    assert_eq!(std::fs::read(dir.join("keep/index.html")).unwrap(), b"old-keep", "旧散文件 keep 应原样保留");
+    assert!(dir.join("tmp").exists(), "tmp 等其它运行态目录不动");
+    // 旧产物与新库并存时，新缓存照常写入、读出。
+    let url = "https://github.githubassets.com/assets/q.js";
+    let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"q");
+    let (hit, _) = store::take(url, true).expect("新旧并存时应命中新库");
+    assert_eq!(hit.body, &b"q"[..]);
     cleanup(&dir);
 }

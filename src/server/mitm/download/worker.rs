@@ -7,8 +7,8 @@ use super::channel::{
 use super::coverage::Span;
 use bytes::Bytes;
 use crate::server::upstream::parse_content_range;
-use crate::util::LogFn;
-use std::sync::atomic::Ordering;
+use crate::util::{lock, LogFn};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,18 +21,11 @@ pub struct MirrorConn {
     pub send: ::h2::client::SendRequest<bytes::Bytes>,
     /// 这条通道通向的地址；在它上面发请求一律用这个地址。
     pub url: String,
-    /// 是否直连通道（robot 建的，不进公共池）。
-    direct: bool,
     // 关闭信号：看护任务收到即丢掉连接，TCP 立刻断。两种通道都有。
     close: Arc<tokio::sync::Notify>,
 }
 
 impl MirrorConn {
-    /// 是否直连通道（robot 建的，不进公共池）。
-    pub fn is_direct(&self) -> bool {
-        self.direct
-    }
-
     /// 物理掐断这条连接：发关闭信号，看护任务立刻丢掉连接，不发 GOAWAY。
     pub fn close(&self) {
         self.close.notify_one();
@@ -61,13 +54,12 @@ pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
     let host = host_of(&url).ok_or_else(|| format!("URL 无 host: {url}"))?;
     let host_only = host.split(':').next().unwrap_or(&host).to_string();
     if routed(&host_only) {
-        let up = crate::robot::dial_detached(&host_only, log)
+        let up = crate::robot::build(&host_only, log, false)
             .await
             .map_err(|e| format!("直连建连({host_only}): {e}"))?;
         return Ok(MirrorConn {
             send: up.send.clone(),
             url,
-            direct: true,
             close: up.close.clone(),
         });
     }
@@ -90,7 +82,6 @@ pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
     Ok(MirrorConn {
         send,
         url,
-        direct: false,
         close,
     })
 }
@@ -105,6 +96,7 @@ pub struct Source {
     probe: Mutex<Option<::h2::SendStream<Bytes>>>,
     pub points: Arc<Mutex<Vec<(u64, u64)>>>,
     streams: Arc<Mutex<Vec<Arc<StreamCtrl>>>>,
+    closed: AtomicBool,
 }
 
 impl Source {
@@ -116,6 +108,7 @@ impl Source {
             probe: Mutex::new(None),
             points: Arc::new(Mutex::new(Vec::new())),
             streams: Arc::new(Mutex::new(Vec::new())),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -138,39 +131,43 @@ impl Source {
     }
 
     fn set_conn(&self, c: Option<MirrorConn>) {
-        *self.conn.write().unwrap_or_else(|e| e.into_inner()) = c;
+        let mut g = self.conn.write().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            if let Some(c) = c {
+                c.close();
+            }
+            return;
+        }
+        *g = c;
     }
 
-    /// 收尾：关掉本来源的通道。直连的不进池没人替它收尾，关的时候留一行日志；镜像也一并掐断。
+    /// 收尾：关掉本来源的通道（直连的不进池没人替它收尾，镜像也一并掐断），留一行日志。
     pub fn shutdown(&self, log: &LogFn) {
+        self.closed.store(true, Ordering::SeqCst);
         let cur = self.conn.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(c) = cur {
             c.close();
-            if c.is_direct() {
-                (log)(&format!("[下载器] {} 直连通道已关闭", self.label));
-            }
+            (log)(&format!("[下载器] {} 通道已关闭", self.label));
         }
     }
 
     /// 物理掐掉本来源的探路流；还没发出或已掐过就是空操作。
     pub fn cut_probe(&self) {
-        let send = self.probe.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let send = lock(&self.probe).take();
         if let Some(mut s) = send {
             s.send_reset(::h2::Reason::CANCEL);
         }
     }
 
     pub fn add_stream(&self, ctrl: Arc<StreamCtrl>) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock(&self.streams)
             .push(ctrl);
     }
 
     /// 物理掐掉本来源所有流（keep 那条不动）：立标记 + 对发送端 send_reset；
     /// 交回任务句柄，调用方等它们真正退出后再取缺口快照。
     pub fn kill_streams(&self, keep: Option<&Arc<StreamCtrl>>) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = lock(&self.streams);
         let mut stopped = Vec::new();
         let mut i = 0;
         while i < g.len() {
@@ -179,11 +176,11 @@ impl Source {
             } else {
                 let c = g.swap_remove(i);
                 c.alive.store(false, Ordering::Relaxed);
-                let send = c.send.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let send = lock(&c.send).take();
                 if let Some(mut s) = send {
                     s.send_reset(::h2::Reason::CANCEL);
                 }
-                let task = c.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let task = lock(&c.task).take();
                 if let Some(t) = task {
                     stopped.push(t);
                 }
@@ -251,6 +248,12 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
     }
     let mut conn = conn;
     let mut hops = 0usize;
+    // 比选结束后落选的探路静默收场；未结束才留日志。
+    let note = |s: String| {
+        if !tx.is_closed() {
+            (log)(&s);
+        }
+    };
     let (parts, mut recv) = loop {
         let opened = open_range(
             &conn,
@@ -258,15 +261,13 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
             0,
             PROBE_LEN - 1,
             Duration::from_secs(30),
-            Some(&s.probe),
+            &s.probe,
         )
         .await;
         let (parts, recv) = match opened {
             Ok(r) => r,
             Err(e) => {
-                if !tx.is_closed() {
-                    (log)(&format!("[探路] {} ❌ {e}", s.label));
-                }
+                note(format!("[探路] {} ❌ {e}", s.label));
                 return;
             }
         };
@@ -281,9 +282,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         // 跳转：先掐探路流、关掉当前通道，再按新地址的域名重拨（防跳转成环，最多 4 跳）
         let status = parts.status.as_u16();
         let Some(loc) = location(&parts) else {
-            if !tx.is_closed() {
-                (log)(&format!("[探路] {} ❌ status={status} 跳转缺 Location", s.label));
-            }
+            note(format!("[探路] {} ❌ status={status} 跳转缺 Location", s.label));
             s.cut_probe();
             return;
         };
@@ -332,9 +331,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         String::new()
     };
     if !bad.is_empty() {
-        if !tx.is_closed() {
-            (log)(&format!("[探路] {} ❌ {bad}", s.label));
-        }
+        note(format!("[探路] {} ❌ {bad}", s.label));
         return;
     }
     let total = if status == 206 {
@@ -360,27 +357,18 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
     let first = match tokio::time::timeout(Duration::from_secs(12), recv.data()).await {
         Ok(Some(Ok(b))) => b,
         Ok(Some(Err(e))) => {
-            if !tx.is_closed() {
-                (log)(&format!("[探路] {} ❌ status={status} 读首帧: {e}", s.label));
-            }
+            note(format!("[探路] {} ❌ status={status} 读首帧: {e}", s.label));
             return;
         }
         Ok(None) => {
-            if !tx.is_closed() {
-                (log)(&format!(
-                    "[探路] {} ❌ status={status} 没有数据帧流就结束了",
-                    s.label
-                ));
-            }
+            note(format!(
+                "[探路] {} ❌ status={status} 没有数据帧流就结束了",
+                s.label
+            ));
             return;
         }
         Err(_) => {
-            if !tx.is_closed() {
-                (log)(&format!(
-                    "[探路] {} ❌ status={status} 等首帧 12s 超时",
-                    s.label
-                ));
-            }
+            note(format!("[探路] {} ❌ status={status} 等首帧 12s 超时", s.label));
             return;
         }
     };
@@ -456,7 +444,7 @@ pub fn source_order(
         .zip(spans)
         .filter_map(|((i, s), sp)| {
             let sp = (*sp)?;
-            let pts = s.points.lock().unwrap_or_else(|e| e.into_inner());
+            let pts = lock(&s.points);
             ect(&pts, sp.end - sp.start, remain, now_ms).map(|e| (i, e))
         })
         .collect();

@@ -181,18 +181,21 @@ where
     Fut: std::future::Future<Output = Result<Cached, String>> + Send + 'static,
 {
     let url = format!("https://{host}{path}");
-    let rx = match begin(&url) {
-        Begin::Joined(rx) => rx,
-        Begin::Started(rx) => {
-            let fut = fetch(url.clone(), log.clone());
-            let u = url.clone();
-            tokio::spawn(async move {
-                let res = fut.await;
-                finish(&u, res);
-            });
-            rx
-        }
-    };
+    let (rx, first) = begin(&url);
+    if first {
+        let fut = fetch(url.clone(), log.clone());
+        let u = url.clone();
+        tokio::spawn(async move {
+            // fut 只有正常返回才会走到 finish；panic/取消时由守卫兜底摘牌并通知等待者。
+            let mut guard = PendingGuard {
+                url: u.clone(),
+                done: false,
+            };
+            let res = fut.await;
+            guard.done = true;
+            finish(&u, res);
+        });
+    }
     let res = match wait(rx).await {
         Some(res) => res,
         None => Err("拉取任务消失".to_string()),
@@ -362,11 +365,6 @@ pub(in crate::server::mitm) async fn store_home_response(
     hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected))
 }
 
-/// 删条目（管的随请求行过期处理）：两张表同事务删除，下一次请求未命中随请求存新。
-pub(crate) fn remove(url: &str) {
-    cache_db::delete(url);
-}
-
 // 资产行叫存：在途合并 + 独立任务拉取入库
 
 /// 资产行（githubassets）叫存：独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
@@ -448,30 +446,43 @@ type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;
 static PENDING: LazyLock<Mutex<HashMap<String, PendingTx>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 在途合并原子原语：同 URL 有任务 = Joined（订阅），没有 = Started（登记，调用方派任务）；单锁内查+登，杜绝并发双派。
-pub(crate) enum Begin {
-    Joined(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
-    Started(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
+struct PendingGuard {
+    url: String,
+    done: bool,
 }
 
-pub(crate) fn begin(url: &str) -> Begin {
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            finish(&self.url, Err("拉取任务异常退出".to_string()));
+        }
+    }
+}
+
+/// 在途合并原子原语：同 URL 有任务 = (订阅, false)；没有 = (登记新订阅, true，调用方派任务)；单锁内查+登，杜绝并发双派。
+pub(crate) fn begin(
+    url: &str,
+) -> (
+    tokio::sync::watch::Receiver<Option<Result<Cached, String>>>,
+    bool,
+) {
     let mut g = lock(&PENDING);
     if let Some(tx) = g.get(url) {
-        return Begin::Joined(tx.subscribe());
+        return (tx.subscribe(), false);
     }
     let (tx, rx) = tokio::sync::watch::channel(None);
     g.insert(url.to_string(), tx);
-    Begin::Started(rx)
+    (rx, true)
 }
 
-/// 任务收尾：发结果给全部订阅者并摘牌；任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
+/// 任务收尾：发结果给全部订阅者并摘牌；任务 panic/取消时由 PendingGuard 兜底调用，不会楔死订阅者。
 pub(crate) fn finish(url: &str, res: Result<Cached, String>) {
     if let Some(tx) = lock(&PENDING).remove(url) {
         let _ = tx.send(Some(res));
     }
 }
 
-/// 等待在途结果；返回 None = 在途任务消失（panic/摘牌），按失败处理。
+/// 等待在途结果；返回 None = 订阅通道关闭，按失败处理。
 pub(crate) async fn wait(
     mut rx: tokio::sync::watch::Receiver<Option<Result<Cached, String>>>,
 ) -> Option<Result<Cached, String>> {

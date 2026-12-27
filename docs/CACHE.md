@@ -51,7 +51,7 @@
   - `meta(url PRIMARY KEY, shelf, size, created_at, accessed_at)` + 索引 `idx_meta_shelf_acc(shelf, accessed_at)`：`size = headers 长度 + body 长度`，用于各 shelf 逻辑容量统计。
 - **并发模型**：读走读连接池（最多 4 条连接，`query_only=ON`；池锁只借还连接，查询在锁外并发执行）；写、删、清扫、TOUCH 批量刷新全部进同一个写线程串行执行，入库与淘汰同事务。命中先在 SELECT 前记入内存 TOUCH，写线程在最后一次命中安静 500ms 后（入库事务内则顺带）批量 `UPDATE meta SET accessed_at`；进程强杀已提交事务不丢（WAL 恢复），掉电可能丢最近提交，缓存可重下故可接受。
 - **容量是逻辑数据量**：15MiB / 1.5MiB / 100KiB 限制的是各 shelf 的 `SUM(meta.size)`，不是 `cache.db` 实际文件大小（页结构、索引、空闲页和 WAL 文件另计）；`keep` 不设容量、仅 7 天过期。
-- **损坏恢复**：打开失败或 `quick_check` 不过时，停写线程/弃读连接后把 `cache.db`、`cache.db-wal`、`cache.db-shm` 一起改名为 `cache.db.bad-<ts>*` 隔离，再重建空库；旧版散文件（`assets/`、`keep/`、`cache_index.json`）不迁移，首次启动整体清掉。
+- **损坏恢复**：打开失败或 `quick_check` 不过时，停写线程/弃读连接后把 `cache.db`、`cache.db-wal`、`cache.db-shm` 一起改名为 `cache.db.bad-<ts>*` 隔离，再重建空库；旧版散文件（`assets/`、`keep/`、`cache_index.json`）不读也不迁移，原样留在原处，删不删由用户自己决定。
 - **键**：完整 URL 字符串（含查询串）；首页键就是 `https://github.com/`。状态码恒 200 才入库（不落盘）。
 - **单实例**：`.cache/cache.db.lock` 文件锁防止两个进程同时写同一个库。
 
@@ -61,8 +61,7 @@
 
 | 日志 | 含义 | 健康判读 |
 | --- | --- | --- |
-| `[缓存] cache.db 就绪（githubassets 15MiB / viewscreen 1.5MiB / github 100KiB，逻辑容量）` | 启动时缓存库初始化完成（单实例锁、校验、清理旧版产物、起写线程） | 启动一条，正常 |
-| `[缓存] 已清理旧版散文件缓存（不迁移）` | 首次升级时清掉旧 `assets/`、`keep/`、`cache_index.json` | 升级后只会出现一次 |
+| `[缓存] cache.db 就绪（githubassets 15MiB / viewscreen 1.5MiB / github 100KiB，逻辑容量）` | 启动时缓存库初始化完成（单实例锁、校验、起写线程） | 启动一条，正常 |
 | `[缓存] 淘汰 shelf=... 前=..B 目标≤..B 删除=..个/..B 后=..B` | 某 shelf 逻辑容量超上限，同事务按最久未用淘汰到留 1/8 余量 | 发版日拉一波新资产时偶发，正常 |
 | `[缓存] cache.db 完整性检查失败，准备重建空库` | 库损坏，`cache.db`/`-wal`/`-shm` 一起改名隔离后重建 | 非正常掉电/磁盘错误时出现，旧缓存丢弃可重下 |
 | `[缓存] cache.db 被占用或无法加锁` | 另一个实例正持有 `.cache/cache.db.lock` | 多开实例时出现，本实例缓存停用 |

@@ -1,6 +1,6 @@
 //! 解析：ech() 要 ECH 钥匙（系统 DNS 与 DoH 共用底层查询），system() 单独系统 DNS。
 
-use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
+use crate::config::TCP_CONNECT_TIMEOUT_MS;
 use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -69,7 +69,7 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || o[0] == 0 // 0.0.0.0/8
                 || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-                || (o[0] & 0xf0) == 224 // 224.0.0.0/4 组播
+                || v4.is_multicast()
                 || (o[0] & 0xf0) == 240 // 240.0.0.0/4 保留
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
                 || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 任播
@@ -84,7 +84,7 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
                 || v6.is_unspecified()
                 || s[0] & 0xffc0 == 0xfe80 // fe80::/10 链路本地
                 || s[0] & 0xfe00 == 0xfc00 // fc00::/7 ULA
-                || s[0] & 0xff00 == 0xff00 // ff00::/8 组播
+                || v6.is_multicast()
             {
                 return true;
             }
@@ -133,7 +133,7 @@ async fn doh_json_query(
     .map_err(|_| format!("DoH {ip} 连接超时"))?
     .map_err(|e| format!("DoH {ip} 连接失败: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
+    let tls = tls_handshake(ssl, tcp, "")
         .await
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
     // ALPN 已声明 h2 且服务端选 h2：按 h2 拆信，与全仓上游栈一致。

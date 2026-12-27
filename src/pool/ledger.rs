@@ -128,25 +128,15 @@ where
         let mut conn = Box::pin(conn);
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.tick().await; // interval 首拍立即完成，吞掉
-        let why: &str = 'keep: loop {
-            enum Step {
-                ConnEnd,
-                Close,
-                Sweep,
-            }
-            let step = tokio::select! {
-                _ = &mut conn => Step::ConnEnd,
-                _ = close.notified() => Step::Close,
-                _ = tick.tick() => Step::Sweep,
-            };
-            match step {
-                Step::ConnEnd => break 'keep "对端关闭",
-                Step::Close => break 'keep "主动关闭",
-                Step::Sweep => {
+        let why: &str = loop {
+            tokio::select! {
+                _ = &mut conn => break "对端关闭",
+                _ = close.notified() => break "主动关闭",
+                _ = tick.tick() => {
                     // 闲置 20s 即焚（在途非零不算闲置）。
                     let (idle, inflight) = conn_probe_state(id);
                     if inflight == 0 && idle >= crate::config::CONN_IDLE_RETIRE_SECS {
-                        break 'keep "闲置用毕丢弃";
+                        break "闲置用毕丢弃";
                     }
                 }
             }

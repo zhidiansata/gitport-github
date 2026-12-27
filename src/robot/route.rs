@@ -25,8 +25,6 @@ pub struct IpSpec {
 /// 运行时节点：单个具体 IP。
 #[derive(Debug)]
 pub struct IpNode {
-    /// 原始 ip 表达式，落盘回写用。
-    pub raw: String,
     pub ip: String,
     /// 服务的路由键。
     pub hosts: Vec<String>,
@@ -39,7 +37,6 @@ pub struct IpNode {
 impl Clone for IpNode {
     fn clone(&self) -> Self {
         Self {
-            raw: self.raw.clone(),
             ip: self.ip.clone(),
             hosts: self.hosts.clone(),
             latency: AtomicU64::new(self.latency.load(Ordering::Relaxed)),
@@ -316,11 +313,15 @@ impl std::ops::Deref for Hit {
     }
 }
 
+/// 在一份拓扑快照里找命中的行；转小写后逐行匹配，括号排除已把子域分干净，一个 host 至多命中一行，取首个即可（行数少，不值得再垫缓存层）。
+fn find_row(topo: &Topology, host: &str) -> Option<usize> {
+    let lower = host.to_ascii_lowercase();
+    topo.rows.iter().position(|r| r.hits(&lower))
+}
+
 pub fn route_for(host: &str) -> Option<Hit> {
     let topo = lock(&TABLE).as_ref()?.clone();
-    // 转小写；括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。行数少（几十行、两次串比较），不值得再垫缓存层。
-    let lower = host.to_ascii_lowercase();
-    let idx = topo.rows.iter().position(|r| r.hits(&lower))?;
+    let idx = find_row(&topo, host)?;
     Some(Hit { topo, idx })
 }
 
@@ -344,7 +345,7 @@ fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
 /// 查询管线：host → 邻接节点展开 IP → 去重；None = 不在表，Some(空) = 表坏。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
-    let row_idx = route_for(host)?.idx;
+    let row_idx = find_row(&topo, host)?;
     let key = &topo.rows[row_idx].key;
     let nodes = topo
         .host_index
