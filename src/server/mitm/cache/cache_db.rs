@@ -1,6 +1,7 @@
 //! 单文件 SQLite 缓存库（cache.db）：正文/响应头存 blob 表，URL/夹层/大小/时间戳存 meta 表（分表避免刷新时间戳时重写大 BLOB）。
 //! 并发模型：读走单条只读连接（WAL 下读不阻塞写，锁内串行），所有写、容量淘汰和时间戳批量刷新都进同一个写线程串行执行。
 //! 入库与淘汰在同一事务内完成，容量按 shelf 用 SUM(meta.size) 现算，不再有散文件、JSON 索引和内存台账。
+//! 表结构 WITHOUT ROWID（url 单份存储，读写少一跳 B-tree）+ 8192 页（大 blob 页开销减半），页大小在 open_configured 建 WAL 前声明。
 
 use crate::util::{lock, LogFn};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -23,13 +24,13 @@ CREATE TABLE IF NOT EXISTS blob (
     url     TEXT PRIMARY KEY,
     headers BLOB NOT NULL,
     body    BLOB NOT NULL
-);
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta (
     url   TEXT PRIMARY KEY,
     shelf TEXT NOT NULL,
     size  INTEGER NOT NULL,
     ts    INTEGER NOT NULL
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_meta_shelf_ts ON meta(shelf, ts);
 PRAGMA user_version = 1;
 ";
@@ -223,6 +224,9 @@ fn acquire_lock(path: &Path) -> std::io::Result<std::fs::File> {
 fn open_configured(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| e.to_string())?;
+    // 页大小只对空库生效，且 WAL 开启后拒改——必须在建 WAL 前声明；旧库由使用方删除重建。
+    conn.execute_batch("PRAGMA page_size = 8192;")
         .map_err(|e| e.to_string())?;
     let _mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))

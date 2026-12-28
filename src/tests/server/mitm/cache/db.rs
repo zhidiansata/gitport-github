@@ -56,7 +56,7 @@ fn persists_across_reinit() {
     cleanup(&dir);
 }
 
-/// 新库：WAL 模式，不再设置 INCREMENTAL auto_vacuum。
+/// 新库：WAL 模式 + 8192 页，不再设置 INCREMENTAL auto_vacuum。
 #[test]
 fn schema_uses_wal_without_incremental_autovacuum() {
     let (dir, _g) = own("schema");
@@ -65,6 +65,17 @@ fn schema_uses_wal_without_incremental_autovacuum() {
     assert_ne!(av, 2, "不应再启用 INCREMENTAL auto_vacuum");
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
     assert_eq!(mode.to_ascii_lowercase(), "wal", "日志模式应为 WAL");
+    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    assert_eq!(page, 8192, "新库页大小应为 8192");
+    // WITHOUT ROWID 钉子：blob 表不存在 rowid 列，prepare 即报错；仍是 rowid 表则此处不报。
+    let err = conn
+        .prepare("SELECT rowid FROM blob LIMIT 0")
+        .err()
+        .expect("WITHOUT ROWID 表不应有 rowid 列");
+    assert!(
+        err.to_string().contains("no such column"),
+        "应报 rowid 列不存在: {err}"
+    );
     drop(conn);
     cleanup(&dir);
 }
