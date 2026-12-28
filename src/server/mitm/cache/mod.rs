@@ -96,156 +96,21 @@ pub(in crate::server::mitm) async fn get(
     let switchboard::Ctx { log, req, host, path, .. } = *ctx;
     let kind = store::kind(host, path)?;
     let url = format!("https://{host}{path}");
-    // 读取优先查数据库；只有读到才算命中，命中后先把缓存响应交回浏览器。
+    // 读取优先查数据库；只有读到才算命中，命中后先把缓存响应交回浏览器并登记时间戳任务。
     if let Some(row) = cache_db::get(&url) {
-        let ts = row.ts;
         let cached = Cached {
             status: 200,
             hdrs: row.headers,
             body: Bytes::from(row.body),
         };
         let resp = response_from_strings(cached.status, &cached.hdrs, cached.body);
-        if matches!(&kind, store::Kind::Home) {
-            // 首页命中不登记时间戳更新任务；交旧响应后在后台核对条目时间并按需更新。
-            spawn_home_recheck(ctx, url, ts);
-        } else {
-            mark_touch(&url);
-        }
+        mark_touch(&url);
         return Some(Ok((resp, "store")));
     }
     Some(match kind {
-        store::Kind::Home => serve_home(ctx, &url, host, log).await,
         store::Kind::Whole => serve_whole(log, host, path).await,
         store::Kind::Assets => serve_assets(log, req, host, path).await,
     })
-}
-
-// 首页随请求行：直连腿（direct_full）拉取 → 收成一份响应数据 → 交 store.rs 一份、浏览器一份
-
-/// 首页缓存命中后后台核对条目时间：过期才用本次请求头重拉首页并入库，失败只记日志。
-fn spawn_home_recheck(ctx: &switchboard::Ctx<'_>, url: String, ts: u64) {
-    let log = ctx.log.clone();
-    let host = ctx.host.to_string();
-    let method = ctx.out.method().clone();
-    let uri = ctx.out.uri().clone();
-    let headers = ctx.out.headers().clone();
-    let replay = ctx.replay.clone();
-    let info = ctx.info.clone();
-    tokio::spawn(async move {
-        if !store::is_expired(ts, crate::util::now_ms()) {
-            return;
-        }
-        (log)("[缓存] 首页快照过期, 后台更新中");
-        let mut out = match hyper::Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(crate::server::upstream::empty_body())
-        {
-            Ok(r) => r,
-            Err(e) => {
-                (log)(&format!("[缓存] 首页后台更新请求构造失败({e})"));
-                return;
-            }
-        };
-        *out.headers_mut() = headers;
-        let resp = match switchboard::get_direct(&log, &out, &host, &info, &replay).await {
-            Ok(r) => r,
-            Err(e) => {
-                (log)(&format!("[缓存] 首页后台更新失败({e})"));
-                return;
-            }
-        };
-        let (parts, body) = resp.into_parts();
-        let collected = match super::fetch::collect_stall_bounded(
-            body,
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                (log)(&format!("[缓存] 首页后台收体失败({e})"));
-                return;
-            }
-        };
-        let status = parts.status.as_u16();
-        if status != 200 {
-            (log)(&format!("[缓存] 首页后台更新放弃(状态 {status})"));
-            return;
-        }
-        let hdrs = header_pairs(&parts.headers);
-        match store::put(&url, &host, status, &hdrs, &collected) {
-            Ok(true) => (log)("[缓存] 首页快照后台更新完成"),
-            Ok(false) => (log)("[缓存] 首页后台更新未入库(非缓存域)"),
-            Err(e) => (log)(&format!("[缓存] 首页后台更新未落盘({e})")),
-        }
-    });
-}
-
-async fn serve_home(
-    ctx: &switchboard::Ctx<'_>,
-    url: &str,
-    host: &str,
-    log: &LogFn,
-) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    let (rx, first) = begin(url);
-    if !first {
-        return match wait(rx).await {
-            Some(Ok(c)) => Ok((
-                response_from_strings(c.status, &c.hdrs, c.body),
-                "direct",
-            )),
-            Some(Err(e)) => {
-                (log)(&format!("[缓存] {host} 首页等待拉取失败({e})"));
-                Err(super::plain_502())
-            }
-            None => Err(super::plain_502()),
-        };
-    }
-    let mut guard = PendingGuard {
-        url: url.to_string(),
-        done: false,
-    };
-    let resp = match switchboard::direct_full(ctx).await {
-        Ok(r) => r,
-        Err(bail) => {
-            guard.done = true;
-            finish(url, Err("直连失败".to_string()));
-            return Err(bail);
-        }
-    };
-    let (parts, body) = resp.into_parts();
-    let collected = match super::fetch::collect_stall_bounded(
-        body,
-        std::time::Duration::from_secs(30),
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            (log)(&format!("[缓存] 首页收体失败({e})"));
-            guard.done = true;
-            finish(url, Err(e));
-            return Err(super::plain_502());
-        }
-    };
-    let cached = Cached {
-        status: parts.status.as_u16(),
-        hdrs: header_pairs(&parts.headers),
-        body: collected,
-    };
-    // 拉到了拆成两份：同一份数据分别交给 store.rs（入库资格由 store 判）与浏览器响应。
-    if cached.status == 200 {
-        if let Err(e) = store::put(url, host, cached.status, &cached.hdrs, &cached.body) {
-            (log)(&format!("[缓存] 首页不落盘({e})"));
-        }
-    }
-    guard.done = true;
-    finish(url, Ok(cached.clone()));
-    Ok((
-        response_from_strings(cached.status, &cached.hdrs, cached.body),
-        "direct",
-    ))
 }
 
 // 资产行叫存：在途合并 + 独立任务拉取入库
@@ -347,17 +212,6 @@ where
 }
 
 // 响应构造
-
-/// HeaderMap → `[[名, 值]]` 全量快照（保留 Set-Cookie 等全部响应头，供浏览器原样回放；写缓存时由 store.rs 自己剔除 Set-Cookie）。
-fn header_pairs(map: &hyper::HeaderMap) -> Vec<Vec<String>> {
-    map.iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| vec![k.as_str().to_string(), s.to_string()])
-        })
-        .collect()
-}
 
 /// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过；同名头用 append 保留多值）；缓存层唯一响应构造器。
 pub(crate) fn response_from_strings(

@@ -35,11 +35,10 @@ CREATE INDEX IF NOT EXISTS idx_meta_shelf_ts ON meta(shelf, ts);
 PRAGMA user_version = 1;
 ";
 
-/// 读到的缓存行：响应头对 + 正文 + meta 时间戳（毫秒）。
+/// 读到的缓存行：响应头对 + 正文。
 pub(crate) struct Row {
     pub headers: Vec<Vec<String>>,
     pub body: Vec<u8>,
-    pub ts: u64,
 }
 
 /// 命中任务表从空变非空时唤醒写线程（任务表本体在 mod.rs）。
@@ -301,33 +300,24 @@ fn open_reader(db_path: &Path) -> Result<Connection, String> {
 // 对外读 / 写接口
 // ---------------------------------------------------------------------------
 
-/// 读一条缓存：JOIN 查询 blob+meta；响应头损坏按未命中处理（不删行）；任何错误都按 miss（None）。
+/// 读一条缓存：直查 blob 单表（meta 只管容量/时间戳账目，读取用不到）；响应头损坏按未命中处理（不删行）；任何错误都按 miss（None）。
 pub(crate) fn get(url: &str) -> Option<Row> {
     let reader = { lock(&RUNTIME).as_ref().map(|r| r.reader.clone())? };
     let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
     let res = (|| -> rusqlite::Result<_> {
         let mut st = conn.prepare_cached(
-            "SELECT b.headers, b.body, m.ts \
-             FROM meta m JOIN blob b ON b.url = m.url WHERE m.url = ?1",
+            "SELECT headers, body FROM blob WHERE url = ?1",
         )?;
         st.query_row(params![url], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
         })
         .optional()
     })();
     match res {
-        Ok(Some((hbytes, body, ts))) => {
+        Ok(Some((hbytes, body))) => {
             serde_json::from_slice::<Vec<Vec<String>>>(&hbytes)
                 .ok()
-                .map(|headers| Row {
-                    headers,
-                    body,
-                    ts: ts.max(0) as u64,
-                })
+                .map(|headers| Row { headers, body })
         }
         Ok(None) => None,
         Err(_) => None,

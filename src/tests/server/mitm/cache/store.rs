@@ -1,4 +1,4 @@
-//! 库存层钉子：roundtrip 与收录门 / 夹层分流 / LRU 淘汰保新 / 在途合并 / 命中刷新统一时间戳 / TTL；每个用例独立临时缓存库，全局状态用例共用一把锁串行。
+//! 库存层钉子：roundtrip 与收录门 / 夹层分流 / LRU 淘汰保新 / 在途合并 / 命中刷新统一时间戳；每个用例独立临时缓存库，全局状态用例共用一把锁串行。
 
 use super::*;
 use super::super::{begin, finish, mark_touch, serve_via, wait, Cached, PENDING};
@@ -11,7 +11,7 @@ use std::sync::MutexGuard;
 /// 直接把库里的行包装成响应快照，供存储层钉子使用（命中登记时间戳由 mod.rs 负责，这里按需显式调 mark_touch）。
 fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
     let row = cache_db::get(url)?;
-    let ts = row.ts;
+    let ts = cache_db::test_support::test_ts(url).unwrap_or(0);
     Some((
         Cached {
             status: 200,
@@ -93,21 +93,20 @@ fn viewscreen_is_treated_as_assets() {
     cleanup(&dir);
 }
 
-/// 夹层分流：assets/ 大夹下三域名子夹，worker 路径从首页 keep 里拆出来，其余 github.com 路径仍是首页。
+/// 夹层分流：assets/ 大夹下三域名子夹；首页壳（/、/dashboard 等）与表外域一律 None 不入库。
 #[test]
 fn shelf_split_by_host_and_path() {
-    assert_eq!(shelf_of("github.githubassets.com", "/assets/x.js"), "assets/githubassets");
-    assert_eq!(shelf_of("viewscreen.githubusercontent.com", "/static/a.js"), "assets/viewscreen");
-    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js"), "assets/github");
-    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js?v=1"), "assets/github");
-    assert_eq!(shelf_of("github.com", "/"), "keep");
-    assert_eq!(shelf_of("github.com", "/features"), "keep");
-    assert_eq!(shelf_of("github.githubassets.com", "/assets/app.js"), "assets/githubassets");
-    assert_eq!(shelf_of("github.githubassets.com", "/assets/mona.gif"), "assets/githubassets");
-    assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), "keep");
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/x.js"), Some("assets/githubassets"));
+    assert_eq!(shelf_of("viewscreen.githubusercontent.com", "/static/a.js"), Some("assets/viewscreen"));
+    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js"), Some("assets/github"));
+    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js?v=1"), Some("assets/github"));
+    assert_eq!(shelf_of("github.com", "/"), None, "首页壳不再入库");
+    assert_eq!(shelf_of("github.com", "/dashboard"), None, "换址后的首页同样不入库");
+    assert_eq!(shelf_of("github.com", "/features"), None);
+    assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), None);
 }
 
-/// 容量配置集中表：三个独立 shelf 上限（githubassets 15MiB / viewscreen 1.5MiB / github 100KiB），keep 不在容量表。
+/// 容量配置集中表：三个独立 shelf 上限（githubassets 15MiB / viewscreen 1.5MiB / github 100KiB）。
 #[test]
 fn shelf_caps_are_centralized() {
     assert_eq!(SHELVES.len(), 3);
@@ -115,7 +114,6 @@ fn shelf_caps_are_centralized() {
     assert!(SHELVES.contains(&("assets/githubassets", 15 * 1024 * 1024)));
     assert!(SHELVES.contains(&("assets/viewscreen", 1536 * 1024)));
     assert!(SHELVES.contains(&("assets/github", 100 * 1024)));
-    assert!(!SHELVES.iter().any(|(s, _)| *s == "keep"));
 }
 
 /// 图片不再入库：即使直接调 put，githubassets 的 gif 也被资产类型门拒收。
@@ -129,7 +127,7 @@ fn githubassets_gif_rejected_by_asset_gate() {
     cleanup(&dir);
 }
 
-/// 主站 worker 按资产待遇：js 过类型门入库可命中，text/html 被类型门拒收；非 worker 的 github.com 路径（首页）不过门。
+/// 主站 worker 按资产待遇：js 过类型门入库可命中，text/html 被类型门拒收。
 #[test]
 fn worker_is_treated_as_assets() {
     let (dir, _g) = own_dir("worker");
@@ -144,8 +142,6 @@ fn worker_is_treated_as_assets() {
 
     let kind_assets = super::kind("github.com", "/assets-cdn/worker/chunk.js");
     assert!(matches!(kind_assets, Some(super::Kind::Assets)), "worker 行必须走 Assets 分片拉法");
-    let kind_home = super::kind("github.com", "/");
-    assert!(matches!(kind_home, Some(super::Kind::Home)), "首页仍走 Home 随请求行");
     cleanup(&dir);
 }
 
@@ -214,49 +210,6 @@ fn hit_marks_touch_and_batch_flush_uses_same_latest_timestamp() {
     cleanup(&dir);
 }
 
-/// 首页覆盖入库刷新 ts（后台更新后重新计时）；资产覆盖入库同样刷新 ts。
-#[test]
-fn keep_upsert_refreshes_ts() {
-    let (dir, _g) = own_dir("keep-refresh");
-    let url = "https://github.com/";
-    let _ = put(url, "github.com", 200, &html_hdrs(), b"<html>old</html>");
-    let old = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
-    cache_db::test_support::test_set_ts(url, old);
-    let _ = put(url, "github.com", 200, &html_hdrs(), b"<html>new</html>");
-    let ts = cache_db::test_support::test_ts(url).unwrap();
-    assert!(ts > old, "首页重新入库应刷新 meta.ts: old={old} now={ts}");
-    assert!(!is_expired(ts, crate::util::now_ms()), "刷新后不应仍被判定过期");
-    let (hit, _) = take(url, true).expect("更新后应命中");
-    assert_eq!(hit.body, &b"<html>new</html>"[..]);
-    cleanup(&dir);
-}
-
-/// 过期判定钉子：首页 7 天；时间戳读不到（0）保守按不过期。
-#[test]
-fn ttl_boundaries() {
-    let min = 60 * 1000u64;
-    let day = 24 * 60 * min;
-    assert!(!is_expired(1, 1 + 7 * day - min), "首页 7 天内不过期");
-    assert!(is_expired(1, 1 + 7 * day + 1), "首页超 7 天过期");
-    assert!(!is_expired(0, u64::MAX), "无时间戳不过期");
-}
-
-/// 读级时间戳钉子：读出 meta 时间戳供调用方判过期；过期条目照样交旧（先顶上）。
-#[test]
-fn take_returns_timestamp_and_serves_stale() {
-    let (dir, _g) = own_dir("ttl");
-    let url = "https://github.com/";
-    let _ = put(url, "github.com", 200, &html_hdrs(), b"<html></html>");
-    // 时间戳拨旧 8 天（首页保鲜期 7 天，已过期）。
-    let stale_ms = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
-    cache_db::test_support::test_set_ts(url, stale_ms);
-    let row = cache_db::get(url).expect("过期条目照样交旧（先顶上）");
-    assert_eq!(row.body, b"<html></html>");
-    assert!((row.ts as i64 - stale_ms as i64).abs() < 5000, "返回的时间戳应等于 meta.ts");
-    assert!(is_expired(row.ts, crate::util::now_ms()), "8 天前应判过期");
-    cleanup(&dir);
-}
-
 /// 拉取任务 panic 时也要摘牌并通知等待者，不能把同 URL 永久楔死。
 #[tokio::test]
 async fn fetch_panic_finishes_pending_and_returns_502() {
@@ -280,15 +233,4 @@ async fn fetch_panic_finishes_pending_and_returns_502() {
         !PENDING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&url),
         "异常收尾后登记必须清掉"
     );
-}
-
-/// 正文编码识别：四档压缩各归各位，其余（含 identity/bogus）当明文。
-#[test]
-fn body_encoding_maps_four_codecs() {
-    assert_eq!(super::body_encoding("gzip"), "gzip");
-    assert_eq!(super::body_encoding("BR"), "br");
-    assert_eq!(super::body_encoding(" zstd "), "zstd");
-    assert_eq!(super::body_encoding("Deflate"), "deflate");
-    assert_eq!(super::body_encoding("identity"), "identity");
-    assert_eq!(super::body_encoding("bogus"), "identity");
 }

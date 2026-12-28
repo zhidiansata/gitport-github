@@ -11,7 +11,7 @@ use std::sync::MutexGuard;
 
 fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
     let row = get(url)?;
-    let ts = row.ts;
+    let ts = test_ts(url).unwrap_or(0);
     Some((
         Cached {
             status: 200,
