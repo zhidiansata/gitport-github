@@ -1,4 +1,4 @@
-//! 解析：ech() 要 ECH 钥匙（系统 DNS 与 DoH 共用底层查询），system() 单独系统 DNS。
+//! DNS 解析：提供系统 DNS 与 DoH 的 ECH 钥匙查询。
 
 use crate::config::TCP_CONNECT_TIMEOUT_MS;
 use boring::base64::decode_block;
@@ -12,9 +12,9 @@ use tokio::net::TcpStream;
 
 use super::hands::{client_ssl, tls_handshake};
 
-// ---- 入口 ----
+// 入口
 
-/// 点名要 ECH 公钥：缓存命中直接还；未命中 DoH 实拉（阿里失败退 DNSPod）。
+/// 获取 ECH 公钥，优先缓存，未命中走 DoH。
 pub(crate) async fn ech(name: &str) -> std::io::Result<Vec<u8>> {
     if let Some(cfg) = cache_get(name) {
         return Ok(cfg);
@@ -24,12 +24,12 @@ pub(crate) async fn ech(name: &str) -> std::io::Result<Vec<u8>> {
     Ok(cfg)
 }
 
-/// 公钥作废（握手后服务器拒收内层时由拨号方调用）：下次拨号重新实拉。
+/// 作废 ECH 公钥，下次重新拉取。
 pub fn invalidate(name: &str) {
     lock_cache().remove(name);
 }
 
-/// 统一系统 DNS 解析入口：域名 → 滤内网/保留地址后的 IP 列表，5s 超时；按域名拨共用此入口。
+/// 系统 DNS 解析并过滤内网与保留地址，5s 超时。
 pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let addr = format!("{host}:{port}");
     let lookup =
@@ -48,7 +48,7 @@ pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketA
     }
 }
 
-/// 地址保险：环回/私网/链路本地/CGNAT/组播/保留段一律拒；内嵌 v4 的 v6 折回 v4 再判。
+/// 拒绝环回、私网、保留等非公网地址。
 pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
     use std::net::{IpAddr, Ipv4Addr};
     fn v4_from(hi: u16, lo: u16) -> IpAddr {
@@ -96,7 +96,7 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
             if s[0] == 0x2002 {
                 return bogon_addr(v4_from(s[1], s[2]));
             }
-            // Teredo 2001:0000::/32：服务端 v4 在 s[2],s[3]，客户端 v4 取反。
+            // Teredo 2001:0000::/32 内嵌 v4。
             if s[0] == 0x2001 && s[1] == 0 {
                 return bogon_addr(v4_from(s[2], s[3])) || bogon_addr(v4_from(!s[6], !s[7]));
             }
@@ -105,12 +105,12 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
     }
 }
 
-// ---- DoH（JSON API，serde_json 直解）----
+// DoH JSON 查询
 
-/// DoH 查询/收体预算。
+/// DoH 查询与收体超时。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
-/// DoH JSON 单源查询：GET {path}?name={name}&type={rr} → 应答正文；A 记录与 ECH 钥匙共用。
+/// DoH JSON 单源查询，返回响应体。
 async fn doh_json_query(
     ip: &str,
     sni: &str,
@@ -136,7 +136,7 @@ async fn doh_json_query(
     let tls = tls_handshake(ssl, tcp, "")
         .await
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
-    // ALPN 已声明 h2 且服务端选 h2：按 h2 拆信，与全仓上游栈一致。
+    // 服务端选 h2 时按 h2 解析。
     let (send, conn) = tokio::time::timeout(DOH_BUDGET, h2::client::Builder::new().handshake(tls))
         .await
         .map_err(|_| format!("DoH {ip} h2 握手超时"))?
@@ -145,7 +145,7 @@ async fn doh_json_query(
         let _ = conn.await;
     });
     let up = H2Upstream::new(ip.to_string(), Vec::new(), send);
-    // h2 从绝对 URI 取 :authority/:path，不用再手塞 host 头。
+    // h2 从 URI 取 :authority 和 :path。
     let req = hyper::Request::builder()
         .method(http::Method::GET)
         .uri(format!("https://{sni}{path}?name={name}&type={rr}"))
@@ -164,7 +164,7 @@ async fn doh_json_query(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// DoH JSON 应答公共骨架：Status 非 0 报错，Answer[] 挑 rr 类型。
+/// 解析 DoH JSON 应答，按类型取记录。
 fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
     let v: Value =
         serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
@@ -182,11 +182,11 @@ fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
         .collect())
 }
 
-// ---- ECH 钥匙：问钥匙铺域名的 HTTPS(type65) 记录解析出 ech 公钥，按名缓存半小时 ----
+// ECH 钥匙：解析 HTTPS(type65) 记录并缓存半小时
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// (IP, TLS 握手 SNI, DoH JSON 接口路径)，都不在污染名单上。
+/// 返回 (IP, TLS SNI, DoH 路径)，均不在污染名单。
 const SERVERS: [(&str, &str, &str); 2] = [
     ("223.5.5.5", "dns.alidns.com", "/resolve"),
     ("120.53.53.53", "dopub.dnspod.cn", "/dns-query"),
@@ -209,7 +209,7 @@ fn cache_get(name: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// 两家 DoH 并发取钥匙，先到先用；全灭汇总各家原因。
+/// 两家 DoH 并发取 ECH 钥匙，先到先用。
 async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
     use futures_util::future::select_all;
     let mut futs: Vec<_> = SERVERS
@@ -238,7 +238,7 @@ async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
     )))
 }
 
-/// 直连一家 DoH（type 65 HTTPS 记录）：传输走 doh_json_query，这里只管解析。
+/// 从单个 DoH 查询 HTTPS 记录并解析 ECH 钥匙。
 async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result<Vec<u8>> {
     let body = doh_json_query(ip, sni, path, name, 65)
         .await
@@ -246,7 +246,7 @@ async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result
     ech_from_json(&body).map_err(|e| std::io::Error::other(format!("DoH 解析失败: {e}")))
 }
 
-/// 纯解析：DoH JSON 正文 → ech 公钥字节（无 IO，可测）。
+/// 从 DoH JSON 正文解析 ECH 公钥。
 fn ech_from_json(body: &str) -> Result<Vec<u8>, String> {
     for data in doh_answer_datas(body, 65)? {
         if let Some(cfg) = ech_from_record(&data)? {
@@ -256,7 +256,7 @@ fn ech_from_json(body: &str) -> Result<Vec<u8>, String> {
     Err("HTTPS 记录里没有 ech 参数".into())
 }
 
-/// 单条记录 `1 . alpn=h2 ech=BASE64 ipv4hint=...` → ech 字节；无参数回 None。
+/// 从单条记录提取 ech 参数，缺失返回 None。
 fn ech_from_record(data: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(pos) = data.find("ech=") else {
         return Ok(None);

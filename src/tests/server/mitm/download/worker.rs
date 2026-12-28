@@ -1,4 +1,4 @@
-//! 来源排序与 ECT 回归钉子。
+//! 来源排序与 ECT 回归测试。
 
 use super::*;
 
@@ -12,7 +12,7 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
 
 #[test]
 fn ect_uses_regression_slope() {
-    // A 稳定 300KB/s：每 50ms 一帧 15KB → 斜率即速度，3MB 要 10s
+    // A 稳定 300KB/s，预计 10s。
     let mut a = Vec::new();
     let mut b = 0;
     for k in 1..=60u64 {
@@ -22,7 +22,7 @@ fn ect_uses_regression_slope() {
     let e = ect(&a, BIG, REMAIN, NOW).unwrap();
     assert!(near(e.slope, 300.0, 1e-6) && near(e.ms, 10_000.0, 1e-3));
 
-    // B 慢启动：首字节 1s 才到，之后稳定 250KB/s → 接近之后的速度，不像平均法那样摊进启动（平均法 18s）
+    // B 慢启动后稳定 250KB/s。
     let mut slow_start = Vec::new();
     let mut bytes = 0;
     for k in 1..=60u64 {
@@ -32,8 +32,7 @@ fn ect_uses_regression_slope() {
     let e = ect(&slow_start, BIG, REMAIN, NOW).unwrap();
     assert!(e.ms > 10_000.0 && e.ms < 15_000.0);
 
-    // C 先猛后停：0.2s 冲完 400KB 后再不出帧 → 补的平点把斜率拉到 ~90KB/s 量级，
-    // 明显慢于稳态。
+    // C 先快后停，平点拉低斜率。
     let mut burst = Vec::new();
     let mut bytes = 0;
     for k in 1..=25u64 {
@@ -42,11 +41,11 @@ fn ect_uses_regression_slope() {
     }
     let stalled = ect(&burst, BIG, REMAIN, NOW).unwrap();
     assert!(stalled.ms > 20_000.0);
-    // 同样的帧如果是下完了（片长正好 400KB）：不补平点，时间轴停在 0.2s，速度 2MB/s
+    // 已下完则不补平点。
     let done = ect(&burst, 400_000, REMAIN, NOW).unwrap();
     assert!(near(done.slope, 2000.0, 1e-6) && near(done.ms, 1_500.0, 1e-3));
 
-    // D 提前下完：500KB 一片 0.4s 下完 → 1.25MB/s，3MB 要 2.4s
+    // D 提前下完，预计 2.4s。
     let mut early = Vec::new();
     let mut bytes = 0;
     for k in 1..=25u64 {
@@ -56,16 +55,16 @@ fn ect_uses_regression_slope() {
     let e = ect(&early, 500_000, REMAIN, NOW).unwrap();
     assert!(near(e.ms, 2_400.0, 1e-3));
 
-    // E 3s 里只来一帧：有 ECT 但很差（平点把斜率拉到 ~3.9KB/ms → 分钟级）
+    // E 单帧有 ECT 但很慢。
     let one = ect(&[(600, 16_384)], BIG, REMAIN, NOW).unwrap();
     assert!(one.ms > 500_000.0);
 
-    // F 一帧都没有：没有 ECT
+    // F 无帧则无 ECT。
     assert!(ect(&[], BIG, REMAIN, NOW).is_none());
     assert!(ect(&[(100, 0)], BIG, REMAIN, NOW).is_none());
 }
 
-/// URL host 解析：去协议、保留端口、空 authority 拒绝。
+/// URL host 解析保留端口，空 authority 拒绝。
 #[test]
 fn host_of_variants() {
     assert_eq!(host_of("https://a.example:8443/x/y").as_deref(), Some("a.example:8443"));
@@ -75,7 +74,7 @@ fn host_of_variants() {
     assert_eq!(host_of(""), None);
 }
 
-/// 来源排序：只收有起跑时间轴且有帧的来源，按预计下完剩余字节耗时升序；缺 span/空 points 的来源不进名单。
+/// 按预计剩余耗时升序返回有效来源。
 #[test]
 fn source_order_sorts_by_ect_and_skips_untimed() {
     let fast = Arc::new(Source::new("fast".into(), "https://fast.example/f".into()));

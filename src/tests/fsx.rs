@@ -9,7 +9,7 @@ fn no_tmp_left(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 成功写盘：内容正确、零 tmp 残留。
+/// 成功写盘后无 tmp 残留。
 #[test]
 fn atomic_write_success_leaves_no_tmp() {
     let dir = std::env::temp_dir().join("gitport_fsx_ok");
@@ -26,7 +26,7 @@ fn atomic_write_success_leaves_no_tmp() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// rename 失败（目标是个目录）：守卫必须清掉 tmp，不留垃圾。
+/// rename 失败时守卫清理 tmp。
 #[test]
 fn failed_rename_cleans_tmp() {
     let dir = std::env::temp_dir().join("gitport_fsx_fail");

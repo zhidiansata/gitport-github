@@ -1,4 +1,4 @@
-//! 覆盖表：绝对位置落盘、合并重叠、推缺口；只认已落盘字节，不维护任何在管名单。
+//! 覆盖表：记录已落盘字节并推导缺口。
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl Coverage {
         Ok(())
     }
 
-    /// 绝对位置写入，返回新盖住的字节数（重叠写不重复计）。
+    /// 写入绝对位置，返回新增覆盖字节数。
     pub fn write_at(&mut self, pos: u64, data: &[u8]) -> Result<u64, String> {
         let file = self.file.as_ref().ok_or_else(|| "覆盖表未定总长".to_string())?;
         write_all_at(file, pos, data).map_err(|e| format!("写盘失败: {e}"))?;
@@ -69,12 +69,12 @@ impl Coverage {
         self.total > 0 && self.covered_bytes >= self.total
     }
 
-    /// start 起连续已落盘字节数，钳在 end 内。
+    /// 返回 start 起连续落盘字节数，上限为 end。
     pub fn have_from(&self, start: u64, end: u64) -> u64 {
         (run_end_of(&self.covered, start).min(end)).saturating_sub(start)
     }
 
-    /// 未落盘区间（升序）。
+    /// 返回升序未落盘区间。
     pub fn gaps(&self) -> Vec<Span> {
         if self.total == 0 {
             return Vec::new();
@@ -101,7 +101,7 @@ impl Coverage {
         out
     }
 
-    /// 刷盘并发布到目标路径（同名自动加 (n) 后缀）。
+    /// 刷盘并发布到目标路径。
     pub fn finish(&mut self, dest_dir: &Path, name: &str) -> Result<String, String> {
         let file = self.file.take().ok_or_else(|| "临时文件未建".to_string())?;
         file.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
@@ -149,7 +149,7 @@ impl Drop for Coverage {
     }
 }
 
-/// 真写全才返回：seek_write 契约允许短写，只看 Err 会把没写全的字节标成已覆盖（盘上事实说谎）。
+/// 写满全部字节才返回，短写直接失败。
 fn write_all_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     while !data.is_empty() {
         let n = file.seek_write(data, offset)?;
@@ -185,7 +185,7 @@ fn insert_covered(covered: &mut Vec<Span>, mut lo: u64, mut hi: u64) -> u64 {
         }
         covered.remove(j);
     }
-    // 从第一个起点不小于 lo 的旧段开始合并：所有被新区间压到的旧段都要扣掉并删除。
+    // 合并所有与区间重叠的旧段。
     let k = covered.partition_point(|s| s.start < lo);
     while k < covered.len() && covered[k].start <= hi {
         old += covered[k].end - covered[k].start;

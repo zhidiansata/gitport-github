@@ -1,7 +1,7 @@
 use crate::robot::hands::claim_dial;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// 全局认领互斥:同一 IP 首次认领成功,重复认领被拒;不同 IP 不受影响;守卫丢弃即归还。
+/// 全局认领互斥，守卫丢弃即归还。
 #[test]
 fn claim_dial_excludes_peer() {
     let first = claim_dial("1.2.3.4");
@@ -15,7 +15,7 @@ fn claim_dial_excludes_peer() {
     drop(other);
 }
 
-/// 并发竞争：两线程对同一 IP 各认领 5000 次且不中途释放，成功总数恰为 1。
+/// 并发认领同一 IP 仅成功一次。
 #[test]
 fn claim_dial_race_yields_exactly_one_winner() {
     let ok = std::sync::Arc::new(AtomicUsize::new(0));
@@ -45,7 +45,7 @@ fn claim_dial_race_yields_exactly_one_winner() {
     assert!(claim_dial("10.0.0.1").is_some(), "守卫丢弃后应已释放");
 }
 
-/// 持有认领的任务被 abort 时，守卫随之析构并归还 IP。
+/// 任务 abort 时认领守卫归还 IP。
 #[test]
 fn claim_released_when_task_aborted() {
     let rt = tokio::runtime::Builder::new_current_thread()

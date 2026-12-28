@@ -1,4 +1,4 @@
-//! IP 串发测速：全部节点 IP 串发建通道，建连耗时即延迟；latency 落盘 routes.json 并清游标。
+//! IP 串发测速：以建连耗时更新延迟并落盘。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -18,7 +18,7 @@ pub fn probe_report() -> Option<String> {
     lock(&REPORT).clone()
 }
 
-/// 防重入守卫：panic/提前返回也复位。
+/// 测速防重入守卫。
 pub struct ProbeGuard;
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
@@ -26,14 +26,14 @@ impl Drop for ProbeGuard {
     }
 }
 
-/// 获得执行权；false = 已有测速在跑。
+/// 尝试开始测速，已有任务时返回 false。
 pub fn probe_begin() -> bool {
     !PROBE_RUNNING.swap(true, Ordering::SeqCst)
 }
 
-/// 串发建通道（TCP+TLS，建完即断）→ 写 latency → 落盘 routes.json + 清游标；前置 probe_begin() 为 true。
+/// 串发测速并落盘延迟，调用前须持有测速权。
 pub async fn probe_serial_domains(log: &LogFn) -> String {
-    // ech 节点跳过：无 SNI 探针对 CF 系边缘必败（CF 拒无 SNI 连接），测了必报不通。
+    // ECH 节点跳过，避免无 SNI 连接被 Cloudflare 拒绝。
     let all = route::probe_targets();
     let skipped = all.iter().filter(|t| t.ech.is_some()).count();
     let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
@@ -53,7 +53,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
     let mut ok = 0usize;
     let mut fail = 0usize;
     for t in &targets {
-        // 计时起点在拿到闸门名额后；排队不计入延迟。
+        // 排队时间不计入延迟。
         match dial::dial_one_timed(&t.ip).await {
             Ok((_conn, ms, queued_ms)) => {
                 if queued_ms >= 50 {
@@ -87,7 +87,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
     )
 }
 
-/// 测速结果落盘：latency 回流 routes.json，游标全清（内存 + settings.json）。
+/// 延迟写回 routes.json 并清空游标。
 fn save_results() {
     clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘
     crate::robot::route_store::save_routes_now();

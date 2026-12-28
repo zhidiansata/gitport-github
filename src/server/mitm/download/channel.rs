@@ -1,5 +1,4 @@
-//! 流子任务：在来源的常驻 h2 上发 Range、206 校验、逐帧写盘、记时间轴。
-//! 请求头构造复用主程序现成配置。
+//! Range 流子任务：在常驻 h2 上拉取、校验并逐帧写盘。
 use super::coverage::Span;
 use super::worker::{host_of, MirrorConn};
 use super::Shared;
@@ -13,15 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HEAD_BUDGET: Duration = Duration::from_secs(2);
-// 切片阶段单流帧间静默判定：镜像一次只伺候少数流、其余排队，2s 会把排队的健康流误杀。
+// 切片阶段帧间静默上限放宽，避免误杀排队的健康流。
 const FRAME_BUDGET: Duration = Duration::from_secs(6);
 
 pub struct StreamCtrl {
     pub alive: AtomicBool,
     pub cur_end: AtomicU64,
-    // 发送端把手：掐流时对它 send_reset，等待立刻返回、对端停止发送。
+    // 发送端把手：掐流时 send_reset。
     pub send: Mutex<Option<::h2::SendStream<bytes::Bytes>>>,
-    // 流任务句柄：掐流后等它真正退出，再取缺口快照。
+    // 流任务句柄：等流真正退出后再取缺口。
     pub task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -36,8 +35,7 @@ impl StreamCtrl {
     }
 }
 
-/// 在一条 h2 连接上发 Range GET，返回头与响应流（重定向由调用方跟跳）。
-/// slot：这条流的控制块；发送端在等响应头之前先存进去，掐流时才有把手。
+/// 在 h2 连接上发 Range GET，返回响应头与流。
 pub async fn open_range(
     conn: &MirrorConn,
     url: &str,
@@ -90,7 +88,7 @@ pub fn disposition_name(s: &str) -> String {
     name.replace(['\\', '/', ':'], "_")
 }
 
-/// 相对 Location 转绝对 URL（支持 /开头、无斜杠相对、//协议相对、?查询、#锚点）。
+/// 相对 Location 转绝对 URL。
 pub fn resolve_location(base: &str, loc: &str) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return loc.to_string();
@@ -106,7 +104,7 @@ pub fn resolve_location(base: &str, loc: &str) -> String {
     }
     let scheme = base.split_once("://").map(|(s, _)| s).unwrap_or("https");
     if let Some(rest) = loc.strip_prefix("//") {
-        // 协议相对：继承当前 scheme。
+        // 协议相对时继承当前 scheme。
         return format!("{scheme}://{rest}");
     }
     let host = host_of(base).unwrap_or_default();
@@ -115,7 +113,7 @@ pub fn resolve_location(base: &str, loc: &str) -> String {
     } else {
         let path = base.split_once("://").map(|(_, r)| r).unwrap_or(base)
             .split_once('/').map(|(_, p)| p).unwrap_or("");
-        // 相对拼接：目录必须带 "/"（子路径下漏它就是 hosta/file 这种坏地址），根路径下目录为空不出双斜杠。
+        // 相对拼接保证目录带 "/"，且不产生双斜杠。
         let base_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let dir = if base_dir.is_empty() {
             String::new()
@@ -136,8 +134,7 @@ pub fn is_redirect(parts: &http::response::Parts) -> bool {
     (300..400).contains(&s)
 }
 
-/// 两个 URL 是否同源：scheme + authority（域名+端口，缺省端口按协议补 443/80），忽略大小写。
-/// 任一地址解析不出 scheme 或主机都判不同源。
+/// 判断两个 URL 是否同源，解析失败按不同源。
 pub fn same_origin(a: &str, b: &str) -> bool {
     fn origin(u: &str) -> Option<(String, String, String)> {
         let (scheme, rest) = u.split_once("://")?;
@@ -189,7 +186,7 @@ pub fn has_content_encoding(parts: &http::response::Parts) -> bool {
 pub fn content_range(parts: &http::response::Parts) -> &str { header_str(parts, &CONTENT_RANGE) }
 pub fn disposition(parts: &http::response::Parts) -> &str { header_str(parts, &CONTENT_DISPOSITION) }
 
-/// 起一个流子任务：在来源的常驻通道上开这片区间的 Range 流，地址取通道自带的那个。
+/// 在来源常驻通道上启动该区间的 Range 流。
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_stream(
     conn: MirrorConn,
@@ -206,7 +203,7 @@ pub fn spawn_stream(
         if let Err(e) =
             stream_task(conn, sp, &task_ctrl, &cov, points.as_deref(), t0, &log).await
         {
-            // 死流必须注销（swap 取旧值）：主动掐掉的（旧值 false）不刷日志，真失败的照常留痕。
+            // 死流必须注销，主动掐掉的不记日志。
             let was_alive = task_ctrl.alive.swap(false, Ordering::Relaxed);
             if was_alive {
                 (log)(&format!("[流] {label} ❌ {e}, 只摘这条流"));
@@ -216,8 +213,7 @@ pub fn spawn_stream(
     *lock(&ctrl.task) = Some(handle);
 }
 
-/// 一片一流：在常驻 h2 上开 Range 流，逐帧写盘；掐流/缩片由 ctrl 原子控制，不重派。
-/// 重定向已在 worker 探路阶段跟完，这里直接用传入连接的最终地址。
+/// 单片 Range 流：逐帧写盘，由 ctrl 控制掐流或缩片。
 async fn stream_task(
     conn: MirrorConn,
     sp: Span,

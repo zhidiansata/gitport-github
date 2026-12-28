@@ -1,4 +1,4 @@
-//! MITM 本地 CA：按域即时签叶子证书，TLS 走 boring，每主机一个 SslContext 由 SNI 切换。
+//! MITM 本地 CA：按域即时签叶子证书，SNI 切换每主机 TLS 上下文。
 
 use boring::pkey::{PKey, Private};
 use boring::ssl::{
@@ -42,28 +42,28 @@ fn issuer_of<'a>(
 }
 
 impl Authority {
-    /// 主机 TLS 上下文：首次访问签叶子并构建，缓存至 358 天重签，仅对受管域名签发。
+    /// 取主机 TLS 上下文，仅对受管域按需签发。
     fn leaf_ctx(&self, host: &str) -> Result<Arc<SslContext>, String> {
-        // 查表只占一小段锁，命中直接回。
+        // 先短锁查表。
         {
             let leaves = self.leaves.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((issued, ctx)) = leaves.get(host) {
-                // 命中也查年龄，过期或时钟回拨按过期处理。
+                // 命中仍查年龄，过期或时钟回拨按过期处理。
                 if issued.elapsed().is_ok_and(|age| age < LEAF_RENEW_AFTER) {
                     return Ok(ctx.clone());
                 }
             }
         }
-        // 签发范围锁回受管域：SNI 由客户端自报。
+        // SNI 由客户端自报，须锁回受管域。
         if !crate::robot::route::is_managed(host) {
             return Err(format!("拒绝为受管域名之外的 {host} 签发证书"));
         }
-        // 锁外签发（CPU 活，在 SNI 回调/reactor 线程跑）。
+        // 锁外签发，避免阻塞。
         let ctx = Arc::new(sign_leaf(host, &self.cert_der, &self.ca_key, &self.ca_x509)?);
         #[cfg(test)]
         self.sign_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // 双检：并发同域只留最早落表的那份上下文。
+        // 双检，只留最早落表的上下文。
         let mut leaves = self.leaves.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((issued, existing)) = leaves.get(host) {
             if issued.elapsed().is_ok_and(|age| age < LEAF_RENEW_AFTER) {
@@ -71,7 +71,7 @@ impl Authority {
             }
         }
         if leaves.len() >= LEAVES_CAP && !leaves.contains_key(host) {
-            // 超限淘汰签发时刻最旧的一张。
+            // 超限淘汰最旧上下文。
             if let Some(oldest) = leaves
                 .iter()
                 .min_by_key(|(_, (t, _))| *t)
@@ -136,7 +136,7 @@ fn mitm_host_ctx(leaf: &X509, ca: &X509, key: &PKey<Private>) -> Result<SslConte
     Ok(b.build().into_context())
 }
 
-/// 服务端 TLS 接受器：SNI 到来时按主机切换到缓存的上下文；无 SNI/非受管域 → fatal alert。
+/// 按 SNI 切换缓存的 TLS 上下文，无 SNI 或非受管域直接告警。
 pub fn tls_acceptor_of(a: &Arc<Authority>) -> SslAcceptor {
     let authority = a.clone();
     let mut base =
@@ -145,7 +145,7 @@ pub fn tls_acceptor_of(a: &Arc<Authority>) -> SslAcceptor {
         let Some(host) = ssl.servername(NameType::HOST_NAME) else {
             return Err(SniError::ALERT_FATAL);
         };
-        // 查表统一转小写（SNI 大小写不敏感）。
+        // SNI 查表统一转小写。
         let ctx = authority
             .leaf_ctx(&host.to_lowercase())
             .map_err(|_| SniError::ALERT_FATAL)?;
@@ -154,13 +154,13 @@ pub fn tls_acceptor_of(a: &Arc<Authority>) -> SslAcceptor {
     base.build()
 }
 
-/// 加载/生成 CA；load 分支重申 key ACL，收紧失败即禁用 MITM。
+/// 加载或生成 CA，私钥 ACL 收紧失败即禁用 MITM。
 pub fn load_or_generate(dir: &Path) -> Result<Arc<Authority>, String> {
     let cert_path = dir.join("ca.crt");
     let key_path = dir.join("ca.key");
     if let Ok(a) = load(&cert_path, &key_path) {
         let key_str = key_path.to_string_lossy().into_owned();
-        // ACL 收不紧禁用 MITM；不删钥（保留已信任 CA）。
+        // 不删已信任的 CA 私钥。
         if let Err(e) = crate::winsec::restrict_to_current_user(&key_str) {
             return Err(format!("ca.key ACL 收紧失败, 禁用 MITM(已有 CA): {e}"));
         }
@@ -174,7 +174,7 @@ pub fn load_or_generate(dir: &Path) -> Result<Arc<Authority>, String> {
 fn load(cert_path: &Path, key_path: &Path) -> Result<Arc<Authority>, String> {
     let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| e.to_string())?;
     let key_pem = std::fs::read_to_string(key_path).map_err(|e| e.to_string())?;
-    // 只认 PKCS#8；解析失败按无 CA 重建。
+    // 解析 PKCS#8 失败按无 CA 重建。
     let ca_key = KeyPair::from_pem(&key_pem).map_err(|e| format!("ca.key 解析失败: {e}"))?;
     let ca_x509 = X509::from_pem(cert_pem.as_bytes())
         .map_err(|_| "ca.crt 不是可解析的 PEM 证书".to_string())?;
@@ -210,7 +210,7 @@ fn generate() -> Result<Arc<Authority>, String> {
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::CrlSign,
     ];
-    // pathlen 0：根证书只能签叶子，不能再签子 CA。
+    // pathlen 0，根证书只能签叶子。
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
     let cert_der = cert.der().to_vec();
@@ -231,7 +231,7 @@ impl Authority {
     fn save(&self, cert_path: &Path, key_path: &Path) -> Result<(), String> {
         std::fs::write(cert_path, &self.cert_pem).map_err(|e| e.to_string())?;
         use std::io::Write as _;
-        // 先建空文件收紧 ACL，再写私钥：写入窗口文件为空，中断不泄露。
+        // 先建空文件收紧 ACL 再写私钥，避免写入窗口泄露。
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -249,7 +249,7 @@ impl Authority {
     }
 }
 
-/// 根证书装入当前用户受信任根存储（免管理员）；直调证书存储 API，失败可拿错误码。
+/// 把根证书装入当前用户受信任根存储。
 pub fn install_ca(dir: &str) -> Result<(), String> {
     use windows::Win32::Security::Cryptography::{
         CertAddEncodedCertificateToStore, CertCloseStore, CertOpenStore, CERT_OPEN_STORE_FLAGS,
@@ -269,7 +269,7 @@ pub fn install_ca(dir: &str) -> Result<(), String> {
         .to_der()
         .map_err(|e| format!("ca.crt DER 转换失败: {e}"))?;
 
-    // "ROOT" 必须宽字符：SYSTEM provider 的 pvpara 收 LPCWSTR。
+    // "ROOT" 必须是宽字符 LPCWSTR。
     let store_name = windows::core::w!("ROOT");
     unsafe {
         let store = CertOpenStore(

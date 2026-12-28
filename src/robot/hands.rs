@@ -1,4 +1,4 @@
-//! 握手执行器：按 IP 拨号无 SNI、证书不校验，BoringSSL 造 Chrome 指纹；域名拨镜像由调用方自带 SNI=host。
+//! 握手执行器：造 Chrome 指纹 TLS 连接，按需带 SNI 或 ECH。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
@@ -13,7 +13,7 @@ pub type BoringTls = tokio_boring::SslStream<TcpStream>;
 
 pub type Dialed = Either<TcpStream, BoringTls>;
 
-/// TLS 会话恢复缓存：按键存最近一张 ticket，重拨走 1-RTT；仅内存，不启用 0-RTT。
+/// 内存 TLS 会话恢复缓存，仅 1-RTT。
 fn session_cache() -> &'static std::sync::Mutex<HashMap<String, SslSession>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SslSession>>> =
         std::sync::OnceLock::new();
@@ -21,7 +21,7 @@ fn session_cache() -> &'static std::sync::Mutex<HashMap<String, SslSession>> {
 }
 
 fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
-    // 无 SNI 的调用方不传键（缓存也从不存空键），查空串恒 miss = 恒完整握手。
+    // 无 SNI 时传空键，恒走完整握手。
     let ticket = session_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -38,14 +38,14 @@ fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
 fn build_ssl_context() -> std::io::Result<boring::ssl::SslContext> {
     let mut ctx_b = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| std::io::Error::other(format!("BoringSSL 上下文初始化失败: {e}")))?;
-    // 证书不校验：TLS 只负责加密，握上即通。
+    // 不校验证书，TLS 仅负责加密。
     ctx_b.set_verify(SslVerifyMode::NONE);
     ctx_b.set_grease_enabled(true);
-    // ALPN h2,http/1.1（缺 ALPN 会全灭）。
+    // 声明 ALPN h2 与 http/1.1。
     ctx_b
         .set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
-    // CLIENT 模式只触发 new_session_cb；注入由 apply_cached_session 显式做。
+    // 会话注入由 apply_cached_session 显式完成。
     ctx_b.set_session_cache_mode(boring::ssl::SslSessionCacheMode::CLIENT);
     ctx_b.set_new_session_callback(|ssl, session| {
         if let Some(sni) = ssl.servername(NameType::HOST_NAME) {
@@ -70,12 +70,12 @@ fn default_ssl_context() -> std::io::Result<&'static boring::ssl::SslContext> {
     Ok(CTX.get().expect("上下文刚已写入"))
 }
 
-/// 证书不校验，只出握手上下文。
+/// 创建不校验证书的握手上下文。
 pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| std::io::Error::other(format!("Ssl 初始化失败: {e}")))
 }
 
-/// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
+/// 限时完成 TLS 握手，label 用于错误归因。
 pub(crate) async fn tls_handshake(
     ssl: Ssl,
     tcp: TcpStream,
@@ -90,7 +90,7 @@ pub(crate) async fn tls_handshake(
     .map_err(|e| std::io::Error::other(format!("{label}TLS 握手失败: {e}")))
 }
 
-/// 核对协商出的 ALPN 协议，不符即 fail-fast（who 进文案区分上游/镜像）。
+/// 核对协商出的 ALPN，不符即失败。
 fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto == expected {
@@ -106,7 +106,7 @@ fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<
     ))
 }
 
-/// 无 SNI + h2 握手（生产直连池用）。
+/// 无 SNI 的 h2 握手。
 async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
     let ssl = client_ssl()?;
     let tls = tls_handshake(ssl, tcp, "").await?;
@@ -126,7 +126,7 @@ async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
     gate.acquire().await.expect("信号量未关闭")
 }
 
-/// 拨号端口：生产恒 443；测试可覆盖。
+/// 拨号端口，生产为 443。
 #[cfg(not(test))]
 fn dial_port() -> u16 {
     443
@@ -143,13 +143,13 @@ fn dial_port() -> u16 {
     }
 }
 
-/// 测试专用：0 = 复位为 443。
+/// 测试专用，0 复位为 443。
 #[cfg(test)]
 pub fn set_dial_port(p: u16) {
     TEST_DIAL_PORT.store(p, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 限时 TCP 连接（nodelay），超时时长与文案由调用方定。
+/// 限时 TCP 连接，启用 nodelay。
 async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
     addrs: A,
     ms: u64,
@@ -164,13 +164,13 @@ async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
     Ok(tcp)
 }
 
-/// 限时 TCP 连接（拨号端口 + nodelay），超时文案统一。
+/// 按拨号端口建立限时 TCP 连接。
 async fn tcp_connect(ip: &str) -> std::io::Result<TcpStream> {
     let addr = format!("{ip}:{}", dial_port());
     tcp_connect_timeout(&addr, TCP_CONNECT_TIMEOUT_MS, "TCP ").await
 }
 
-/// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（无 SNI，证书不校验）。
+/// 拨号内核：TCP 后按需建立无 SNI TLS。
 async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let tcp = tcp_connect(ip).await?;
 
@@ -182,20 +182,20 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
     Ok(Either::Right(tls))
 }
 
-/// 拨一条：TCP → 可选 TLS，带全局闸门供常规请求走。
+/// 带全局并发闸门的拨号入口。
 pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     dial_one_inner(ip, tls_handshake).await
 }
 
-/// ECH 拨号原语：双信封 TLS（真名锁内层，GFW 只见外层），拒收内层即作废钥匙重拉；不走会话缓存。
+/// ECH 拨号：内层锁真名，内层被拒即作废钥匙。
 pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("ECH 真名设置失败: {e}")))?;
-    // 钥匙点名要 ECH（阿里 + DNSPod 并发，命中缓存秒回）。
+    // 获取 ECH 钥匙，命中缓存直接返回。
     let cfg = super::resolve::ech(ech_name).await?;
     // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
     unsafe {
@@ -204,7 +204,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
         }
     }
     let tls = tls_handshake(ssl, tcp, "ECH ").await?;
-    // 内层必须被接受：拒收时连接是外层身份（公共名），内容必不对版。
+    // 内层被拒说明连接用了外层身份，必须失败。
     if unsafe { boring_sys::SSL_ech_accepted(tls.ssl().as_ptr()) } != 1 {
         super::resolve::invalidate(ech_name);
         return Err(std::io::Error::other("ECH 内层未被接受(公钥可能过期)".to_string()));
@@ -212,7 +212,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     Ok(Either::Right(tls))
 }
 
-/// IP 测速专用（恒走 TLS）：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
+/// 测速拨号：返回 (连接, 拨号毫秒, 排队毫秒)。
 pub async fn dial_one_timed(ip: &str) -> std::io::Result<(Dialed, u64, u64)> {
     let t_wait = std::time::Instant::now();
     let _permit = gate_acquire().await;
@@ -222,15 +222,15 @@ pub async fn dial_one_timed(ip: &str) -> std::io::Result<(Dialed, u64, u64)> {
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
-/// 域名拨一条纯 TLS（表外镜像域名专用：SNI=host，证书不校验，alpn 定协议档 b"h2" / b"http/1.1"）。
+/// 按域名拨纯 TLS，SNI=host 并指定 ALPN。
 pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
     if alpn == b"http/1.1" {
-        // 覆盖上下文默认的 h2 偏好，只报 http/1.1。
+        // 只声明 http/1.1。
         ssl.set_alpn_protos(alpn)
             .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
     }
-    // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书不校验。
+    // 镜像拨号带 host 作 SNI。
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
@@ -241,17 +241,17 @@ pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
     Ok(tls)
 }
 
-// ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------
+// 公共拨号簿记：游标、认领与串发表。
 
 use crate::robot::route;
 use crate::util::lock;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
-/// 串发表：串发路由（会话域+其他低频域）各一个游标；内容域不记；表序冻结不随游标重排。
+/// 串发路由游标表，内容域不记游标。
 static SERIAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-/// 串发表安装（启动 bootstrap；池子 serial_load 装完路由表后调用）。
+/// 安装串发表。
 pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     let keys: HashSet<String> = route::cursor_keys().into_iter().collect();
     let mut tab = HashMap::new();
@@ -263,7 +263,7 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 成功回写游标：驻留，零写盘；内容域不记游标；空值即删键。
+/// 回写串发游标，空值删键。
 pub fn cursor_note(host: &str, ip: &str) {
     let Some(row) = route::route_for(host) else {
         return;
@@ -281,12 +281,12 @@ pub fn cursor_note(host: &str, ip: &str) {
     }
 }
 
-/// 三清的"清游标"分支：直接删键；内容域不记不碰延迟。
+/// 清游标，内容域不处理。
 pub fn cursor_clear(host: &str) {
     cursor_note(host, "");
 }
 
-/// 读游标（机器人起步用）。
+/// 读取串发游标。
 pub(crate) fn cursor_for(route_key: &str) -> Option<String> {
     lock(&SERIAL)
         .as_ref()?
@@ -295,7 +295,7 @@ pub(crate) fn cursor_for(route_key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 成功提交游标并返回全量快照（机器人落盘 settings.last_ip 用）。
+/// 提交游标并返回全量快照。
 pub(crate) fn cursor_commit(route_key: &str, ip: &str) -> Vec<(String, String)> {
     let mut g = lock(&SERIAL);
     let Some(t) = g.as_mut() else { return Vec::new() };
@@ -303,16 +303,16 @@ pub(crate) fn cursor_commit(route_key: &str, ip: &str) -> Vec<(String, String)> 
     t.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// 测试专用：读游标驻留（内存态、零写盘）。
+/// 测试专用：内存态读取游标。
 #[cfg(test)]
 pub(crate) fn cursor_of(route_key: &str) -> Option<String> {
     lock(&SERIAL).as_ref()?.get(route_key).cloned()
 }
 
-/// 拨号认领集：同一 IP 全进程至多一条腿（跨 host 去重），窗口起拨到入库/失败；TCP 隧道腿不认领。
+/// 同一 IP 全进程至多一条拨号腿，跨 host 去重。
 static DIAL_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// 拨号认领守卫：占住 IP 直到析构；正常返回、失败、future 取消、任务 abort、panic 都自动释放。
+/// 拨号认领守卫，析构时自动释放 IP。
 pub(crate) struct DialClaim {
     ip: String,
 }
@@ -322,7 +322,7 @@ impl Drop for DialClaim {
     }
 }
 
-/// 认领拨号：Some = 认领成功并持有守卫；None = 该 IP 已有腿在拨，本腿不出场。
+/// 认领 IP，已被占用返回 None。
 pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
     if !lock(&DIAL_CLAIMS).insert(ip.to_string()) {
         return None;
@@ -330,7 +330,7 @@ pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
     Some(DialClaim { ip: ip.to_string() })
 }
 
-/// 清空内存游标（IP 测速后用；SERIAL 表为权威，settings.json 为副本）。
+/// 清空内存游标。
 pub fn clear_cursors() {
     let mut g = lock(&SERIAL);
     if let Some(t) = g.as_mut() {

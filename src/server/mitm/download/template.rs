@@ -1,4 +1,4 @@
-//! 镜像用法模板填充：下载器按 settings.json 里的 template 展开完整镜像 URL。
+//! 按 settings.json 中的模板展开镜像 URL。
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -8,7 +8,7 @@ pub(crate) const UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// 填模板：原链接拆段逐占位符替换（含 {url_enc}）。
+/// 替换模板占位符生成镜像 URL。
 pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     let after_scheme = orig_url
         .split_once("://")
@@ -24,7 +24,7 @@ pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String
     } else {
         String::new()
     };
-    // {url_noscheme}：去掉 scheme 的裸路径（gh.meali.top 这类只认 mirror/github.com/...，带 https:// 会被 307 到编码路径、Range 被 CF 缓存吞掉）。
+    // {url_noscheme} 去掉 scheme，兼容只认裸路径的镜像。
     let url_noscheme = after_scheme;
     let mut out = tpl
         .replace("{mirror}", mirror)

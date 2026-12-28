@@ -1,22 +1,22 @@
-/// 段数公式钉子：剩余 ÷128KB 向上取整，无上限。
+/// 段数为剩余字节除以 128KB 向上取整。
 #[test]
 fn strand_count_formula() {
     use super::{strand_count, SEGMENT_BYTES};
-    // 剩余 1KB：1 段（不足一片也开一片）。
+    // 1KB 开 1 段。
     assert_eq!(strand_count(1024), 1);
-    // 剩余恰好 128KB：整 1 段。
+    // 128KB 开 1 段。
     assert_eq!(strand_count(SEGMENT_BYTES), 1);
-    // 剩余 128KB+1B：2 段（向上取整）。
+    // 128KB+1B 开 2 段。
     assert_eq!(strand_count(SEGMENT_BYTES + 1), 2);
-    // 剩余 900KB：8 段（128×7=896 不够，向上取整）。
+    // 900KB 开 8 段。
     assert_eq!(strand_count(900 * 1024), 8);
-    // 剩余 6.875MB（7MB 总长减 128KB 初片）：55 段。
+    // 6.875MB 开 55 段。
     assert_eq!(strand_count(7 * 1024 * 1024 - SEGMENT_BYTES), 55);
-    // 剩余 63.875MB：511 段，无上限硬开。
+    // 63.875MB 开 511 段，无上限。
     assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 511);
 }
 
-/// h1 上线请求改写钉子：绝对 URI → origin-form + 显式 Host（无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
+/// h1 请求应改写为 origin-form 并补 Host。
 #[test]
 fn h1_origin_form_rewrites_uri_and_host() {
     use crate::server::upstream::h1_origin_form;
@@ -43,6 +43,6 @@ fn h1_origin_form_rewrites_uri_and_host() {
         "必须显式带 Host 头"
     );
     assert_eq!(req.headers().get("accept").unwrap(), "*/*", "原头不丢");
-    // 缺 authority 的请求 fail-fast（构造 bug 不许静默上线）。
+    // 缺 authority 直接失败。
     assert!(h1_origin_form(build("/no/authority")).is_err());
 }

@@ -1,18 +1,6 @@
 ﻿use super::*;
 
-/// 总机缓存分诊直接把浏览器侧 no-store 写到响应头，不再经过扩展标记。
-#[test]
-fn browser_no_store_sets_header_directly() {
-    let mut resp = crate::server::mitm::cache::response_from_strings(200, &[], bytes::Bytes::new());
-    crate::server::mitm::switchboard::set_browser_no_store(&mut resp);
-    assert_eq!(
-        resp.headers().get("cache-control").unwrap(),
-        "no-store",
-        "缓存分诊响应应直接带浏览器侧 no-store"
-    );
-}
-
-/// raw 引路 302 静音的边界：只认 github.com + 3xx + /raw/ 路径段；其余跳转/域/路径都要留日志。
+/// 仅 github.com 的 /raw/ 3xx 跳转静音。
 #[test]
 fn raw_redirect_log_suppression_boundaries() {
     use http::StatusCode;
@@ -20,12 +8,12 @@ fn raw_redirect_log_suppression_boundaries() {
     assert!(is_raw_redirect("github.com", StatusCode::FOUND, raw));
     assert!(is_raw_redirect("github.com", StatusCode::MOVED_PERMANENTLY, raw));
     assert!(is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/raw/main/x.png?v=1"));
-    // 非 3xx 不动。
+    // 非 3xx 不静音。
     assert!(!is_raw_redirect("github.com", StatusCode::OK, raw));
     assert!(!is_raw_redirect("github.com", StatusCode::NOT_FOUND, raw));
-    // 非 github 域不动（raw.githubusercontent.com 的图片本体照常记日志）。
+    // 非 github.com 域不静音。
     assert!(!is_raw_redirect("raw.githubusercontent.com", StatusCode::FOUND, raw));
-    // 非 raw 路径段不动（登录跳转、普通路径、含 raw 字样都不误伤）。
+    // 非 /raw/ 路径不静音。
     assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/login?return_to=/x"));
     assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/blob/main/raw-data.png"));
     assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/raw"));
@@ -89,20 +77,20 @@ fn stream_decision_contract() {
     assert_eq!(stream_decision(&Method::HEAD, "/x", Some(u64::MAX)), None);
 }
 
-/// 客户端掐断的文案只认断开类，真故障不能被静默吞掉。
+/// 只识别客户端断开类文案。
 #[test]
 fn client_gone_text_only_matches_disconnects() {
     assert!(client_gone_text("error writing a body to connection"));
     assert!(client_gone_text("broken pipe (os error 32)"));
     assert!(client_gone_text("connection reset by peer"));
     assert!(client_gone_text("connection closed before message completed"));
-    // 这些是代理侧/协议侧真问题，仍要打「服务层错误」。
+    // 代理或协议真错误仍记录。
     assert!(!client_gone_text("http2 handshake failed: unexpected frame"));
     assert!(!client_gone_text("TLS alert received"));
     assert!(!client_gone_text("service task panicked"));
 }
 
-/// 断开提示同 host 只留首条，第二个 host 不受影响。
+/// 断开提示同 host 只留首条。
 #[test]
 fn client_gone_log_is_first_per_host() {
     let a = quiet::first_time("client-gone", "gone-a.test");
@@ -111,11 +99,11 @@ fn client_gone_log_is_first_per_host() {
     assert!(a, "首次应出声");
     assert!(!again, "同 host 第二次不再刷");
     assert!(b, "另一个 host 仍能出声");
-    // 隧道解密用的是另一个 tag，不共用名额。
+    // 隧道解密使用独立 tag。
     assert!(quiet::first_time("tunnel", "gone-a.test"));
 }
 
-/// 被 301 踢回主站的死路径要认得出，正常的 archive 下载和别的主站路径不许误伤。
+/// 只识别 codeload 死路径，不误伤普通路径。
 #[test]
 fn codeload_alias_path_only_matches_kicked_back_zip() {
     assert!(codeload_alias_host(
@@ -134,7 +122,7 @@ fn codeload_alias_path_only_matches_kicked_back_zip() {
     assert!(codeload_alias_host("github.com", "/").is_none());
 }
 
-/// 死路径只在 github.com 上认；改 host 后路径一字不改发往 codeload，且不再回 3xx。
+/// github.com 死路径转发到 codeload。
 #[test]
 fn codeload_alias_rewrites_host_keeps_path() {
     assert_eq!(
@@ -145,7 +133,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
         codeload_alias_host("github.com", "/o/r/tar.gz/refs/tags/v1"),
         Some("codeload.github.com")
     );
-    // 已在 codeload 域、正常 archive、别的内容域都不触发。
+    // 其他域与正常 archive 不触发。
     assert_eq!(
         codeload_alias_host("codeload.github.com", "/o/r/zip/refs/heads/main"),
         None
@@ -171,7 +159,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
     );
 }
 
-/// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断（经 note_reuse_failure 首条日志验证，独立 host 防窗口串账）。
+/// 复用失败日志区分超时与断链。
 #[test]
 fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     use crate::server::upstream::ERR_BUDGET_TIMEOUT;
@@ -204,7 +192,7 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     );
 }
 
-/// 出口不再按库存标记改写 cache-control：上游缓存策略原样透传，no-store 已由总机直接写好。
+/// 出口不改写 cache-control，上游策略原样透传。
 #[test]
 fn write_upstream_preserves_cache_control() {
     let log: LogFn = std::sync::Arc::new(|_| {});

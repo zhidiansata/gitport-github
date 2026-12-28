@@ -59,7 +59,7 @@ fn html_resp(status: u16, body: &[u8]) -> hyper::Response<upstream::BoxBody> {
     hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(body.to_vec())))
 }
 
-/// 通用 400 页不得判成风控。
+/// 通用 400 不得判成风控。
 #[tokio::test]
 async fn generic_bad_request_page_is_not_block() {
     let page = br#"<!DOCTYPE html>
@@ -73,7 +73,7 @@ async fn generic_bad_request_page_is_not_block() {
     );
 }
 
-/// GitHub 两种拦截文案仍须识别。
+/// GitHub 两种风控文案均须识别。
 #[tokio::test]
 async fn github_block_wording_still_detected() {
     let whoa = b"<html><body><h1>Whoa there!</h1><p>You have exceeded a secondary rate limit.</p></body></html>";
@@ -88,7 +88,7 @@ async fn github_block_wording_still_detected() {
     );
 }
 
-/// zstd 压缩的风控页仍须嗅探识别（解码走 ruzstd）。
+/// zstd 压缩的风控页须识别。
 #[tokio::test]
 async fn zstd_sniff_detects_block() {
     fn zstd(data: &[u8]) -> Vec<u8> {
@@ -107,7 +107,7 @@ async fn zstd_sniff_detects_block() {
     assert!(is_gh_block_page(&mut resp).await, "zstd 压缩的拦截页应被判定");
 }
 
-/// deflate 两种形态（zlib 包裹 / 裸流）都要能解出来嗅探。
+/// deflate 的 zlib 与裸流均须能解压嗅探。
 #[tokio::test]
 async fn deflate_sniff_detects_block_in_both_shapes() {
     use std::io::Write;

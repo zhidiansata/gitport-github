@@ -1,4 +1,4 @@
-//! 下载任务与分片纯函数钉子。
+//! 下载任务与分片纯函数测试。
 
 use super::*;
 
@@ -15,7 +15,7 @@ fn cut_even_and_gaps() {
     assert_eq!(got.iter().map(|s| s.end - s.start).sum::<u64>(), 15);
 }
 
-/// 单任务闸门：进行中第二次 start 必须被拒；复位后放行（真实占位由 start/run 负责）。
+/// 单任务闸门拒绝并发启动，复位后放行。
 #[tokio::test]
 async fn second_start_rejected_while_running() {
     let _g = crate::pool::TEST_LOCK
@@ -29,7 +29,7 @@ async fn second_start_rejected_while_running() {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
-/// 无来源提前报错也要复位单任务闸门，不能第一次失败后永久卡“进行中”。
+/// 提前报错也须复位单任务闸门。
 #[tokio::test]
 async fn start_without_sources_releases_running_flag() {
     let _g = crate::pool::TEST_LOCK
@@ -52,7 +52,7 @@ async fn start_without_sources_releases_running_flag() {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
-/// 切分边界：空区间/0 片不出段；片数多于字节数时每片 1B 且不丢字节；总数守恒且首尾相接。
+/// 区间切分边界应保持总数守恒且首尾相接。
 #[test]
 fn cut_even_spans_edge_cases() {
     assert!(cut_even_spans(10, 10, 4).is_empty());
@@ -85,7 +85,7 @@ fn cut_even_spans_edge_cases() {
     );
 }
 
-/// 从缺口扣胜出片：无保留/空保留原样返回；完全覆盖整段消失；横跨两个缺口时只剪掉重叠部分。
+/// 从缺口扣保留段时只剪掉重叠部分。
 #[test]
 fn subtract_span_only_removes_overlap() {
     let gaps = vec![Span { start: 10, end: 20 }, Span { start: 30, end: 40 }];
@@ -115,7 +115,7 @@ fn subtract_span_only_removes_overlap() {
     );
 }
 
-/// 均分缺口要跨缺口连续铺：字节总量不变、落在原缺口内且按区间递增、不重叠；单缺口时等价于直接均分。
+/// 跨缺口均分保持顺序、范围与总量不变。
 #[test]
 fn gaps_even_spans_exact_mapping_across_gaps() {
     let gaps = vec![Span { start: 10, end: 12 }, Span { start: 100, end: 103 }];
@@ -147,7 +147,7 @@ fn gaps_even_spans_exact_mapping_across_gaps() {
         }
     }
 
-    // 单段连续缺口时，等价于直接对区间均分，各片长度最多差 1。
+    // 单缺口均分各片长度最多差 1。
     let one = vec![Span { start: 100, end: 165 }];
     for x in [1u64, 3, 32] {
         let got = gaps_even_spans(one.clone(), x);
@@ -162,7 +162,7 @@ fn gaps_even_spans_exact_mapping_across_gaps() {
     assert!(gaps_even_spans(Vec::new(), 8).is_empty());
 }
 
-/// 下载文件名：剥 query、取最后一段、空段回落 download。
+/// 取 URL 末尾文件名，空段回落 download。
 #[test]
 fn file_name_of_variants() {
     assert_eq!(file_name_of("https://x.example/a/b/report.pdf?sig=1&x=2"), "report.pdf");

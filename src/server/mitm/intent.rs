@@ -1,26 +1,22 @@
-//! 分诊表：从 routes.json 读回的四键表（拦截/下载/缓存/通用分片，值是一批网址模式，写在 routes.json 的 intentTable），按"剥掉查询串的精确网址"查表定去向。
-//! 请求网址先剥掉 `?` 及其后全部内容——token、签名、过期时间这些凭据都在这一段，剥掉后同一资源恒得同一网址。
-//! 命中哪键走哪类：拦截→本地 204，下载→转交 CLI，缓存→只收资产与个别 HTML，通用分片→分片拉取器（图片/媒体全归此类，不查库存不落盘）；四键都不中→直连。表缺段/坏损按空表处理（全部请求落直连），修好 routes.json 重启即恢复。
-//! 表项写法：`域名`=全域：该域任意路径都算命中；`域名/路径`=精确网址（剥掉查询串后比）；`域名/路径*后缀`=通配：`*` 匹配任意串；
-//! `域名/路径.{字典名}`=后缀字典：一条展开成多条（见 DICTS，字典仍在代码）；`*.{字典名}`=通配后缀字典：任意域，路径以此后缀结尾。
+//! 分诊表：按剥掉查询串的 URL 查 routes.json 的 intentTable 决定去向，支持域名、精确网址、通配和后缀字典。
 
 use crate::robot::route_store::IntentRow;
 use std::sync::{LazyLock, Mutex};
 
-/// 去向（表的四个键）。
+/// 分诊去向。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Intent {
-    /// 拦截：本地吞掉，回 204。
+    /// 拦截：本地返回 204。
     Intercept,
-    /// 下载：转交下载器；同时是建通道走竞速的域。
+    /// 下载：转交下载器。
     Download,
-    /// 缓存：进缓存机构。
+    /// 缓存：交给缓存模块。
     Cache,
-    /// 通用分片：直接调分片拉取器（不查库存、不落盘），图片/媒体全归此类。
+    /// 通用分片：直接分片拉取，不查缓存。
     Shard,
 }
 
-/// 后缀字典：表项里 `.{名字}` 引用这里的一组后缀。写一条代表多条网址。
+/// 后缀字典：` .{名字}` 展开为多条网址。
 const DICTS: &[(&str, &[&str])] = &[
     ("asset", &["js", "mjs", "css", "woff", "woff2", "ttf", "otf"]),
     (
@@ -39,7 +35,7 @@ fn intent_from_name(name: &str) -> Option<Intent> {
     }
 }
 
-/// 把表行展开后缀字典成 (去向, 模式清单)；字典名不认识的模式原样保留。
+/// 展开后缀字典，未知字典名原样保留。
 fn expand(rows: &[IntentRow]) -> Vec<(Intent, Vec<String>)> {
     rows.iter()
         .filter_map(|r| {
@@ -71,7 +67,7 @@ struct Table {
     expanded: Vec<(Intent, Vec<String>)>,
 }
 
-/// 分诊表真源（原始行 + 展开结果同一把锁）：由 routes.json 装载时 install，人手改磁盘重启生效；初始为空表（全部请求落直连），启动装载 routes.json 后才有内容。
+/// 分诊表真源，由 routes.json 装载。
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     Mutex::new(Table {
         rows: Vec::new(),
@@ -79,20 +75,20 @@ static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     })
 });
 
-/// 装载分诊表（routes.json 解析后调用）。
+/// 装载分诊表。
 pub(crate) fn install_rows(rows: Vec<IntentRow>) {
     let expanded = expand(&rows);
     *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = Table { rows, expanded };
 }
 
-/// 当前分诊表原始行快照（供 routes.json 写回；人手可编辑）。
+/// 返回原始行快照供写回。
 pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
     TABLE.lock().unwrap_or_else(|p| p.into_inner()).rows.clone()
 }
 
-/// 代码默认分诊表已删：分诊表唯一真源 = routes.json 的 intentTable；表缺失/损坏时为空表——全部请求落直连（功能不断，失去加速特性），修好 routes.json 重启即恢复。
+/// 分诊表唯一真源为 routes.json，缺失或损坏时为空表。
 
-/// 通配匹配：`*` 匹配任意串，其余字节按序相等。
+/// 通配匹配：`*` 匹配任意串。
 fn glob_match(pat: &str, text: &str) -> bool {
     let p = pat.as_bytes();
     let t = text.as_bytes();
@@ -123,7 +119,7 @@ fn glob_match(pat: &str, text: &str) -> bool {
     i == p.len()
 }
 
-/// 查表：给域名和路径（可带查询串），返回命中的去向；四键都不中返回 None（直连）。
+/// 查表返回命中的去向，未命中返回 None。
 pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
     let h = host.to_ascii_lowercase();
     let mut clean = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
@@ -134,8 +130,7 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
     let table = TABLE.lock().unwrap_or_else(|p| p.into_inner());
     for (intent, pats) in table.expanded.iter() {
         for pat in pats {
-            // 含 `/` 或 `*` 的按通配匹配整条 host+path（`*.{media}` 展开成 `*.png` 这类通配后缀字典，必须走这里）；
-            // 纯域名行走精确相等，不让路径混进域名匹配。
+            // 含 `/` 或 `*` 按整条 host+path 通配匹配，纯域名走精确相等。
             let hit = if pat.contains('/') || pat.contains('*') {
                 glob_match(pat, &url)
             } else {
@@ -147,13 +142,6 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
         }
     }
     None
-}
-
-/// 库存落盘判定用：资产后缀（DICTS[0]，js/mjs/css/woff/woff2/ttf/otf）。与路由表 `.{asset}` 通配同字典，语义同源——
-/// viewscreen 页面/埋点不是资产，只拉直答不落盘；CSS/JS 才入库。媒体后缀（DICTS[1]）只在 routes.json 的 shard 展开里用，库存不认。
-pub(crate) fn is_asset_suffix(path: &str) -> bool {
-    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
-    DICTS[0].1.iter().any(|e| p.ends_with(*e))
 }
 
 #[cfg(test)]

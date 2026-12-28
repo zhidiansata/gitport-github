@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use time::macros::format_description;
 use time::OffsetDateTime;
 
-/// 本地时区偏移（进程内缓存一次，避免多线程探测失败致时间戳跳跃）。
+/// 本地时区偏移，进程内缓存一次。
 static LOCAL_OFFSET: std::sync::OnceLock<time::UtcOffset> = std::sync::OnceLock::new();
 
 fn now_str(fd: &[time::format_description::FormatItem<'static>]) -> String {
@@ -28,7 +28,7 @@ pub struct Logger {
 
 struct LoggerInner {
     seq: u64,
-    /// VecDeque 满员淘汰 O(1)。
+    /// 满员时 O(1) 淘汰。
     buf: VecDeque<Entry>,
     echo_stdout: bool,
 }
@@ -49,7 +49,7 @@ impl Logger {
         }
     }
 
-    /// 转 LogFn 闭包（多任务共享同一把环形缓冲锁）。
+    /// 共享环形缓冲的日志闭包。
     pub fn log_fn(&self) -> crate::util::LogFn {
         let l = self.clone();
         Arc::new(move |msg: &str| l.log(msg))
@@ -61,7 +61,7 @@ impl Logger {
             now_str(format_description!("[hour]:[minute]:[second]")),
             msg
         );
-        // 启动打点不进环形缓冲，也不落盘；headless 下只回显 stdout 供排障。
+        // 启动打点不进缓冲和磁盘，headless 回显 stdout。
         if msg.starts_with("[启动]") {
             if self.inner.lock().unwrap().echo_stdout {
                 println!("{line}");
@@ -81,13 +81,13 @@ impl Logger {
             });
             g.echo_stdout
         };
-        // stdout 回显仅 headless 调试：GUI 构建 stdout 重定向会把浏览痕迹落盘。
+        // 仅 headless 回显 stdout，避免 GUI 把浏览痕迹落盘。
         if echo {
             println!("{line}");
         }
     }
 
-    /// seq 不清零（避免增量客户端日志序错乱）。
+    /// 清空时 seq 不清零，避免增量客户端错序。
     pub fn clear(&self) {
         self.inner.lock().unwrap().buf.clear();
     }

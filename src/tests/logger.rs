@@ -23,7 +23,7 @@ fn ring_evicts_oldest_keeps_window() {
     assert_eq!(tail.len(), LOG_BUFFER_SIZE - 1);
 }
 
-/// 启动打点不进 WebUI 日志流。
+/// 启动打点不进日志流。
 #[test]
 fn boot_lines_never_reach_webui() {
     let lg = Logger::new(false);
@@ -34,11 +34,11 @@ fn boot_lines_never_reach_webui() {
     assert_eq!(entries.len(), 1, "只有普通日志进环形缓冲");
     assert!(entries[0].1.contains("[MITM]"));
     assert!(entries.iter().all(|e| !e.1.contains("[启动]")));
-    // 序号不因被丢弃的行产生空洞：拉取游标仍连续可判。
+    // 被丢弃行不造成序号空洞。
     assert_eq!(latest, 1);
 }
 
-/// 清空只清缓冲，seq 保持单调。
+/// 清空只清缓冲，seq 仍单调递增。
 #[test]
 fn clear_empties_buffer_keeps_seq_monotonic() {
     let lg = Logger::new(false);

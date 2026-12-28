@@ -8,7 +8,7 @@ use crate::server::upstream::h2_send;
 use crate::util::lock;
 use std::sync::atomic::AtomicU32;
 
-/// 造合法 H2Upstream：本机 duplex 对拉 h2 握手，无真网。
+/// 用本机 duplex 构造 H2Upstream。
 async fn mk_up(ip: &str) -> H2Upstream {
     let (client_io, server_io) = tokio::io::duplex(4096);
     tokio::spawn(async move {
@@ -21,7 +21,7 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
 }
 
-/// 造能回 200 并把 `:authority` 回显到响应头的活连接。
+/// 构造回显 :authority 的活连接。
 async fn live_conn(ip: &str) -> H2Upstream {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -51,7 +51,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
 }
 
-/// 池按 id 存：一条通道一个坑，同 IP 两条也各占一坑、互不覆盖。
+/// 池按通道 id 存储，互不覆盖。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn one_channel_one_slot_by_id() {
@@ -88,7 +88,7 @@ async fn one_channel_one_slot_by_id() {
     );
 }
 
-/// 在途计数跟着响应体走：body 没消费完算占用，丢弃后必须归还，不能留幽灵占位。
+/// 在途计数随响应体消费或丢弃归还。
 #[tokio::test]
 async fn inflight_count_follows_response_body_lifecycle() {
     let ip = "9.9.4.3";
@@ -106,7 +106,7 @@ async fn inflight_count_follows_response_body_lifecycle() {
     assert_eq!(up.inflight.load(order), 0, "body 丢弃后必须归还槽位");
 }
 
-/// v2 复用单元 = IP：给定候选 IP 集合，池里任一命中都可复用，:authority 保持目标 host。
+/// 同 IP 通道可跨 host 复用。
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn shared_conn_keeps_target_authority_across_hosts() {
@@ -117,7 +117,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
     let donor = live_conn(ip).await;
     let donor_id = donor.id;
     store_h2(donor);
-    // 同一 IP 先后服务两个不同的目标 host。
+    // 同一 IP 服务两个 host。
     for target in [
         "avatars.test-authority.githubusercontent.com",
         "raw.test-authority.githubusercontent.com",
@@ -142,7 +142,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
     let _ = lock(conn_pool()).remove(&donor_id);
 }
 
-/// 一次性探针（手动跑真网）：每个边缘 IP 对每个内容域名建 h2 发 HEAD 看状态码；cargo test --features manual-probes probe_content_edges -- --nocapture
+/// 手动探针：检查边缘 IP 对内容域名的状态码。
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_content_edges() {
@@ -153,7 +153,7 @@ async fn probe_content_edges() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    // 真实资源路径：只有能取到内容才算"支持"，根路径的 404/302 说明不了问题。
+    // 用真实资源路径判断支持性。
     let domains = [
         ("avatars.githubusercontent.com", "/u/1?v=4"),
         ("raw.githubusercontent.com", "/git/git/master/README.md"),
@@ -221,7 +221,7 @@ async fn probe_content_edges() {
     }
 }
 
-/// 一次性探针（手动跑真网）：为 4 个无边域名实测候选 IP 与证书锚点；cargo test --features manual-probes probe_new_hosts -- --nocapture
+/// 手动探针：实测无边域名候选 IP。
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_new_hosts() {
@@ -297,7 +297,7 @@ async fn probe_new_hosts() {
     }
 }
 
-/// 一次性探针：同一连接（SNI=api.mcp）改发其它 :authority 看是否 421，决定池能否按 IP 复用不同 SNI 节点；cargo test --features manual-probes probe_cross_sni_reuse -- --nocapture
+/// 手动探针：检查跨 SNI 复用是否返回 421。
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_cross_sni_reuse() {
@@ -336,7 +336,7 @@ async fn probe_cross_sni_reuse() {
     }
 }
 
-/// 一次性探针：验证基线节点是否服务三个域名；cargo test --features manual-probes probe_baseline_actions -- --nocapture
+/// 手动探针：验证基线节点服务域名。
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_baseline_actions() {
@@ -388,7 +388,7 @@ async fn probe_baseline_actions() {
     }
 }
 
-/// 通道自己断掉必须自己从池除名。
+/// 通道断开后须自行从池移除。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn conn_end_removes_itself_from_pool() {
@@ -400,7 +400,7 @@ async fn conn_end_removes_itself_from_pool() {
 
     let ip = "9.9.9.5";
 
-    // 内存 duplex 对拉：server 握完手即 abort，客户端读到 EOF。
+    // 内存 duplex 服务端握手后 abort。
     let (client_io, server_io) = tokio::io::duplex(4096);
     let mut server = tokio::spawn(async move {
         let _ = h2::server::handshake(server_io).await;
@@ -428,11 +428,11 @@ async fn conn_end_removes_itself_from_pool() {
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         log: Arc::new(|_| {}),
     });
-    // 给 server 握完手的时间再 abort。
+    // 握手完成后 abort 服务端。
     let _ = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
     server.abort();
 
-    // 轮询到驱动任务把自己从池里摘走。
+    // 等待驱动任务自摘出池。
     let mut gone = false;
     for _ in 0..100 {
         if lock(conn_pool()).get(&id).is_none() {
@@ -450,7 +450,7 @@ async fn conn_end_removes_itself_from_pool() {
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// get_or_build：池里有闲通道直接骑（fresh=false），不拨号。
+/// 池内命中直接复用，不拨号。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn get_or_build_rides_pool_channel_without_dialing() {
@@ -458,7 +458,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    // IP 须在路由表候选里，pick 才看得见。
+    // IP 须在路由表候选中。
     let ip = crate::robot::route::dial_targets("github.com")
         .expect("种子表必有 github.com 行")[0]
         .ip
@@ -476,14 +476,14 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 带括号排除的使用说明按完整规则匹配：未被排除的子域命中复用，被排除的子域不复用（排除项真正生效）。
+/// 使用说明的括号排除项在复用匹配中生效。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn cached_for_host_matches_bracketed_host_rule() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // 清场：只留本次这条，避免前序用例残留通道干扰断言。
+    // 清场只留本次通道。
     lock(conn_pool()).clear();
     crate::robot::route_store::install_seed_routes();
     let raw = crate::robot::route_store::seed_db()
@@ -496,26 +496,26 @@ async fn cached_for_host_matches_bracketed_host_rule() {
     let id = up.id;
     store_h2(up);
 
-    // 未被排除的子域：复用这条通道。
+    // 未排除子域可复用。
     let got = cached_for_host("avatars.githubusercontent.com")
         .expect("未被排除的子域应按完整规则命中");
     assert_eq!(got.id, id, "应取到池里那条通道");
 
-    // 被括号排除的子域：不能复用（否则排除项白写，请求会被送给不服务它的通道）。
+    // 被排除子域不可复用。
     let blocked = cached_for_host("render.githubusercontent.com");
     assert!(blocked.is_none(), "render 在括号排除名单里，不应命中这条通道");
 
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 失败记账：note_failure 一律清空游标 + 该 IP 延迟沉底（复用/新拨同等待遇）。
+/// 失败记账清空游标并将 IP 延迟沉底。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn note_failure_clears_cursor_and_sinks_ip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // 清场：游标清零、边冷却清空，断言不依赖前序状态。
+    // 清场复位游标与冷却。
     crate::robot::route_store::install_seed_routes();
     crate::robot::hands::serial_install(&[]);
     let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
@@ -525,11 +525,11 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .expect("路由行存在")
         .key
         .clone();
-    // 前提：先驻留 head 且给它非零延迟，才能验证失败后是被清空而非填下一个。
+    // 先驻留 head 并赋予非零延迟。
     crate::pool::cursor_note("github.com", &head);
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
-    // 复用腿的失败也必须作废——这是本次改动的核心。
+    // 复用失败同样作废游标。
     crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key),
@@ -546,4 +546,4 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
     let _ = lock(conn_pool()).remove(&up.id);
 }
 
-// 无看护保活任务：连接死亡由请求结果发现。
+// 无保活任务，连接死亡由请求结果发现。

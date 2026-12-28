@@ -1,8 +1,8 @@
-//! resolve 模块纯逻辑测试：DoH 应答骨架、A 记录与 ECH 公钥解析；解析不到给出说得清的错。
+//! DoH 应答与 ECH 公钥解析测试。
 
 use super::{ech_from_json, ech_from_record};
 
-/// 标准答案：cloudflare-ech.com 的 type65 记录（阿里 DoH JSON 版式）。
+/// 标准 type65 记录样例。
 #[test]
 fn parses_ech_from_https_answer() {
     let body = r#"{"Status":0,"TC":false,"RD":true,"RA":true,"AD":false,"CD":false,
@@ -13,7 +13,7 @@ fn parses_ech_from_https_answer() {
     assert_eq!(cfg, b"foobar");
 }
 
-/// 多条 Answer 时跳过非 65 类型；ech 不在首条也能拿到。
+/// 多条 Answer 中跳过非 65 记录。
 #[test]
 fn picks_type65_among_answers() {
     let body = r#"{"Status":0,
@@ -26,7 +26,7 @@ fn picks_type65_among_answers() {
     assert_eq!(cfg, b"foob");
 }
 
-/// 记录里没有 ech 参数 → 明说；NODATA（无 Answer）→ 明说；Status 非 0 → 明说。
+/// 缺 ech、NODATA 或非零 Status 均明确报错。
 #[test]
 fn errors_are_speakable() {
     let no_ech = r#"{"Status":0,"Answer":[{"name":"x.com","type":65,"TTL":300,"data":"1 . alpn=h2"}]}"#;
@@ -38,7 +38,7 @@ fn errors_are_speakable() {
     assert!(ech_from_json("不是JSON").unwrap_err().contains("JSON"));
 }
 
-/// ech_from_record 单条记录级：带引号/裸 token 都吃；空参数报错。
+/// 单条记录解析支持引号与裸 token，空参数报错。
 #[test]
 fn record_level_extraction() {
     assert_eq!(

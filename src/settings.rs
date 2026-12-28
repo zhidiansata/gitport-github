@@ -1,4 +1,4 @@
-//! 自启注册表 / 关窗到托盘 / 分流开关（settings.json 持久化）/ 系统代理 PAC 接管。
+//! 设置持久化、系统代理接管与 git 代理配置管理。
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,19 +15,19 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "gitport-github";
 const INTERNET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// 域名压缩能力：查表四档取值 + 未知(Any)。Any 不落盘，表示"没测过，全发 br,zstd,gzip,deflate 后观察"。
+/// 域名压缩能力，Any 表示未知且不落盘。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {
     Br,
     Zstd,
     Gzip,
     Deflate,
-    /// 未知：全发 br,zstd,gzip,deflate，拿到响应后观察记下。
+    /// 未知：全发常见编码并观察结果。
     Any,
 }
 
 impl Encoding {
-    /// 按标记与客户端解压能力取交集得 accept-encoding；无交集则不写头（上游回明文）；未知（Any）按 br, zstd, gzip, deflate 顺序拼出客户端支持的档位。
+    /// 按标记与客户端能力取交集生成 accept-encoding。
     pub fn accept_value(
         self,
         client_br: bool,
@@ -60,8 +60,7 @@ impl Encoding {
     }
 }
 
-/// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（界面新增自动写 {mirror}/{url}，可手改）。
-/// 初始镜像表只写在发布包 settings.json 的 config.workerMirrors 里，代码不留种子表。
+/// 镜像条目：地址、开关与 URL 模板，代码不内置种子表。
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct WorkerMirror {
@@ -70,11 +69,11 @@ pub struct WorkerMirror {
     pub template: String,
 }
 
-/// 进程内设置真源，按四分区惰性加载；持守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
+/// 进程内设置真源，四分区惰性加载；持锁时勿重入读取。
 static SETTINGS: OnceLock<Mutex<LazySettings>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// 保存互斥：写盘、延迟计时与退出补写共用，防旧快照覆写。
+/// 保存互斥锁，防旧快照覆写。
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 struct SaveWait {
     pending: bool,
@@ -98,7 +97,7 @@ pub fn init_exe_dir(dir: &Path) {
     let _ = EXE_DIR.set(dir.to_path_buf());
 }
 
-/// 本进程 exe 文件名，用于判定自启项是否指向自身。
+/// 当前 exe 文件名。
 pub fn exe_name() -> String {
     std::env::current_exe()
         .ok()
@@ -106,7 +105,7 @@ pub fn exe_name() -> String {
         .unwrap_or_default()
 }
 
-/// exe 所在目录（缓存/配置落盘基准）。
+/// exe 所在目录。
 pub fn exe_dir() -> PathBuf {
     EXE_DIR.get().cloned().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -123,7 +122,7 @@ pub fn download_path() -> String {
     settings().config().download_path.clone()
 }
 
-/// 保存下载目录（设置页手填后调用），入口先经 normalize_dir 清洗。
+/// 保存下载目录，入口先清洗路径。
 pub fn set_download_path(p: String) -> Result<(), String> {
     update_config(
         |c| c.download_path.clone(),
@@ -132,7 +131,7 @@ pub fn set_download_path(p: String) -> Result<(), String> {
     )
 }
 
-/// 目录串清洗：Windows 显示与落盘统一一道工序；`D:////a//b\` → `D:\a\b`。
+/// 清洗目录串并规范分隔符。
 fn normalize_dir(p: &str) -> String {
     let p = p.trim();
     if p.is_empty() {
@@ -141,20 +140,20 @@ fn normalize_dir(p: &str) -> String {
     let unified = p.replace('/', "\\");
     let mut out = String::with_capacity(unified.len());
     for c in unified.chars() {
-        // 连续分隔符折叠成一个；开头两个反斜杠放行（UNC \\server）。
+        // 折叠连续分隔符，保留 UNC 前缀。
         if c == '\\' && out.ends_with('\\') && out.len() > 1 {
             continue;
         }
         out.push(c);
     }
-    // 去尾分隔符；`C:\` 这类根除外。
+    // 去掉末尾分隔符，根路径除外。
     if out.len() > 3 && out.ends_with('\\') {
         out.pop();
     }
     out
 }
 
-/// 浏览器转交的下载完成后自动收窗（缩回托盘）。
+/// 下载完成后自动收窗。
 pub fn download_done_hide_window() -> bool {
     settings().config().download_done_hide_window
 }
@@ -167,7 +166,7 @@ pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
     )
 }
 
-/// 浏览器转交的下载开始时自动弹出窗口并切到下载页。
+/// 下载开始时自动弹窗并切到下载页。
 pub fn download_open_page() -> bool {
     settings().config().download_open_page
 }
@@ -180,20 +179,20 @@ pub fn set_download_open_page(on: bool) -> Result<(), String> {
     )
 }
 
-// 只动 WinINET 的 AutoConfigURL；ProxyServer/ProxyEnable 永不触碰。
+// 只修改 WinINET 的 AutoConfigURL。
 
 fn pac_url() -> String {
     format!("http://127.0.0.1:{}/proxy.pac", crate::config::webui_port())
 }
 
 fn internet_settings_key() -> Result<RegKey, String> {
-    // 只开读权限：改代理须走 InternetSetOption，KEY_SET_VALUE 会拒绝访问。
+    // 只请求读权限，修改走 InternetSetOption。
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(INTERNET_SETTINGS_KEY, KEY_READ)
         .map_err(|e| format!("打开 Internet Settings 失败: {e}"))
 }
 
-/// AutoConfigURL 只是镜像值，写不进去不算错误。
+/// AutoConfigURL 写入失败不算错误。
 fn mirror_auto_config_url(value: Option<&str>) {
     let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(INTERNET_SETTINGS_KEY, KEY_READ | KEY_SET_VALUE)
@@ -215,7 +214,7 @@ fn get_auto_config_url(key: &RegKey) -> String {
         .unwrap_or_default()
 }
 
-/// 是否本程序的 PAC：`127.0.0.1:端口/proxy.pac`，端口无关。
+/// 判断 PAC 是否由本程序提供。
 fn is_our_pac(cur: &str) -> bool {
     let rest = cur
         .trim()
@@ -233,13 +232,13 @@ fn is_our_pac(cur: &str) -> bool {
         && path == "proxy.pac"
 }
 
-/// 需备份的 PAC：非空且非本次/上次所写。
+/// 判断 PAC 是否需要备份。
 fn should_backup_foreign(cur: &str, pac: &str, last_pac: &str) -> bool {
     let cur = cur.trim();
     !cur.is_empty() && cur != pac.trim() && cur != last_pac.trim()
 }
 
-/// PAC 是否自家写入：last_pac 精确比较，空则退回形状判定。
+/// 判断 PAC 是否为本程序写入。
 fn pac_is_ours(x: &str, last_pac: &str) -> bool {
     let last = last_pac.trim();
     if last.is_empty() {
@@ -248,7 +247,7 @@ fn pac_is_ours(x: &str, last_pac: &str) -> bool {
     x.trim() == last
 }
 
-/// 广播代理设置变更（WinINET 已链上 wininet.dll，无需动态解析）。
+/// 广播代理设置变更。
 fn refresh_wininet() {
     use windows::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
@@ -259,7 +258,7 @@ fn refresh_wininet() {
     }
 }
 
-/// 连接级代理配置：须置 PROXY_TYPE_AUTO_PROXY_URL 位，失败返回 Win32 错误码。
+/// 设置连接级自动代理，失败返回 Win32 错误码。
 fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
     use windows::core::PWSTR;
     use windows::Win32::Networking::WinInet::{
@@ -268,7 +267,7 @@ fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
         INTERNET_PER_CONN_OPTION_LISTW,
     };
 
-    // 字符串调用期间须有效可写。
+    // 字符串在调用期间须有效可写。
     let mut pac_buf: Vec<u16> = pac
         .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
         .unwrap_or_default();
@@ -303,25 +302,25 @@ fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
     }
 }
 
-/// 按开关接管/还原系统代理（幂等），只备份用户配置。
+/// 按开关接管或还原系统代理，只备份用户配置。
 pub fn ensure_system_proxy() -> Result<String, String> {
     let key = internet_settings_key()?;
     let cur = get_auto_config_url(&key);
     let pac = pac_url();
     if github_pac() {
         let before_state = settings().state().clone();
-        // 备份判定以 last_pac 认自己的残留，不用 is_our_pac。
+        // 用 last_pac 识别自身残留。
         let last = before_state.last_pac.clone();
         if should_backup_foreign(&cur, &pac, &last) {
             settings().state().proxy_backup = cur.clone();
         }
-        // 不走 cur == pac 早退：重复设置无副作用。
+        // 不因值相同提前返回。
         apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac))
             .map_err(|code| format!("InternetSetOption 失败(Win32 {code})"))?;
         let note = "已接管".to_string();
-        // 顺带留镜像值供自愈与归属判断。
+        // 写入镜像值供自愈与归属判断。
         mirror_auto_config_url(Some(&pac));
-        // 回读确认镜像值写入；未写入时连接级仍生效，需在返回值说明。
+        // 回读确认镜像值，未写入时在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
         settings().state().last_pac = pac.clone();
         refresh_wininet();
@@ -345,12 +344,12 @@ pub fn ensure_system_proxy() -> Result<String, String> {
     Ok(format!("未开启分流, 已还原; {git_note}"))
 }
 
-/// 还原系统代理：只还原 last_pac 精确匹配的 PAC，别家不碰。
+/// 只还原 last_pac 匹配的系统代理。
 pub fn remove_system_proxy() -> String {
     let git_note = remove_git_proxy();
     let key = match internet_settings_key() {
         Ok(k) => k,
-        // 打不开键须让调用方看见，不得返回正常字符串。
+        // 打不开注册表键必须报错。
         Err(e) => return format!("{git_note}; 系统代理还原失败: {e}"),
     };
     let cur = get_auto_config_url(&key);
@@ -360,20 +359,20 @@ pub fn remove_system_proxy() -> String {
     }
 }
 
-/// 还原只动 last_pac 精确匹配的 PAC；失败保留备份并报错。
+/// 仅还原 last_pac 匹配的 PAC，失败保留备份。
 fn restore_or_clear(key: &RegKey) -> Result<(), String> {
     let before = settings().state().clone();
     let backup = before.proxy_backup.clone();
     let last = before.last_pac.clone();
     let keep_manual = manual_proxy_active(key);
-    // 只排除 last_pac，其余备份一律还原。
+    // 还原除 last_pac 外的备份。
     if !backup.is_empty() && !pac_is_ours(&backup, &last) {
-        // 原用自动配置脚本时连标志位一起还原。
+        // 同时还原自动配置标志位。
         let want = PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL;
         apply_conn_options(want, Some(&backup))
             .map_err(|code| format!("还原 PAC 失败(Win32 {code})"))?;
         mirror_auto_config_url(Some(&backup));
-        // 回读校验：未真还原则保留备份报错，避免丢原配置。
+        // 回读校验，未还原则保留备份并报错。
         let now = get_auto_config_url(key);
         if !now.eq_ignore_ascii_case(backup.trim()) {
             return Err(format!(
@@ -381,7 +380,7 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
             ));
         }
     } else {
-        // 无备份则关闭自动配置脚本（含标志位）。
+        // 无备份时关闭自动配置脚本。
         let flags = if keep_manual {
             PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
         } else {
@@ -389,7 +388,7 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
         };
         apply_conn_options(flags, None)
             .map_err(|code| format!("关闭自动配置失败(Win32 {code})"))?;
-        // 删值后须回读确认，否则残留会被当成用户配置备份。
+        // 删值后回读确认。
         mirror_auto_config_url(None);
         let left = get_auto_config_url(key);
         if !left.trim().is_empty() {
@@ -412,7 +411,7 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
     Ok(())
 }
 
-/// 是否生效的手动代理（ProxyEnable=1 且 ProxyServer 非空）。
+/// 判断是否启用手动系统代理。
 fn manual_proxy_active(key: &RegKey) -> bool {
     let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) != 0;
     let server = key
@@ -421,10 +420,10 @@ fn manual_proxy_active(key: &RegKey) -> bool {
     enabled && !server.trim().is_empty()
 }
 
-/// 仅还原上次写入的 PAC，别家不碰。
+/// 仅还原上次写入的 PAC。
 fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
     let last = settings().state().last_pac.clone();
-    // last_pac 非空即曾接管，镜像被拦也要还原，否则留死 PAC。
+    // last_pac 非空时必须尝试还原。
     if !pac_is_ours(cur, &last) && !is_our_pac(&last) {
         return Ok(());
     }
@@ -451,7 +450,7 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
     update_config(|c| c.win_rect, |c, v| c.win_rect = v, [l, t, w, h])
 }
 
-/// 分区字段更新：值确实变化时请求延迟落盘。
+/// 更新分区字段，变化时延迟落盘。
 fn update_block<T: PartialEq, B>(
     block: impl for<'a> Fn(&'a mut LazySettings) -> &'a mut B,
     get: impl Fn(&B) -> T,
@@ -494,7 +493,7 @@ pub fn set_mitm(on: bool) -> Result<(), String> {
     update_config(|c| c.mitm, |c, v| c.mitm = v, on)
 }
 
-/// 串发游标表：只保留非空游标；路由表已装载时按路由键序排列并丢弃表外旧键。
+/// 串发游标表，丢弃空值、表外旧键并按路由键排序。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
 
@@ -537,13 +536,13 @@ impl<'de> Deserialize<'de> for LastIpTable {
     }
 }
 
-/// 镜像地址清洗+校验（与界面同校验一处）：trim、去尾斜杠；须 https:// 开头且无空格。
+/// 清洗并校验镜像地址。
 fn sanitize_mirror_url(raw: &str) -> Option<String> {
     let u = raw.trim().trim_end_matches('/');
     (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
 }
 
-/// 镜像地址严格校验（读盘不自动清洗）：须 https:// 开头、非空地址、无任何空白、无尾斜杠。
+/// 严格校验镜像地址，读盘不清洗。
 fn valid_mirror_url(url: &str) -> bool {
     url.starts_with("https://")
         && url.len() > "https://".len()
@@ -551,43 +550,43 @@ fn valid_mirror_url(url: &str) -> bool {
         && !url.chars().any(char::is_whitespace)
 }
 
-/// 界面开关与镜像注册表分区；发布模板里现成提供初值，代码不内置默认模板。
+/// 界面开关与镜像注册表。
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ConfigBlock {
     close_to_tray: bool,
     mitm: bool,
     win_rect: [i32; 4],
-    /// 上次使用的下载保存目录。
+    /// 下载保存目录。
     download_path: String,
-    /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
+    /// 下载完成后自动收窗。
     download_done_hide_window: bool,
-    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页。
+    /// 下载开始时自动弹窗并切页。
     download_open_page: bool,
-    /// 镜像注册表：settings.json 永久记录。
+    /// 镜像注册表。
     worker_mirrors: Vec<WorkerMirror>,
 }
 
-/// 系统接管状态分区。
+/// 系统接管状态。
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 struct StateBlock {
     #[serde(rename = "githubPAC")]
     github_pac: bool,
     proxy_backup: String,
-    /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
+    /// git 代理原值备份。
     git_proxy_backup: String,
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
 }
 
 type EncodingTable = HashMap<String, String>;
 
-/// 无需校验区块的恒等校验（lazy_block! 宏第 5 参传入）。
+/// 无需校验的区块恒等校验。
 fn plain<T>(v: T) -> Result<T, String> {
     Ok(v)
 }
 
-/// config 区块校验：镜像注册表逐条查 URL 合法性。
+/// 校验 config 区块的镜像 URL。
 fn validate_config(c: ConfigBlock) -> Result<ConfigBlock, String> {
     for (i, m) in c.worker_mirrors.iter().enumerate() {
         if !valid_mirror_url(&m.url) {
@@ -600,11 +599,11 @@ fn validate_config(c: ConfigBlock) -> Result<ConfigBlock, String> {
     Ok(c)
 }
 
-/// 四分区惰性缓存：未访问的区块保留 JSON 原值，直到对应读取函数首次用到才反序列化。
+/// 四分区惰性缓存，首次读取时反序列化。
 #[derive(Default)]
 struct LazySettings {
     raw: Option<serde_json::Map<String, serde_json::Value>>,
-    /// 上次读入或写入的配置值，用于判断内存值是否真的变了（不计键序与空白）。
+    /// 上次读写快照，用于判断配置是否变化。
     saved_value: Option<serde_json::Value>,
     config: Option<ConfigBlock>,
     state: Option<StateBlock>,
@@ -685,7 +684,7 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 落盘顶视图：四个区块按固定顺序输出，未加载的区块原样带回。
+/// 落盘视图：四区块按固定顺序输出。
 #[derive(Serialize)]
 struct SettingsDoc {
     config: serde_json::Value,
@@ -730,16 +729,16 @@ fn build_doc(g: &mut LazySettings) -> Result<SettingsDoc, String> {
     })
 }
 
-/// 启动钩子：只做系统代理/git 残留自愈，不预读整个 settings.json。
+/// 启动钩子：只自愈系统代理与 git 残留。
 pub fn load() {
     heal_stale_proxy();
-    // git 残留自愈：启动时清掉故障退出的代理/CA 键。
+    // 清理故障退出残留的 git 代理与 CA 键。
     if !github_pac() {
         remove_git_proxy();
     }
 }
 
-/// 模板排版：四区块空行分隔；短数组与镜像对象单行；游标/压缩记忆每键一行。
+/// 按固定风格排版 settings.json 模板。
 fn format_settings(doc: &SettingsDoc) -> String {
     let root = serde_json::to_value(doc).expect("JSON 序列化不会失败");
     let obj = root.as_object().expect("settings 根必须是对象");
@@ -833,7 +832,7 @@ fn format_field_value(v: &serde_json::Value, indent: usize, out: &mut String) {
     }
 }
 
-/// 请求保存：每次改动重置 1 秒等待，静置后再按模板落盘。
+/// 请求保存：防抖 1 秒后落盘。
 fn schedule_save() {
     SAVE_WORKER.call_once(|| {
         std::thread::Builder::new()
@@ -887,7 +886,7 @@ fn save_worker_loop() {
     }
 }
 
-/// 退出前把尚未落盘的真实改动立即补写一次。
+/// 退出前补写未落盘改动。
 pub fn flush() {
     let _guard = lock(&SAVE_LOCK);
     {
@@ -900,9 +899,9 @@ pub fn flush() {
     }
 }
 
-/// 调用方已持 SAVE_LOCK；内存配置值与上次读/写一致时不落盘。
+/// 调用方须持保存锁，配置无变化时跳过写盘。
 fn save_if_changed_locked() -> Result<(), String> {
-    // 持设置锁到写完：避免写盘途中又改内存，造成新值提前落盘。
+    // 持设置锁直到写完，避免旧快照覆盖新值。
     let mut g = settings();
     let doc = build_doc(&mut g)?;
     let current = serde_json::to_value(&doc).expect("JSON 序列化不会失败");
@@ -912,14 +911,14 @@ fn save_if_changed_locked() -> Result<(), String> {
     let json = format_settings(&doc);
     let p = settings_path();
     crate::fsx::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
-    // 每次重收紧：rename 后新文件继承目录 ACL，非旧 DACL。
+    // rename 后重收紧文件 ACL。
     let _ = crate::winsec::restrict_to_current_user(&p.to_string_lossy());
     g.saved_value = Some(current);
     Ok(())
 }
 
 fn heal_stale_proxy() {
-    // 自愈门：开关开着或有备份才碰注册表——关 + 无备份 = 从没摸过系统 PAC。
+    // 仅开关开启或有备份时才操作注册表。
     let (touched, last) = {
         let mut g = settings();
         let st = g.state();
@@ -933,7 +932,7 @@ fn heal_stale_proxy() {
     };
     let cur = get_auto_config_url(&key);
     if cur.is_empty() || !pac_is_ours(&cur, &last) {
-        // 干净或别家的 PAC 不碰，留给 ensure_system_proxy。
+        // 非本程序的 PAC 留给 ensure_system_proxy 处理。
         return;
     }
     let _ = restore_or_clear(&key); // 自愈失败保留备份，下次还能重试
@@ -941,12 +940,12 @@ fn heal_stale_proxy() {
 
 /* ---------- git 全局代理：与 PAC 同款生命周期 ---------- */
 
-/// 写进 git 的代理地址：本地 HTTP CONNECT 入口。
+/// git 使用的本地代理地址。
 fn git_proxy_url() -> String {
     format!("http://127.0.0.1:{}", crate::config::proxy_port())
 }
 
-/// CA 信任键：按 URL 作用域只对 GitHub 系生效，不动全局 sslBackend；键名须全小写（.sslcainfo）。
+/// CA 信任键仅对 GitHub 作用域生效，键名须小写。
 const GIT_CA_KEYS: &[&str] = &[
     "http.https://github.com/.sslcainfo",
     "http.https://codeload.github.com/.sslcainfo",
@@ -956,12 +955,12 @@ const GIT_CA_KEYS: &[&str] = &[
     "http.https://media.githubusercontent.com/.sslcainfo",
 ];
 const GIT_PROXY_KEYS: &[&str] = &["http.proxy", "https.proxy"];
-/// 备份两段的分隔符。
+/// 备份分隔符。
 const GIT_BACKUP_SEP: char = '\u{1}';
 
-// git 全局配置直接编辑 ~/.gitconfig，避免 git.exe 子进程崩溃(0xc0000142)；只按行识别 http 段下的白名单键，其余行按原始字节保留。
+// 直接编辑 ~/.gitconfig，只识别 http 段白名单键，其余字节保留。
 
-/// git 全局配置路径：GIT_CONFIG_GLOBAL > HOME > USERPROFILE。
+/// 定位 git 全局配置路径。
 fn git_config_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("GIT_CONFIG_GLOBAL") {
         if !p.is_empty() {
@@ -976,7 +975,7 @@ fn git_config_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".gitconfig"))
 }
 
-/// 值转义：对 \ " 换行 制表 退格转义，其余原样。
+/// 转义 git 配置值。
 fn git_escape_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len() + 8);
     for c in v.chars() {
@@ -992,7 +991,7 @@ fn git_escape_value(v: &str) -> String {
     out
 }
 
-/// 值反转义；不认识的转义返回 None（该行按原样忽略）。
+/// 反转义 git 配置值，未知转义返回 None。
 fn git_unescape(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
@@ -1013,7 +1012,7 @@ fn git_unescape(s: &str) -> Option<String> {
     Some(out)
 }
 
-/// 只认 `[section]` 与 `[section "subsection"]` 两种段头；section 小写，subsection 原样。
+/// 解析 git 配置段头。
 fn git_parse_section(line: &str) -> Option<(String, Option<String>)> {
     let t = line.trim();
     let rest = t.strip_prefix('[')?.trim_start();
@@ -1058,7 +1057,7 @@ fn git_parse_section(line: &str) -> Option<(String, Option<String>)> {
     Some((section, None))
 }
 
-/// 解析键行，返回 (小写键名, 反转义值, 原缩进)；注释/空行/坏行返回 None。
+/// 解析 git 配置键值行。
 fn git_parse_pair(body: &str) -> Option<(String, String, String)> {
     let t = body.trim_start();
     if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with('[') {
@@ -1127,7 +1126,7 @@ fn git_parse_pair(body: &str) -> Option<(String, String, String)> {
     Some((key, value, indent))
 }
 
-/// 从字节扫描出所有键值（后出现覆盖前出现）；非 UTF-8 行忽略但不影响其他行。
+/// 扫描全部 git 配置键值，后者覆盖前者。
 fn git_scan_pairs(raw: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut section: Option<(String, Option<String>)> = None;
@@ -1161,7 +1160,7 @@ fn git_scan_pairs(raw: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-/// 键名拆段：末点后为键名，首点前为段，中间为子节。
+/// 拆分 git 键名。
 fn git_split_key(key: &str) -> Option<(String, Option<String>, String)> {
     let (head, last) = key.rsplit_once('.')?;
     if head.is_empty() || last.is_empty() {
@@ -1181,7 +1180,7 @@ enum GitEdit {
     Unset,
 }
 
-/// 对字节内容应用键编辑：Set 替换最后一次出现（无则放进对应段或文件尾），Unset 删最后出现；其余行原样。
+/// 编辑 git 配置字节，保留其余行原样。
 fn git_edit_bytes(
     raw: &[u8],
     target: &(String, Option<String>, String),
@@ -1248,7 +1247,7 @@ fn git_edit_bytes(
             let pair_line = format!("\t{tkey} = {}\n", git_escape_value(v));
             let mut out = Vec::with_capacity(raw.len() + pair_line.len() + 64);
             if let Some(si) = last_section {
-                // 插在该段最后（下一个段头之前）。
+                // 插入到对应段末尾。
                 let next_sec = headers
                     .iter()
                     .copied()
@@ -1299,12 +1298,12 @@ fn git_edit_bytes(
     }
 }
 
-/// 读单个 git 键；未设置时 None。
+/// 读取单个 git 键。
 fn git_get(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(key).cloned().filter(|v| !v.is_empty())
 }
 
-/// 读全局键值 map，文件不存在=空；非 UTF-8 行忽略但不影响其他行。
+/// 读取全局 git 配置为键值表。
 fn git_map() -> Result<HashMap<String, String>, String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
@@ -1321,7 +1320,7 @@ fn git_map() -> Result<HashMap<String, String>, String> {
     Ok(m)
 }
 
-/// 写/删一个全局键（替换最后一次出现），改动才落盘；删键不存在不建文件。
+/// 写或删全局 git 键，有改动才写盘。
 fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
@@ -1340,7 +1339,7 @@ fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     Ok(())
 }
 
-/// 判定键该还原/清掉/不动；当前值是别家的则不动。
+/// 判定 git 键应还原、清除还是不动。
 fn git_key_action(current: Option<&str>, ours: &str, backup: &str) -> GitKeyAction {
     match current {
         Some(v) if v == ours => {
@@ -1360,7 +1359,7 @@ enum GitKeyAction {
     Keep,
 }
 
-/// 开关开：备份原值→写入代理与 CA 信任；git 不可用只留说明。
+/// 开启 git 代理：备份原值并写入代理与 CA。
 fn ensure_git_proxy() -> String {
     let Ok(map) = git_map() else {
         return "git 不可用, 跳过代理注入".to_string();
@@ -1385,7 +1384,7 @@ fn ensure_git_proxy() -> String {
     if ca.exists() {
         let ca_str = ca.to_string_lossy().to_string();
         for key in GIT_CA_KEYS {
-            // 用户自己的 CA 信任不动。
+            // 不改动用户已有 CA 信任。
             let cur = git_get(&map, key).unwrap_or_default();
             if cur.is_empty() || cur == ca_str {
                 if let Err(e) = git_edit_key(key, GitEdit::Set(ca_str.clone())) {
@@ -1404,7 +1403,7 @@ fn ensure_git_proxy() -> String {
     }
 }
 
-/// 开关关/退出/自愈：只清我们写的值，有备份则还原。
+/// 关闭 git 代理：只清理本程序写入的值并还原备份。
 fn remove_git_proxy() -> String {
     let map = match git_map() {
         Ok(m) => m,
@@ -1455,7 +1454,7 @@ pub fn last_ips() -> Vec<(String, String)> {
     settings().last_ip().0.clone()
 }
 
-/// 记录驻留 IP 并同步落盘。
+/// 记录驻留 IP 并落盘。
 pub fn set_last_ips(marks: Vec<(String, String)>) {
     let next = LastIpTable::from_marks(marks);
     {
@@ -1494,7 +1493,7 @@ fn autostart_exe_exists(cmdline: &str) -> bool {
     }
 }
 
-/// 读回自启登记的命令行（启动日志用），空串=未登记。
+/// 读取自启命令行，未登记为空串。
 pub fn autostart_state() -> Result<String, String> {
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
@@ -1520,21 +1519,21 @@ pub fn worker_mirrors() -> Vec<WorkerMirror> {
     settings().config().worker_mirrors.clone()
 }
 
-/// 测试专用整表覆盖（隔离用，只改内存）：生产走 set_worker_mirrors。
+/// 测试专用：整表覆盖镜像，仅改内存。
 #[cfg(test)]
 pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
     let mut g = settings();
     g.config().worker_mirrors = list;
 }
 
-/// 镜像清单清洗+去重：逐条校验 URL，保留传入的 template（不补默认值），同 URL 只留首条。
+/// 清洗镜像清单，保留模板并去重。
 fn normalize_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<WorkerMirror>, String> {
     let mut norm: Vec<WorkerMirror> = Vec::new();
     for w in list {
         if w.url.trim().is_empty() {
             continue;
         }
-        // sanitize_mirror_url 自带同一套 trim，外层只挡空串。
+        // 外层只挡空串。
         let Some(u) = sanitize_mirror_url(&w.url) else {
             return Err(format!("镜像地址项以 https:// 开头且不含空格: {}", w.url));
         };
@@ -1550,7 +1549,7 @@ fn normalize_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<WorkerMirror>
     Ok(norm)
 }
 
-/// 整表更新：校验、去重并请求落盘；template 原样存，不兜底。
+/// 更新镜像表：校验去重并落盘，模板不兜底。
 pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
     let norm = normalize_worker_mirrors(list)?;
     let changed = {
@@ -1569,7 +1568,7 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
     Ok(())
 }
 
-/// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用；Any 无码不落盘）。
+/// 压缩编码与配置字符串对照表。
 const ENCODING_CODES: &[(Encoding, &str)] = &[
     (Encoding::Br, "br"),
     (Encoding::Zstd, "zstd"),
@@ -1577,7 +1576,7 @@ const ENCODING_CODES: &[(Encoding, &str)] = &[
     (Encoding::Deflate, "deflate"),
 ];
 
-/// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate" 四态；查不到（含旧档遗留 "none"）即"不知道"（Any）。
+/// 查询域名压缩能力，未知返回 Any。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
     match settings().encoding_table().get(&h).map(|s| s.as_str()) {
@@ -1591,12 +1590,12 @@ pub fn encoding_of(host: &str) -> Encoding {
 }
 
 fn record_in(table: &mut EncodingTable, host: &str, enc: Encoding) -> bool {
-    // Any 无对照码（"不知道"不落盘），写侧不记。
+    // Any 不写盘。
     let Some((_, value)) = ENCODING_CODES.iter().find(|(e, _)| *e == enc) else {
         return false;
     };
     let h = host.to_ascii_lowercase();
-    // 已有结论（含用户手填）不覆盖——既去重又防覆盖。
+    // 已有结论不覆盖。
     if table.contains_key(&h) {
         return false;
     }
@@ -1604,13 +1603,13 @@ fn record_in(table: &mut EncodingTable, host: &str, enc: Encoding) -> bool {
     true
 }
 
-/// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
+/// 仅内存写入未知域名的压缩能力。
 fn record_encoding(host: &str, enc: Encoding) -> bool {
     let mut g = settings();
     record_in(g.encoding_table(), host, enc)
 }
 
-/// 观察记表：内存写入后请求延迟落盘。返回是否真的记了新值（供日志）。
+/// 记录观察到的压缩能力并请求落盘。
 pub fn note_encoding(host: &str, enc: Encoding) -> bool {
     if !record_encoding(host, enc) {
         return false;
@@ -1619,7 +1618,7 @@ pub fn note_encoding(host: &str, enc: Encoding) -> bool {
     true
 }
 
-/// 测试专用：只改内存不落盘（避免测试写真实 settings.json）。
+/// 测试专用：只改内存不写盘。
 #[cfg(test)]
 pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
     let mut g = settings();
@@ -1627,13 +1626,13 @@ pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
     record_in(table, host, enc)
 }
 
-/// 测试专用：清空压缩能力表（隔离用，不落盘）。
+/// 测试专用：清空压缩能力表。
 #[cfg(test)]
 pub fn clear_encoding_table() {
     settings().encoding_table = Some(EncodingTable::default());
 }
 
-/// 测试专用：写一条压缩能力（隔离用，不落盘）。
+/// 测试专用：写入一条压缩能力。
 #[cfg(test)]
 pub fn set_encoding_for_test(host: &str, value: &str) {
     let mut g = settings();

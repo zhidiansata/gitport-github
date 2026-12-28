@@ -1,4 +1,4 @@
-//! 日志降噪钉子：first_time 去重；复用成功/失败按 host 60s 窗口聚合，首条失败立即留痕，窗口到期输出统计并清零重开。
+//! 日志降噪测试：去重与复用连接窗口聚合。
 
 use super::*;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ fn first_time_is_per_tag_and_host() {
     assert!(first_time("ut-other-tag", "a.example"), "不同 tag 应独立");
 }
 
-/// 复用成功：窗口内静默累计，满 60s 后下一次记账输出次数/均耗时/最近 IP，并清零重新计数。
+/// 复用成功记录 60s 后汇总输出。
 #[test]
 fn reuse_success_aggregates_per_window() {
     let (log, lines) = capture();
@@ -45,7 +45,7 @@ fn reuse_success_aggregates_per_window() {
         );
     }
 
-    // 汇总后 n/sum 清零：下一次从 1 次重新累计，不把上个窗口算进去。
+    // 汇总后清零重新计数。
     note_reuse(&log, host, "1.1.1.4", 50);
     assert_eq!(lines.lock().unwrap().len(), 1, "新窗口未满 60s 仍应静默");
     expire_since(&format!("ok\u{1}{host}"));
@@ -57,7 +57,7 @@ fn reuse_success_aggregates_per_window() {
     );
 }
 
-/// 复用失败：首条立即留痕；60s 内累计不刷屏；到期输出超时/断开分类计数并清零重开。
+/// 复用失败首条立即记录，60s 后汇总分类计数。
 #[test]
 fn reuse_failure_first_immediate_then_aggregates() {
     let (log, lines) = capture();
@@ -84,7 +84,7 @@ fn reuse_failure_first_immediate_then_aggregates() {
         assert!(got[1].contains("IP 2.2.2.2"), "实际: {}", got[1]);
     }
 
-    // 清零后下一次又算新窗口首条：必须立刻输出，而不是等 60s。
+    // 清零后下一次视为新窗口首条立即输出。
     note_reuse_failure(&log, host, "2.2.2.3", "eof", budget);
     {
         let got = lines.lock().unwrap();

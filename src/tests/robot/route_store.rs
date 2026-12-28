@@ -1,4 +1,4 @@
-//! routes.json 解析与分段装载测试：坏 JSON 整份空表，合法对象下 ips/routes/intentTable 三段互不连坐。
+//! routes.json 解析与分区独立测试。
 
 use super::*;
 use crate::robot::route::{IpNode, IpSpec};
@@ -41,7 +41,7 @@ fn parse_rejects_non_json_and_non_object() {
     }
 }
 
-/// ips 缺失/非数组/空数组均拒绝；最小合法表可解析。
+/// ips 缺失、非数组或空数组均拒绝。
 #[test]
 fn parse_requires_non_empty_ips() {
     assert!(parse_errors("{}").iter().any(|e| e.contains("缺少 ips")));
@@ -58,7 +58,7 @@ fn parse_requires_non_empty_ips() {
     assert!(doc.intent_table.is_empty());
 }
 
-/// 节点逐项报错：带 ips[序号] 与具体原因。
+/// 节点错误带序号与原因。
 #[test]
 fn parse_rejects_bad_ips_with_position() {
     let cases: &[(&str, &str)] = &[
@@ -82,7 +82,7 @@ fn parse_rejects_bad_ips_with_position() {
     }
 }
 
-/// content 名单：非数组/非字符串/重复/不合规写法均报错；未知 routes 键忽略。
+/// content 名单非法项报错，未知键忽略。
 #[test]
 fn parse_rejects_bad_content_and_ignores_unknown_routes_keys() {
     let base_ips = r#""ips":[{"ip":"1.1.1.1","hosts":["github.com"]}]"#;
@@ -110,7 +110,7 @@ fn parse_rejects_bad_content_and_ignores_unknown_routes_keys() {
     assert_eq!(doc.content, vec!["codeload.github.com".to_string()]);
 }
 
-/// intentTable：合法行按固定四键顺序装表；未知去向/空数组/非字符串/带首尾空白均报错。
+/// intentTable 按固定四键顺序装载，非法行报错。
 #[test]
 fn parse_intent_table_strict_and_ordered() {
     let raw = r#"{
@@ -155,7 +155,7 @@ fn parse_intent_table_strict_and_ordered() {
     }
 }
 
-/// 节点构造：只校验不修改；合法原样保留，latency 缺省 0。
+/// 节点构造只校验不修改，latency 缺省 0。
 #[test]
 fn build_node_keeps_fields_verbatim() {
     let node: IpNode = build_node(spec(
@@ -175,7 +175,7 @@ fn build_node_keeps_fields_verbatim() {
     assert_eq!(node.ech, None);
 }
 
-/// 拒绝条件：不再 trim/转小写/去尾点/去重；错误信息带原因便于日志定位。
+/// 非法节点不自动修正，错误信息带原因。
 #[test]
 fn build_node_rejects_non_canonical_specs() {
     for bad_ip in ["", " 1.1.1.1", "1.2.3.4,5.6.7.8", "1.2.3.4/24", "256.1.1.1", "localhost"] {
@@ -199,7 +199,7 @@ fn build_node_rejects_non_canonical_specs() {
     }
 }
 
-/// 坏节点：本次空路由但日志指出位置，启动不写盘；之后主动保存才覆盖内存表。
+/// 坏节点使本次路由为空且不写盘。
 #[test]
 fn serial_load_invalid_file_uses_good_sections_and_save_overwrites() {
     let _g = crate::pool::TEST_LOCK
@@ -237,14 +237,14 @@ fn serial_load_invalid_file_uses_good_sections_and_save_overwrites() {
     assert_ne!(std::fs::read_to_string(&path).unwrap(), bad, "主动保存应覆盖为内存表");
     assert!(!dir.join("routes.json.bak").exists());
 
-    // 文件不存在：启动空表，主动保存照常写出。
+    // 文件不存在时启动为空表。
     let _ = std::fs::remove_file(&path);
     serial_load(&dir, Vec::new(), None);
     assert!(crate::robot::route::route_for("github.com").is_none());
     save_routes_now();
     assert!(path.exists(), "主动保存应写出文件");
 
-    // 清场：装回种子表。
+    // 装回种子表清场。
     crate::robot::route_store::install_seed_routes();
     let ok = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}]}"#;
     std::fs::write(&path, ok).unwrap();
@@ -252,7 +252,7 @@ fn serial_load_invalid_file_uses_good_sections_and_save_overwrites() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 合法文件：原样装载、启动零写盘、无 .bak。
+/// 合法文件原样装载且不写盘。
 #[test]
 fn serial_load_valid_file_leaves_disk_untouched() {
     let _g = crate::pool::TEST_LOCK
@@ -279,7 +279,7 @@ fn serial_load_valid_file_leaves_disk_untouched() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 分区独立：坏 ips 不影响好 intentTable；坏 content/intentTable 不影响好 ips。
+/// 各分区解析互不影响。
 #[test]
 fn serial_load_sections_isolated() {
     let _g = crate::pool::TEST_LOCK

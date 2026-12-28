@@ -1,7 +1,7 @@
 ﻿use super::*;
 use std::sync::Arc;
 
-// 路由表未装载：测速目标为空 → 立即返回且防重入标志复位（不拨号、无网络）。
+// 空路由表立即返回并复位防重入标志。
 #[tokio::test]
 async fn probe_resets_running_flag_when_table_empty() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -17,7 +17,7 @@ async fn probe_resets_running_flag_when_table_empty() {
     route::install(vec![], Vec::new()); // 清场
 }
 
-// 获得执行权/释放：swap 语义与守卫复位。
+// 测速权获取、释放与守卫复位。
 #[test]
 fn probe_begin_guard_roundtrip() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -28,7 +28,7 @@ fn probe_begin_guard_roundtrip() {
     drop(crate::robot::probe::ProbeGuard);
 }
 
-// 真实拨号：对全部 IP 串发建通道，验证延迟落盘与游标清空。
+// 真实拨号测速并验证延迟落盘与游标清空。
 #[cfg(feature = "manual-probes")]
 #[test]
 fn probe_serial_domains_real_network() {

@@ -1,9 +1,9 @@
-//! 机器人模块测试：内容域判定与尝试顺序。
+//! 机器人测试：内容域判定与尝试顺序。
 
 use super::route::is_content;
 use super::{dial_order, route};
 
-/// 内容域/会话域二分：内容域（含下载域）归竞速；会话域单通道串发。
+/// 内容域归竞速，会话域走串发。
 #[test]
 fn host_classes_split_race_and_session() {
     let _g = crate::pool::TEST_LOCK
@@ -13,7 +13,7 @@ fn host_classes_split_race_and_session() {
 
     assert!(!is_content("github.com"));
     assert!(!is_content("api.github.com"), "api 也是会话域");
-    // 只主站族标 session；githubassets 归竞速域。
+    // 主站族为会话域，githubassets 为内容域。
     assert!(is_content("githubassets.com"));
     assert!(is_content("github.githubassets.com"));
     assert!(!is_content("github.io"));
@@ -22,7 +22,7 @@ fn host_classes_split_race_and_session() {
     assert!(is_content("raw.githubusercontent.com"));
     assert!(is_content("avatars.githubusercontent.com"));
 
-    // codeload 已加进内容域名单，走竞速。
+    // codeload 归内容域竞速。
     assert!(is_content("codeload.github.com"));
     assert!(is_content("objects.githubusercontent.com"));
     assert!(is_content("release-assets.githubusercontent.com"));
@@ -31,7 +31,7 @@ fn host_classes_split_race_and_session() {
         "图片 CDN 靠 content 通配走竞速"
     );
     assert!(is_content("media.githubusercontent.com"));
-    // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。
+    // Fastly 边缘子域清单见 docs/CONFIG.md。
     for h in [
         "docs.github.com",
         "support.github.com",
@@ -51,7 +51,7 @@ fn host_classes_split_race_and_session() {
     assert!(is_content("raw.githubusercontent.com"));
 }
 
-/// 拨号顺序：纯按实测延迟升序；未测(0)的垫底并保持表序；游标不在此插队。
+/// 按延迟升序拨号，未测垫底。
 #[test]
 fn dial_order_is_pure_latency_asc() {
     let _guard = crate::pool::TEST_LOCK

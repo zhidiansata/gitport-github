@@ -19,7 +19,7 @@ fn ca_generate_and_leaf_ctx() {
     );
 }
 
-/// 叶子缓存超限淘汰：清签发时刻最旧的一张，总量守在 LEAVES_CAP。
+/// 叶子缓存超限时淘汰最旧项。
 #[test]
 fn leaf_cache_evicts_oldest_at_cap() {
     let _g = crate::pool::TEST_LOCK
@@ -31,7 +31,7 @@ fn leaf_cache_evicts_oldest_at_cap() {
     let a = load_or_generate(&dir).unwrap();
     let ctx = a.leaf_ctx("github.com").unwrap();
     {
-        // 直填 511 条顶到上限，t0 设为最旧。
+        // 填满至上限，令 t0 最旧。
         let mut leaves = a.leaves.lock().unwrap();
         let now = SystemTime::now();
         for i in 0..LEAVES_CAP - 1 {
@@ -65,7 +65,7 @@ fn tls_acceptor_ok() {
     let _acc = tls_acceptor_of(&a);
 }
 
-// 测试独占路由表与端口，串行锁须跨 await 持有。
+// 串行锁须跨 await 持有。
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_handshake_roundtrip() {
@@ -73,7 +73,7 @@ async fn mitm_handshake_roundtrip() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    // rustls 客户端 ↔ boring 服务端实现互验。
+    // 校验 rustls 客户端与服务端互操作。
     let dir = std::env::temp_dir().join(format!("gitport_hs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = load_or_generate(&dir).unwrap();
@@ -112,7 +112,7 @@ async fn mitm_handshake_roundtrip() {
     srv.await.unwrap();
 }
 
-/// 非受管域 SNI：服务端在 servername 回调直接 fatal alert，客户端握手必须失败。
+/// 非受管域 SNI 握手必须失败。
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_rejects_unmanaged_sni() {
     let dir = std::env::temp_dir().join(format!("gitport_mitm_neg_{}", std::process::id()));
@@ -142,7 +142,7 @@ async fn mitm_rejects_unmanaged_sni() {
     assert!(srv.await.unwrap().is_err(), "服务端应因拒签而握手失败");
 }
 
-/// 并发首握手：锁外签发允许少量重复，双检保证所有请求拿到同一上下文。
+/// 并发首握手应共享同一上下文。
 #[test]
 fn leaf_ctx_concurrent_returns_same_context() {
     let _g = crate::pool::TEST_LOCK
@@ -180,7 +180,7 @@ fn leaf_ctx_concurrent_returns_same_context() {
     }
 }
 
-/// CA 私钥 ACL：仅当前用户与 SYSTEM，不含 Everyone/Users/Authenticated Users（按 SID 判定）。
+/// CA 私钥 ACL 仅含当前用户与 SYSTEM。
 #[test]
 fn ca_key_acl_only_current_user_and_system() {
     let dir = std::env::temp_dir().join(format!("gitport_acl_{}", std::process::id()));
@@ -204,7 +204,7 @@ fn ca_key_acl_only_current_user_and_system() {
     assert!(sids.contains("S-1-5-18"), "应保留 SYSTEM: {sids}");
 }
 
-/// 直接读文件 DACL 的 ACE SID（不依赖 PowerShell 模块，测试环境免外部进程）。
+/// 直接读取文件 DACL 的 ACE SID。
 fn read_dacl_sids(path: &std::path::Path) -> Vec<String> {
     use std::ffi::c_void;
     use windows::core::{HSTRING, PWSTR};

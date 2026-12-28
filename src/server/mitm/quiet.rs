@@ -1,4 +1,4 @@
-//! 样板日志降噪：隧道/首包 Range 等每请求重复的行同 host 只留首条；复用连接的成功/失败记账按每 host 60s 窗口聚合成一行（同一张表，键带 tag 区分）。
+//! 日志降噪：重复样板日志按 host 限流，连接记账每 60s 聚合。
 
 use crate::server::upstream::ERR_BUDGET_TIMEOUT;
 use crate::util::LogFn;
@@ -11,7 +11,7 @@ fn seen() -> &'static Mutex<HashSet<String>> {
     S.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// 每 host 60s 日志窗口：次数 / 附加计数（成功=毫秒和，失败=超时数）/ 窗口起点 / 最近 IP / 最近文案。
+/// 每 host 60s 日志窗口统计。
 struct Win {
     n: u64,
     sum: u64,
@@ -37,7 +37,7 @@ fn windows() -> &'static Mutex<HashMap<String, Win>> {
     W.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 样板是否首现；表满整盘清空（纯日志用途）。
+/// 判断样板日志是否首次出现。
 pub(crate) fn first_time(tag: &str, host: &str) -> bool {
     let mut g = seen().lock().unwrap();
     if g.len() >= 512 {
@@ -46,7 +46,7 @@ pub(crate) fn first_time(tag: &str, host: &str) -> bool {
     g.insert(format!("{tag}\u{1}{host}"))
 }
 
-/// 复用记账共用骨架：表满清空 → 取/建本 host 窗口 → 计数 + 记最近 IP → 交给调用方补差异。
+/// 复用连接记账公共流程。
 fn with_window(key: String, ip: &str, f: impl FnOnce(&mut Win)) {
     let mut g = windows().lock().unwrap();
     if g.len() >= 128 {
@@ -58,7 +58,7 @@ fn with_window(key: String, ip: &str, f: impl FnOnce(&mut Win)) {
     f(e);
 }
 
-/// 复用连接成功记账：每 host 每 60s 汇总一行（含最近 IP）。
+/// 复用连接成功记账。
 pub(super) fn note_reuse(log: &LogFn, host: &str, ip: &str, ms: u64) {
     with_window(format!("ok\u{1}{host}"), ip, |e| {
         e.sum += ms;
@@ -76,8 +76,7 @@ pub(super) fn note_reuse(log: &LogFn, host: &str, ip: &str, ms: u64) {
     });
 }
 
-/// 复用失败记账：首条立刻留痕，之后每 60s 汇总一行（次数/超时/断开/最近 IP）。
-/// 文案分断链（连接已没）与超时（对端不答，烧满预算）——不可混为一谈。
+/// 复用连接失败记账，区分断链与超时。
 pub(super) fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Duration) {
     let timeout = why == ERR_BUDGET_TIMEOUT;
     let text = if timeout {

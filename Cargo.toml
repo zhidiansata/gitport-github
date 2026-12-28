@@ -28,8 +28,8 @@ brotli-decompressor = "4"
 ruzstd = "0.8"
 tokio-util = "0.7"
 bytes = "1"
-# 单文件 SQLite 缓存库（bundled：编入 SQLite，不依赖系统库）。
-rusqlite = { version = "0.32", features = ["bundled"] }
+# 缓存文件按 URL SHA-256 命名。
+sha2 = "0.10"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

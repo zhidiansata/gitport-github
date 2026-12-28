@@ -1,4 +1,4 @@
-//! 镜像模板填充钉子：{url_noscheme} 去协议保路径，旧模板 {url}/{url_enc} 行为不变。
+//! 镜像模板填充测试。
 
 use super::{fill_template, UNRESERVED_SET};
 use percent_encoding::utf8_percent_encode;

@@ -1,6 +1,4 @@
-//! 内置下载器：探路 → 起跑 3s 认准 ECT 最小镜像 → 胜出片留 2MB → 从磁盘缺口均分 32 份交付 →
-//! 当前镜像失败由 ECT 次小顶上（仍从磁盘缺口重推，不从头）。无派发器、加速器、对账、切尾、回队。
-//! mod.rs 主流程；worker.rs 来源机器人（拨号、探路、ECT）；channel.rs 流子任务（发 Range、写盘）。
+//! 内置下载器：探路选优，测速认准后按磁盘缺口分片交付，失败由次优镜像顶上。
 mod channel;
 mod coverage;
 mod template;
@@ -17,7 +15,7 @@ use worker::{Branch, ProbeMsg, Source, host_of, probe_task, routed, source_order
 use crate::util::{lock, LogFn};
 
 const SLICE_COUNT: u64 = 32;
-// 整个探路阶段（拨号到分出分支）共用的时间预算。
+// 探路阶段共用时间预算。
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const PICK_AT: Duration = Duration::from_secs(3);
 const FAILOVER_TO: Duration = Duration::from_secs(2);
@@ -25,15 +23,15 @@ const FAILOVER_MIN: u64 = 1 << 20;
 const WINNER_KEEP: u64 = 2 << 20;
 const NO_PROGRESS_TO: Duration = Duration::from_secs(60);
 const MAIN_TICK: Duration = Duration::from_millis(200);
-// 200 流式单源整包一条流、无换源兜底，单帧等待放到 30s。
+// 200 单源流式下载，单帧等待上限 30s。
 const STREAM_FRAME_BUDGET: Duration = Duration::from_secs(30);
 
 pub type Shared = Arc<Mutex<Coverage>>;
 
-/// 单任务闸门：tmp 临时文件、进度槽、发布收尾都是单份的，进行中拒绝二次启动。
+/// 单任务闸门：进行中拒绝再次启动。
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// 任务收尾复位运行标志；panic 走 unwind 的 Drop 也复位，不留死闸。
+/// 任务结束或 panic 时复位运行标志。
 struct RunningGuard;
 impl Drop for RunningGuard {
     fn drop(&mut self) {
@@ -41,7 +39,7 @@ impl Drop for RunningGuard {
     }
 }
 
-/// 下载入口：浏览器转交 / 下载页手输 URL 共用；只写内存进度，不落日志/状态文件。
+/// 下载入口，只维护内存进度。
 pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     if RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -54,12 +52,12 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
         .into_iter()
         .filter(|m| m.on)
         .map(|m| {
-            // 模板以文件为准：随包内置与界面新增的条目都带写法；空模板属配置残缺，原样拼出让错误可见。
+            // 模板以配置为准，空模板原样拼接。
             let full = fill_template(m.template.clone(), &m.url, &url);
             (host_of(&m.url).unwrap_or_else(|| m.url.clone()), full)
         })
         .collect();
-    // 直连来源：原地址的域名在路由表里才加（robot 才能拨）
+    // 原域名在路由表内才加直连来源。
     if host_of(&url).is_some_and(|h| routed(h.split(':').next().unwrap_or(&h))) {
         mirrors.push(("直连".to_string(), url.clone()));
     }
@@ -73,7 +71,7 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     let tmp = exe_dir.join(".cache").join("tmp").join("download.part");
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
     crate::webui::reset_download_status();
-    // 浏览器转交的下载：开关开着就弹出窗口并切到下载页；手动开始的下载人已在下载页，不弹。
+    // 浏览器转交的下载按开关弹窗并切到下载页。
     if handoff && crate::settings::download_open_page() {
         crate::desktop::show_download_page_via_proxy();
     }
@@ -97,7 +95,7 @@ async fn run(
         .map(|(label, full)| Arc::new(Source::new(label, full)))
         .collect();
     let result = run_inner(&url, handoff, &log, &sources, &cov, &save_dir).await;
-    // 收尾：关掉各来源的直连通道；镜像随句柄释放自然关
+    // 收尾时关闭各来源直连通道。
     for s in &sources {
         s.shutdown(&log);
     }
@@ -120,14 +118,14 @@ async fn run_inner(
         sources.len()
     ));
 
-    // 1. 来源线程各自拨一条常驻 h2、拨好立刻探路；第一份合法响应头定分支
+    // 1. 各来源拨号并探路，首份合法响应头定分支。
     let (tx, rx) = mpsc::channel::<ProbeMsg>(sources.len());
     for (idx, s) in sources.iter().enumerate() {
         tokio::spawn(probe_task(idx, s.clone(), tx.clone(), log.clone()));
     }
     drop(tx);
     let branch = await_branch(rx, &sources, log).await?;
-    // 206：探路只留首包，胜者首包先落盘，起跑从首包末尾接着分
+    // 206 分支：胜者首包落盘，之后从首包末尾续传。
     let (first, total, name) = match branch {
         Branch::Stream { total, name, recv } => {
             let name = if name.is_empty() {
@@ -157,7 +155,7 @@ async fn run_inner(
     }
     publish(cov, "下载中", 0, false, None, handoff);
 
-    // 3. 起跑：拨上的来源均分首包之后的区间，各领一片跑 3s 出实测轨迹；3 秒从起跑流发出起算
+    // 3. 起跑：各来源分片试跑 3s 生成速度轨迹。
     let alive: Vec<usize> = sources
         .iter()
         .enumerate()
@@ -190,7 +188,7 @@ async fn run_inner(
         spans.len()
     ));
 
-    // 4. 主循环：3s 认准 / 均分交付 / 失败由 ECT 次小顶上 / 收尾
+    // 4. 主循环：认准来源、均分交付、失败换源并收尾。
     let mut committed = false;
     let mut cur = 0usize; // 当前在用的来源：换源日志报的是它
     let mut tried = vec![false; sources.len()];
@@ -226,7 +224,7 @@ async fn run_inner(
             return Ok(());
         }
         if !committed && t0.elapsed() >= PICK_AT {
-            // 只有有了 ECT 才认准：还没有任何来源有时间轴，就下一拍再看
+            // 没有来源产生 ECT 时下一拍再判断。
             let ranked = source_order(
                 &sources,
                 &start_spans,
@@ -286,7 +284,7 @@ async fn run_inner(
     }
 }
 
-/// 探路阶段取下一条上报：整个探路共用 PROBE_BUDGET；通道关了说明探路任务全退了。
+/// 读取探路上报，通道关闭表示任务全部退出。
 async fn next_msg(
     rx: &mut mpsc::Receiver<ProbeMsg>,
     since: Instant,
@@ -305,10 +303,7 @@ async fn next_msg(
         })
 }
 
-/// 等出探路分支。第一份合法响应头定分支：
-/// 200 不支持分片 → 保留最先给头的来源的流，其余探路流全掐；
-/// 206 支持分片 → 谁的首帧先到谁胜出，其余探路流全掐；分支定了之后别的来源的另一类头一律不理会。
-/// 返回时结果通道随之关闭，落选的探路任务看到通道已关即静默收场。
+/// 由首份合法响应头确定 200/206 分支并选定来源。
 async fn await_branch(
     mut rx: mpsc::Receiver<ProbeMsg>,
     sources: &[Arc<Source>],
@@ -326,7 +321,7 @@ async fn await_branch(
     loop {
         match next_msg(&mut rx, t0, sources).await? {
             ProbeMsg::Head => ranged = true,
-            // 分支已定为分片时别的来源回的 200 不理会，流丢掉即掐
+            // 已定为分片时忽略其他来源的 200。
             ProbeMsg::Stream { idx, total, name, recv } => {
                 if !ranged {
                     cut_others(idx);
@@ -355,7 +350,7 @@ async fn await_branch(
     }
 }
 
-/// 200 流式单源：不支持 Range 时顺序写到底；总长可能没有（边打包边发），读到流结束即完成。
+/// 200 单源顺序下载，读到流结束即完成。
 async fn stream_to_end(
     cov: &Shared,
     save_dir: &str,
@@ -389,7 +384,7 @@ async fn stream_to_end(
         pos += chunk.len() as u64;
         publish(cov, "下载中", 0, false, None, handoff);
     }
-    // 已知总长时字节数必须吻合：上游截断不交残件报"完成"。
+    // 已知总长时字节数不符按失败处理。
     if let Some(t) = total {
         if pos != t {
             return Err(format!("文件长度不符: 实际 {pos}, 期望 {t}"));
@@ -402,7 +397,7 @@ async fn stream_to_end(
     Ok(())
 }
 
-/// 掐其余流；首次认准时胜出片留 WINNER_KEEP 剩余，多的切下来；随后从磁盘缺口均分交付。
+/// 认准来源后停掉其余流，保留胜出片后按缺口均分交付。
 #[allow(clippy::too_many_arguments)]
 async fn commit(
     sources: &[Arc<Source>],
@@ -414,17 +409,17 @@ async fn commit(
     log: &LogFn,
     tried: &mut [bool],
 ) {
-    // 只掐其它流（立标记 + 物理断流）；胜者那条起跑流从头到尾不动、不重建
+    // 只掐其他流，胜出流不重建。
     let win = if keep_winner { start_ctrl[idx].clone() } else { None };
     let mut stopped = Vec::new();
     for s in sources {
         stopped.extend(s.kill_streams(win.as_ref()));
     }
-    // 等被掐的流真正退出（最多再写手里已到的那一帧）再取缺口：快照一定排在所有写入之后
+    // 等被掐流退出后再取缺口快照。
     for t in stopped {
         let _ = t.await;
     }
-    // 胜出片留 2MB 剩余，多的切下来；若已落盘盖满则直接收工
+    // 胜出片保留剩余 2MB，已覆盖全量则直接结束。
     let keep = match (&win, start_spans[idx]) {
         (Some(ctrl), Some(sp)) => {
             let orig_end = ctrl.cur_end.load(Ordering::Relaxed);
@@ -451,7 +446,7 @@ async fn commit(
     };
     tried[idx] = true;
 
-    // 从磁盘已落盘字节推缺口：扣掉胜出片保留段，其余均分 sliceCount 份
+    // 从落盘字节推缺口并均分为 sliceCount 份。
     let gaps = lock(cov).gaps();
     let gaps = subtract_span(gaps, keep);
     let remain: u64 = gaps.iter().map(|s| s.end - s.start).sum();
@@ -491,7 +486,7 @@ async fn commit(
     }
 }
 
-/// q=⌊S/x⌋、r=S-qx：r 片 q+1、x-r 片 q，首尾相接。
+/// 均分 S 字节为 x 片，余数分给前 r 片。
 fn cut_even_spans(start: u64, end: u64, x: u64) -> Vec<Span> {
     let s = end.saturating_sub(start);
     if s == 0 || x == 0 {
@@ -513,7 +508,7 @@ fn cut_even_spans(start: u64, end: u64, x: u64) -> Vec<Span> {
     out
 }
 
-/// 从缺口里扣掉胜出片保留段。
+/// 从缺口中扣除胜出片保留段。
 fn subtract_span(gaps: Vec<Span>, keep: Option<Span>) -> Vec<Span> {
     let Some(k) = keep else {
         return gaps;
@@ -543,7 +538,7 @@ fn subtract_span(gaps: Vec<Span>, keep: Option<Span>) -> Vec<Span> {
     out
 }
 
-/// 把总缺口字节按 q=⌊S/32⌋、r=S-32q 均分后顺序铺回实际缺口区间。
+/// 将总缺口均分为 32 份并铺回实际区间。
 fn gaps_even_spans(gaps: Vec<Span>, x: u64) -> Vec<Span> {
     let total: u64 = gaps.iter().map(|s| s.end - s.start).sum();
     let lengths = cut_even_spans(0, total, x);
@@ -588,7 +583,7 @@ fn publish(cov: &Shared, stage: &str, speed: u64, finished: bool, error: Option<
     }));
 }
 
-/// URL 末尾文件名（去掉 query）。
+/// 取 URL 末尾文件名，忽略 query。
 fn file_name_of(url: &str) -> String {
     let path = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let path = path.split('?').next().unwrap_or(path);

@@ -1,4 +1,4 @@
-/// 保存目录清洗：统一反斜杠、折叠连续分隔符、去尾（根除外）；UNC 开头保留。
+/// 目录清洗统一反斜杠并保留 UNC。
 #[test]
 fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("D:////下载////Programs"), "D:\\下载\\Programs");
@@ -42,7 +42,7 @@ fn parse_last_ip(raw: &str) -> LastIpTable {
     parse_block(raw, "lastIp", plain).unwrap()
 }
 
-/// 四分区模板解析往返不得丢 workerMirrors 与其他分区。
+/// 模板解析往返不丢各分区。
 #[test]
 fn parse_keeps_mirrors() {
     let raw = r#"{
@@ -83,7 +83,7 @@ fn parse_keeps_mirrors() {
     assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
-/// 备份判定：别家同形态 PAC 要备份，last_pac 与正要写的不算。
+/// 备份判定只跳过本程序写入的 PAC。
 #[test]
 fn should_backup_foreign_pac_shapes() {
     let pac = "http://127.0.0.1:7811/proxy.pac";
@@ -101,30 +101,30 @@ fn should_backup_foreign_pac_shapes() {
     assert!(!should_backup_foreign("", pac, ""));
 }
 
-/// git 键的三态动作：我们写的才清/还原，别家或空一律不动。
+/// 只清或还原本程序写入的 git 键。
 #[test]
 fn git_key_action_only_touches_ours() {
     let ours = "http://127.0.0.1:7810";
-    // 我们写的 + 没备份 → 清除
+    // 本程序写入且无备份时清除。
     assert!(matches!(
         git_key_action(Some(ours), ours, ""),
         GitKeyAction::Unset
     ));
-    // 我们写的 + 有备份 → 还原原值
+    // 本程序写入且有备份时还原。
     assert!(matches!(
         git_key_action(Some(ours), ours, "http://127.0.0.1:9999"),
         GitKeyAction::Restore(v) if v == "http://127.0.0.1:9999"
     ));
-    // 别家的 → 不动
+    // 其他来源的值不动。
     assert!(matches!(
         git_key_action(Some("http://127.0.0.1:9999"), ours, ""),
         GitKeyAction::Keep
     ));
-    // 没设 → 不动
+    // 未设置时不动。
     assert!(matches!(git_key_action(None, ours, ""), GitKeyAction::Keep));
 }
 
-/// 清场只认 last_pac，别家同形态不算我们的。
+/// 清场只认 last_pac 记录。
 #[test]
 fn clear_only_exact_last_pac() {
     let ours = "http://127.0.0.1:7811/proxy.pac";
@@ -133,17 +133,17 @@ fn clear_only_exact_last_pac() {
         !pac_is_ours("http://127.0.0.1:7890/proxy.pac", ours),
         "别家同形态不算我们的，退出时不许动"
     );
-    // 我们换过端口：上次写的那个仍是我们的
+    // 换端口后仍识别上次写入值。
     assert!(pac_is_ours(
         "http://127.0.0.1:9999/proxy.pac",
         "http://127.0.0.1:9999/proxy.pac"
     ));
-    // 旧配置没有 last_pac：退回形状判定，老版本残留仍可清
+    // 无 last_pac 时按形状判定旧残留。
     assert!(pac_is_ours(ours, ""));
     assert!(!pac_is_ours("http://corp.example/pac.js", ""));
 }
 
-/// 备份还原：别家同形态的备份须还回，仅我们自己写过的才丢弃。
+/// 只丢弃本程序写入的备份。
 #[test]
 fn restore_keeps_foreign_same_shape_backup() {
     let last = "http://127.0.0.1:7811/proxy.pac";
@@ -153,7 +153,7 @@ fn restore_keeps_foreign_same_shape_backup() {
     );
     assert!(!pac_is_ours("http://corp.example/pac.js", last));
     assert!(pac_is_ours(last, last), "上次写的自己不该还原(死 PAC)");
-    // 旧配置：形状判定兜底，防把我们的旧地址写回系统
+    // 旧配置按形状防止回写自身地址。
     assert!(pac_is_ours(last, ""));
     assert!(!pac_is_ours("http://corp.example/pac.js", ""));
 }
@@ -191,13 +191,13 @@ fn is_our_pac_port_agnostic() {
     assert!(!is_our_pac("http://127.0.0.1:7811/proxy.pac?x=1"));
 }
 
-/// 路由表未装载时游标原样保留。
+/// 路由表未装载时保留游标。
 #[test]
 fn last_ip_preserved_before_routes_load() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // 装空表 = 路由还没装载。
+    // 空表表示路由未装载。
     crate::robot::route::install_test(Vec::new(), Vec::new());
     let raw = r#"{
             "config": {"closeToTray":true,"mitm":true,"winRect":[0,0,800,600]},
@@ -208,7 +208,7 @@ fn last_ip_preserved_before_routes_load() {
     assert!(cfg.close_to_tray && cfg.mitm, "其他字段被连坐");
     assert!(parse_state(raw).github_pac);
     let v = parse_last_ip(raw);
-    // 对象形态顺序不保证，只验非空内容原样保留、空串丢弃。
+    // 保留非空游标，丢弃空串。
     let mut marks = v.0.to_vec();
     marks.sort();
     assert_eq!(
@@ -220,13 +220,13 @@ fn last_ip_preserved_before_routes_load() {
         "路由表未装载时应保留非空游标并丢弃空串"
     );
 
-    // 整段缺失 = 空表。
+    // 缺失视为空表。
     let cfg = parse_config(r#"{"config":{"mitm":true}}"#);
     assert!(cfg.mitm);
     assert!(parse_last_ip("{}").0.is_empty());
 }
 
-/// 路由表装好之后：只保留真实命中过的非空游标，不补齐空键，表外旧键丢弃。
+/// 路由表装载后只保留有效非空游标。
 #[test]
 fn last_ip_canonicalizes_once_routes_are_loaded() {
     let _g = crate::pool::TEST_LOCK
@@ -313,7 +313,7 @@ fn save_emits_full_schema_in_canonical_order() {
     );
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
-    // 落盘 → 再读必须回同值（写读闭环）
+    // 写盘后回读须同值。
     let back_cfg: ConfigBlock = parse_block(&json, "config", validate_config).unwrap();
     let back_st: StateBlock = parse_block(&json, "state", plain).unwrap();
     let back_ip: LastIpTable = parse_block(&json, "lastIp", plain).unwrap();
@@ -358,7 +358,7 @@ fn unloaded_sections_preserved_without_parsing() {
     assert!(g.encoding_table.is_none(), "保存不应顺带加载 encodingTable");
 }
 
-/// 加载只是解析不同排版/键序，不应被当成内存值变化。
+/// 排版与键序变化不算内存值变化。
 #[test]
 fn compact_layout_with_same_values_is_unchanged_after_load() {
     let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
@@ -407,14 +407,14 @@ fn bad_section_is_rejected_whole_and_other_sections_survive() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // 分区内任一字段类型写错：整个 config 分区反序列化失败，其他分区照常解析。
+    // config 分区字段类型错误不影响其他分区。
     let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"},"lastIp":{"edge/io":"1.1.1.1"}}"#;
     let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
     assert!(err.contains("区块 config 不合法"), "应指明坏分区: {err}");
     assert!(!parse_last_ip(raw).0.is_empty(), "另一个好分区应保留");
     let err = parse_root("not json").unwrap_err();
     assert!(err.contains("expected"), "非 JSON 应报语法错误: {err}");
-    // 漏键是合法零值。
+    // 缺键按零值处理。
     let cfg = parse_config(r#"{"config":{"closeToTray":true,"mitm":true}}"#);
     assert!(cfg.close_to_tray && cfg.mitm);
     assert_eq!(cfg.win_rect, [0; 4]);
@@ -427,7 +427,7 @@ fn settings_sections_isolated() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // 游标分区坏了，压缩记忆与镜像注册表分区照常生效。
+    // 游标分区损坏不影响其他分区。
     let raw = r#"{
             "config": {
                 "mitm": true,
@@ -442,13 +442,13 @@ fn settings_sections_isolated() {
     let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
     assert_eq!(cfg.worker_mirrors.len(), 1);
-    // 镜像注册表地址不合法：整个 config 分区报错，其他分区不受影响。
+    // 镜像地址非法只影响 config 分区。
     let raw = r#"{"config":{"mitm":true,"downloadPath":"D:\\x","workerMirrors":[{"url":"http://bad.example"}]},"encodingTable":{"a.example":"br"}}"#;
     let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
     assert!(err.contains("workerMirrors"), "{err}");
     let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
-    // 整个分区类型写错：只影响该分区，根级其它分区照常生效。
+    // 分区类型错误互不影响。
     let raw = r#"{"config":"oops","lastIp":{"a.example":"1.1.1.1"},"encodingTable":{"a.example":"br"}}"#;
     assert!(parse_block::<ConfigBlock>(raw, "config", validate_config).is_err());
     assert!(parse_last_ip(raw).0.iter().any(|(k, _)| k == "a.example"));
@@ -456,7 +456,7 @@ fn settings_sections_isolated() {
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
 }
 
-/// 镜像整表清洗：template 传什么存什么，不补前缀、不兜底。
+/// 镜像表清洗保留原模板，不兜底。
 #[test]
 fn worker_mirrors_template_saved_as_given() {
     let norm = normalize_worker_mirrors(vec![
@@ -491,7 +491,7 @@ fn worker_mirrors_template_saved_as_given() {
 
 #[test]
 fn worker_mirrors_roundtrip() {
-    // 正常清单：url + 启停状态原样回读
+    // 正常清单回读 url 与启停状态。
     let v = parse_config(
         r#"{"config":{"workerMirrors":[{"url":"https://my.worker","on":true},{"url":"https://b.worker","on":false}]}}"#,
     );
@@ -500,14 +500,14 @@ fn worker_mirrors_roundtrip() {
     assert!(v.worker_mirrors[0].on);
     assert!(!v.worker_mirrors[1].on);
     assert_eq!(v.worker_mirrors[0].template, "", "缺 template 保持为空");
-    // 缺键 = 空注册表
+    // 缺键视为空注册表。
     let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());
-    // 整段类型写坏：整个 config 分区报错。
+    // 类型错误使 config 分区报错。
     assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config", validate_config).is_err());
 }
 
-/// 初始开关只由发布模板提供；缺键归零，显式 true 尊重。
+/// 开关缺键归零，显式 true 保留。
 #[test]
 fn download_open_page_missing_is_off() {
     assert!(!parse_config("{}").download_open_page);
@@ -517,7 +517,7 @@ fn download_open_page_missing_is_off() {
     assert!(err.contains("invalid type"), "{err}");
 }
 
-/// 严格镜像校验：纯字符串旧格式、裸值、非 https、尾斜杠、带空白均报错；省略 on 归零不启用。
+/// 严格校验镜像条目，省略 on 视为关闭。
 #[test]
 fn worker_mirrors_strict_schema() {
     for raw in [
@@ -538,23 +538,23 @@ fn worker_mirrors_strict_schema() {
     assert!(!v.worker_mirrors[0].on, "省略 on 归零");
 }
 
-/// UTF-8 BOM 不再容忍：严格按 JSON 解析报错。
+/// UTF-8 BOM 按非法 JSON 报错。
 #[test]
 fn bom_is_rejected_strictly() {
     let err = parse_root("\u{feff}{}").unwrap_err();
     assert!(err.contains("expected value"), "实际: {err}");
 }
 
-// ---- gitconfig 文件编辑（替代 git.exe 子进程）----
+// gitconfig 文件编辑
 
-/// 样本：含 gitport 会碰的键、用户内容与 git 转义路径。
+/// gitconfig 测试样本。
 const GITCFG_SAMPLE: &str = "[core]\n\trepositoryformatversion = 0\n\
 [user]\n\tname = someone\n\
 [http]\n\tproxy = http://127.0.0.1:9999\n\
 [http \"https://github.com/\"]\n\tsslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n\
 [http \"https://objects.githubusercontent.com/\"]\n\tsslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n";
 
-/// 键值扫描读回：多值键取最后；键名还原完整形式；转义路径反转义。
+/// 扫描读取键值，多值取最后。
 #[test]
 fn gitcfg_scan_reads_pairs_and_unescapes() {
     let pairs = super::git_scan_pairs(GITCFG_SAMPLE.as_bytes());
@@ -566,20 +566,20 @@ fn gitcfg_scan_reads_pairs_and_unescapes() {
     };
     assert_eq!(get("core.repositoryformatversion").as_deref(), Some("0"));
     assert_eq!(get("http.proxy").as_deref(), Some("http://127.0.0.1:9999"));
-    // 键名同 git config --list：key 部分小写，subsection 原样。
+    // 键名小写，subsection 原样。
     assert_eq!(
         get("http.https://github.com/.sslcainfo").as_deref(),
         Some("C:\\Users\\me\\ca.crt"),
         "git 写文件的 \\\\ 转义要还原成真实路径"
     );
-    // 多值键取最后（同 git --get）。
+    // 多值键取最后。
     let two = "[http]\n\tproxy = a\n\tproxy = b\n";
     let pairs = super::git_scan_pairs(two.as_bytes());
     let last = pairs.iter().rev().find(|(k, _)| k == "http.proxy").unwrap();
     assert_eq!(last.1, "b");
 }
 
-/// 坏转义与未闭合引号：只忽略该行，不拖累其他键。
+/// 坏转义只忽略该行。
 #[test]
 fn gitcfg_ignores_malformed_lines() {
     let pairs = super::git_scan_pairs(b"[http]\n\tproxy = C:\\Users\\x\n\tkeep = 1\n");
@@ -589,7 +589,7 @@ fn gitcfg_ignores_malformed_lines() {
     assert!(pairs.is_empty());
 }
 
-/// Set：替换最后一次出现；未编辑的行字节级原样保留。
+/// Set 替换最后一次出现并保留其余字节。
 #[test]
 fn gitcfg_set_replaces_last_and_keeps_rest() {
     let target = super::git_split_key("http.proxy").unwrap();
@@ -599,11 +599,11 @@ fn gitcfg_set_replaces_last_and_keeps_rest() {
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("proxy = http://127.0.0.1:7810\n"));
     assert!(!out.contains("http://127.0.0.1:9999"));
-    // 未编辑行原样：core 段、user 段、CA 转义路径都在
+    // 未编辑行原样保留。
     assert!(out.contains("[core]\n\trepositoryformatversion = 0\n"));
     assert!(out.contains("[user]\n\tname = someone\n"));
     assert!(out.contains("sslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n"));
-    // 同值再 Set：无改动
+    // 同值设置无改动。
     let (_, changed) = super::git_edit_bytes(
         b"[http]\n\tproxy = http://127.0.0.1:7810\n",
         &target,
@@ -612,7 +612,7 @@ fn gitcfg_set_replaces_last_and_keeps_rest() {
     assert!(!changed);
 }
 
-/// Set：段在键不在 → 追加进段内；段也不在 → 文件尾建段头 + 键行。
+/// Set 可在段内追加或新建段头。
 #[test]
 fn gitcfg_set_appends_and_creates_section() {
     let target = super::git_split_key("https.proxy").unwrap();
@@ -626,7 +626,7 @@ fn gitcfg_set_appends_and_creates_section() {
         String::from_utf8(out).unwrap(),
         "[https]\n\tkeep = 1\n\tproxy = http://127.0.0.1:7810\n[http]\n\ta = b\n"
     );
-    // 段不在：文件尾建 [http "url"] 段头 + 键行
+    // 段不存在时在文件尾新建。
     let target = super::git_split_key("http.https://objects.githubusercontent.com/.sslCAInfo").unwrap();
     let (out, changed) = super::git_edit_bytes(
         b"[core]\n\tok = 1\n",
@@ -641,7 +641,7 @@ fn gitcfg_set_appends_and_creates_section() {
     ));
 }
 
-/// Unset：删最后一次出现；键不存在零改动（不许凭空创建文件内容）。
+/// Unset 删除最后出现，不存在不改文件。
 #[test]
 fn gitcfg_unset_removes_last_only() {
     let target = super::git_split_key("http.proxy").unwrap();
@@ -663,7 +663,7 @@ fn gitcfg_unset_removes_last_only() {
     assert!(!changed);
 }
 
-/// 往返：接管写入的键值，读回一致。
+/// 写入后读回应一致。
 #[test]
 fn gitcfg_roundtrip_set_read_unset() {
     let ours = "http://127.0.0.1:7810";
@@ -676,14 +676,14 @@ fn gitcfg_roundtrip_set_read_unset() {
     let (out, _) = super::git_edit_bytes(&out, &target, &super::GitEdit::Unset);
     let pairs = super::git_scan_pairs(&out);
     assert!(!pairs.iter().any(|(k, v)| k == "http.proxy" && v == ours), "写完即删后不许残留");
-    // 未编辑的 CA 键往返无损。
+    // 未编辑 CA 键往返无损。
     assert_eq!(
         pairs.iter().find(|(k, _)| k == "http.https://github.com/.sslcainfo").unwrap().1,
         "C:\\Users\\me\\ca.crt"
     );
 }
 
-/// 键名拆段：三种形态，URL 子节里的点不参与拆分。
+/// 键名拆段不拆 URL 子节内的点。
 #[test]
 fn gitcfg_split_key_shapes() {
     assert_eq!(
@@ -706,14 +706,14 @@ fn gitcfg_split_key_shapes() {
     assert_eq!(super::git_split_key(".proxy"), None);
 }
 
-/// GIT_CA_KEYS 与解析器输出的键名（key 一律小写）须精确一致。
+/// GIT_CA_KEYS 与解析键名精确一致。
 #[test]
 fn gitcfg_ca_keys_match_parsed_names() {
     for key in super::GIT_CA_KEYS {
         let (_, Some(sub), _) = super::git_split_key(key).unwrap() else {
             panic!("CA 键 {key:?} 拆不出子节");
         };
-        // 子节原样写回段头（URL 大小写敏感），键行用 git 写法。
+        // 子节原样写回，键名小写。
         let file = format!("[http \"{sub}\"]\n\tsslCAInfo = v\n");
         let names: Vec<String> = super::git_scan_pairs(file.as_bytes())
             .into_iter()
@@ -726,12 +726,12 @@ fn gitcfg_ca_keys_match_parsed_names() {
     }
 }
 
-/// 非 UTF-8 .gitconfig：按行编辑仍清掉我们的键，GBK 字节原样留住。
+/// 非 UTF-8 文件按行清理并保留其他字节。
 #[test]
 fn git_edit_preserves_gbk_config_bytes() {
     let ours = super::git_proxy_url();
     let ca = super::exe_dir().join("ca.crt").to_string_lossy().to_string();
-    // 值按 git 真实写法转义生成（\ → \\）。
+    // 按 git 规则转义值。
     let escaped_ours = super::git_escape_value(&ours);
     let escaped_ca = super::git_escape_value(&ca);
     let gbk_name: [u8; 4] = [0xD5, 0xC5, 0xC8, 0xFD]; // "张三" 的 GBK 编码，不是合法 UTF-8
@@ -771,7 +771,7 @@ fn git_edit_preserves_gbk_config_bytes() {
     );
 }
 
-// ---------- 压缩能力表：三态查表、申请交集、观察去重 ----------
+// 压缩能力表
 
 #[test]
 fn encoding_table_states_and_unknown() {
@@ -790,9 +790,9 @@ fn encoding_table_states_and_unknown() {
     assert_eq!(super::encoding_of("b.example"), Encoding::Zstd);
     assert_eq!(super::encoding_of("c.example"), Encoding::Gzip);
     assert_eq!(super::encoding_of("d.example"), Encoding::Deflate);
-    // 旧档遗留 "none" 键：四态表查不到，按"不知道"（Any）处理。
+    // 旧版 none 按未知处理。
     assert_eq!(super::encoding_of("e.example"), Encoding::Any);
-    // 坏值/未知字符串按"不知道"处理。
+    // 坏值与未知字符串按未知处理。
     super::set_encoding_for_test("f.example", "br;q=1");
     assert_eq!(super::encoding_of("f.example"), Encoding::Any);
     super::clear_encoding_table();
@@ -801,7 +801,7 @@ fn encoding_table_states_and_unknown() {
 #[test]
 fn encoding_accept_intersects_client_ability() {
     use crate::settings::Encoding;
-    // 五态按标记申请；客户端不支持则不硬塞。
+    // 按标记申请且不硬塞客户端不支持的编码。
     assert_eq!(
         Encoding::Br.accept_value(true, true, true, true),
         Some("br".to_string())
@@ -819,7 +819,7 @@ fn encoding_accept_intersects_client_ability() {
         Encoding::Deflate.accept_value(true, true, true, true),
         Some("deflate".to_string())
     );
-    // 未知全发 br,zstd,gzip,deflate，仅客户端支持的进交集。
+    // 未知时发送与客户端能力的交集。
     assert_eq!(
         Encoding::Any.accept_value(true, true, true, true),
         Some("br, zstd, gzip, deflate".to_string())
@@ -891,7 +891,7 @@ fn note_encoding_records_once_and_never_overwrites() {
         .unwrap_or_else(|p| p.into_inner());
     super::clear_encoding_table();
     use crate::settings::Encoding;
-    // 首次记下；重复记不覆盖；Any 不记；已有值不被别的结论改写。
+    // 仅首次记录，已有结论不覆盖。
     assert!(super::note_encoding_in_memory("x.example", Encoding::Br));
     assert!(!super::note_encoding_in_memory("x.example", Encoding::Gzip));
     assert!(!super::note_encoding_in_memory("y.example", Encoding::Any));

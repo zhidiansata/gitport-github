@@ -1,4 +1,4 @@
-//! 管理界面：axum + 内嵌前端，REST API 驱动；本地管理面防护见 localGuard。
+//! 管理界面：axum 服务与内嵌前端，本地防护见 localGuard。
 use crate::config;
 use crate::logger::Logger;
 use crate::settings;
@@ -15,13 +15,13 @@ const APP_JS: &str = include_str!("web/app.js");
 #[derive(Clone)]
 pub struct App {
     pub logs: Arc<Logger>,
-    /// CA 就绪（MITM 开关前置检查用；证书本体归代理侧持有）。
+    /// CA 是否就绪。
     pub ca_ready: bool,
     pub dir: String, // exe 目录（CA 证书所在）
     pub version: &'static str,
 }
 
-/// 当前下载进度快照、接收时刻毫秒与是否已完成；启动新任务前会清空。
+/// 下载进度快照及完成状态。
 struct DlStatus {
     snap: serde_json::Value,
     ts: u64,
@@ -30,12 +30,12 @@ struct DlStatus {
 
 static DL_STATUS: std::sync::Mutex<Option<DlStatus>> = std::sync::Mutex::new(None);
 
-/// 拉起新下载前清空上一份进度状态，避免旧任务终态影响本次收窗判定。
+/// 新下载前清空旧进度状态。
 pub(crate) fn reset_download_status() {
     *crate::util::lock(&DL_STATUS) = None;
 }
 
-/// 进度上报是否应触发自动收窗：浏览器转交、成功完成、开关开、且本次任务首次完成帧。
+/// 判断进度上报是否触发自动收窗。
 fn should_hide_window(snap: &serde_json::Value, prev_finished: bool, hide_setting: bool) -> bool {
     if !hide_setting || prev_finished {
         return false;
@@ -53,7 +53,7 @@ fn local_origin_for(o: &str, port: u16) -> bool {
     ["127.0.0.1", "localhost"].iter().any(|h| {
         let base = format!("http://{h}:{port}");
         let bare = format!("http://{h}");
-        // 浏览器默认不写 80 端口；-webui 80 时 Origin/Referer 只有裸主机。
+        // 默认端口 80 时 Origin 只有裸主机。
         o == base
             || o.starts_with(&format!("{base}/"))
             || (port == 80 && (o == bare || o.starts_with(&format!("{bare}/"))))
@@ -64,7 +64,7 @@ fn local_origin(o: &str) -> bool {
     local_origin_for(o, config::webui_port())
 }
 
-/// 写操作来源校验：浏览器必须同源，无 Origin/Referer 的本机脚本须显式带 `X-GitPort-Request: 1`。
+/// 写操作来源校验：浏览器同源或本机脚本带专用请求头。
 fn same_site_write(headers: &HeaderMap) -> bool {
     if let Some(o) = headers.get("origin").and_then(|v| v.to_str().ok()) {
         return local_origin(o);
@@ -177,7 +177,7 @@ fn write_json<T: Serialize>(v: &T) -> Response {
     resp
 }
 
-/// API 应答样板收口：ok 空载荷 / err 带原因；带额外字段的仍手写 json!。
+/// 统一 API 成功与错误应答。
 fn ok_json() -> Response {
     write_json(&serde_json::json!({"ok": true}))
 }
@@ -190,7 +190,7 @@ async fn index() -> Response {
     let mut headers = HeaderMap::new();
     headers.insert("cache-control", HeaderValue::from_static("no-cache"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    // CSP 锁 self；unsafe-inline 供内联脚本（第二道防护）。
+    // CSP 限制为 self，允许内联脚本。
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
@@ -204,7 +204,7 @@ async fn index() -> Response {
     (headers, INDEX_HTML).into_response()
 }
 
-/// 静态资源统一响应：no-cache + mime 覆盖。
+/// 静态资源响应：no-cache 与 MIME。
 fn static_asset<T: axum::response::IntoResponse>(body: T, mime: &'static str) -> Response {
     let mut resp = body.into_response();
     let h = resp.headers_mut();
@@ -220,7 +220,7 @@ async fn style() -> Response {
 async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
 }
-/// 分流 PAC：host 名单来自路由表；统计信标拉黑（DNS 污染域直连挂死拖页面，命中回必败代理秒死）。
+/// 生成分流 PAC，拉黑统计信标。
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 fn pac_script() -> String {
@@ -277,7 +277,7 @@ async fn proxy_pac() -> Response {
 }
 
 #[derive(Serialize)]
-// 键名 camelCase。
+// 键名使用 camelCase。
 #[serde(rename_all = "camelCase")]
 struct StatusResp {
     version: String,
@@ -285,7 +285,7 @@ struct StatusResp {
     port: u16,
     mitm: bool,
     domain_count: usize,
-    /// 路由种子展开后的具体 IP 总数。
+    /// 路由展开后的 IP 总数。
     pool_total: usize,
 }
 
@@ -315,7 +315,7 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
         return text_plain("IP 测速已在后台进行中，请等当前测速结束（进度见运行日志页）");
     }
     tokio::spawn(async move {
-        // 护栏：panic/提前返回也复位"进行中"标志。
+        // 守卫确保 panic 或提前返回时复位进行中标志。
         let _done = crate::robot::probe::ProbeGuard;
         let report = crate::robot::probe::probe_serial_domains(&log).await;
         crate::robot::probe::set_probe_report(Some(report));
@@ -326,7 +326,7 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
     )
 }
 
-/// text/plain + no-store 应答样板（应答样板收口）。
+/// text/plain 无缓存应答。
 fn text_plain(msg: &str) -> Response {
     (
         [
@@ -361,11 +361,11 @@ struct OnBody {
 
 #[derive(Deserialize)]
 struct WorkerMirrorsBody {
-    /// 完整镜像注册表清单（settings 持久化，download 建链直查）。
+    /// 镜像注册表清单。
     mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
-/// 整表保存镜像：只做校验、去重、落盘。
+/// 保存镜像表：校验、去重并落盘。
 async fn api_worker_mirrors(
     axum::Json(body): axum::Json<WorkerMirrorsBody>,
 ) -> Response {
@@ -391,7 +391,7 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
     }
     if body.on {
         if let Err(e) = crate::certgen::install_ca(&st.dir) {
-            // 证书安装失败时恢复开关，避免只留下半边状态。
+            // 证书安装失败时恢复开关。
             let _ = settings::set_mitm(prev);
             return err_json(e);
         }
@@ -408,7 +408,7 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
 }
 
 #[derive(Serialize)]
-// 键名 camelCase。
+// 键名使用 camelCase。
 #[serde(rename_all = "camelCase")]
 struct SettingsResp {
     autostart: bool,
@@ -433,7 +433,7 @@ async fn api_settings() -> Response {
     })
 }
 
-/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）；选完立即落盘记住，不必等点“开始下载”。
+/// 弹出系统目录选择框并立即保存结果。
 async fn api_pick_folder() -> Response {
     let picked = tokio::task::spawn_blocking(pick_folder_blocking)
         .await
@@ -453,7 +453,7 @@ struct OpenFolderBody {
     path: String,
 }
 
-/// 用资源管理器打开保存文件夹。路径不存在直接报错，不替用户建目录。
+/// 用资源管理器打开保存文件夹，不存在则报错。
 async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
     let path = body.path.trim().to_string();
     if path.is_empty() {
@@ -468,7 +468,7 @@ async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Respon
     }
 }
 
-/// Windows 11 现代“选择文件夹”对话框（IFileOpenDialog + 只选文件夹）；取消返回 None。
+/// 打开文件夹选择对话框，取消返回 None。
 fn pick_folder_blocking() -> Option<String> {
     use windows::core::w;
     use windows::Win32::Foundation::HWND;
@@ -497,7 +497,7 @@ fn pick_folder_blocking() -> Option<String> {
 }
 
 async fn api_show() -> Response {
-    // 界面已死的旧实例让位：回 ok:false 自退，新实例等锁接管。
+    // 界面已死的旧实例返回 ok:false 并退出。
     if crate::desktop::ui_dead() {
         crate::desktop::quit_via_proxy();
         err_json("界面不可用, 旧实例退出中")
@@ -508,7 +508,7 @@ async fn api_show() -> Response {
     }
 }
 
-/// 开关类设置的统一应答。
+/// 开关类设置统一应答。
 fn on_flag_response(r: Result<(), String>) -> Response {
     match r {
         Ok(_) => ok_json(),
@@ -524,7 +524,7 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_close_to_tray(body.on))
 }
 
-/// 浏览器转交的下载完成后自动收窗（缩回托盘）。
+/// 下载完成后自动收窗。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
 }
@@ -533,7 +533,7 @@ async fn api_download_open(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_open_page(body.on))
 }
 
-/// 设置页改默认下载目录（内置下载器读 settings.json 的 downloadPath）。
+/// 修改默认下载目录。
 #[derive(Deserialize)]
 struct DownloadPathBody {
     path: String,
@@ -546,7 +546,7 @@ async fn api_download_path(axum::Json(body): axum::Json<DownloadPathBody>) -> Re
     }
 }
 
-/// 下载页手输 URL：交给内置下载器（读 settings.downloadPath）。
+/// 下载页手输 URL 交给内置下载器。
 #[derive(Deserialize)]
 struct DownloadStartBody {
     url: String,
@@ -566,7 +566,7 @@ async fn api_download_start(
     }
 }
 
-/// 内置下载器/上报共用：写内存进度快照，不落盘；浏览器转交成功完成且开关开时触发收窗。
+/// 写入内存进度快照，按需触发自动收窗。
 pub(crate) fn report_download_status(body: serde_json::Value) {
     let finished = body.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
     let hide = {
@@ -585,7 +585,7 @@ pub(crate) fn report_download_status(body: serde_json::Value) {
     }
 }
 
-/// 读内存中的总进度快照；无上报或终态超过 15s = 空闲。
+/// 读取总进度，终态超过 15s 视为空闲。
 async fn api_download_status() -> Response {
     let snap = crate::util::lock(&DL_STATUS)
         .as_ref()

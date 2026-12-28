@@ -1,4 +1,4 @@
-//! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发。
+//! 代理服务：CONNECT 隧道与明文 HTTP 转发。
 
 
 pub mod mitm;
@@ -21,7 +21,7 @@ pub struct ProxyServer {
     pub authority: Option<Arc<Authority>>,
 }
 
-/// 代理运行状态（webui 读取）。
+/// 代理运行状态。
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn running() -> bool {
@@ -67,14 +67,14 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
 }
 
 pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToken) {
-    // 启动成功不出声（地址在概览页）。
+    // 启动成功不打印日志。
     set_running(true);
-    // 退出统一收口：留痕 + 摘运行标志。
+    // 退出时记录日志并清除运行标志。
     let stop = |srv: &Arc<ProxyServer>| {
         (srv.log)("代理已停止");
         set_running(false);
     };
-    // 每连接占一个许可，防狂开 CONNECT 堆死常驻进程。
+    // 每连接占一个许可，限制并发。
     let gate = Arc::new(tokio::sync::Semaphore::new(config::PROXY_MAX_CONNS));
     loop {
         let permit = tokio::select! {
@@ -99,7 +99,7 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
                         stop(&srv);
                         return;
                     }
-                    // 持续性错误小睡 100ms 再试，防全速空转烧核。
+                    // 持续错误时休眠 100ms 再试。
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
@@ -109,7 +109,7 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
         let cancel = ctx.clone();
         tokio::spawn(async move {
             let _permit = permit; // 连接存活期占坑，drop 归还
-            // 取消时 conn 被 drop 即关 socket，已 spawn 的隧道一并收。
+            // 取消时关闭 socket 并停止隧道。
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = srv.handle(conn, cancel.clone()) => {}
@@ -121,11 +121,11 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
 impl ProxyServer {
     async fn handle(&self, mut client: TcpStream, cancel: CancellationToken) {
         let _ = client.set_nodelay(true);
-        // 读头失败（对端空手断开）同归一行：连接关闭，无事可做。
+        // 读头失败按连接关闭处理。
         let Ok(head) = read_head(&mut client).await else {
             return;
         };
-        // 空行后的字节是同包体首段，须原样续传。
+        // 空行后的字节须原样续传。
         let Some(end) = find_head_end(&head) else {
             return; // 头块不完整：直接断开
         };
@@ -154,11 +154,11 @@ impl ProxyServer {
         cancel: CancellationToken,
         body_prefix: Vec<u8>,
     ) {
-        // 读头多读的体首段先交付，避免握手首段丢失。
+        // 先交付读头时多读的体首段。
         let (rd, wr) = client.into_split();
         let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
-        // 开放代理闸：非受管域名仅放 443 透明隧道，非 443 一律 502。
+        // 非受管域仅允许 443 隧道，其余返回 502。
         if !crate::robot::route::is_managed(&host) && port != 443 {
             (self.log)(&format!(
                 "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
@@ -166,7 +166,7 @@ impl ProxyServer {
             deny(&mut client, DENY_502).await;
             return;
         }
-        // MITM 只拦 443；非 443 交普通 TCP 隧道。
+        // 仅 443 走 MITM，其余走 TCP 隧道。
         if port == 443 && mitm::mitm_scope(self.authority.as_ref(), &host) {
             mitm::handle_connect_mitm(self, client, &host).await;
             return;
@@ -198,7 +198,7 @@ impl ProxyServer {
             cancel,
         )
         .await;
-        // 字节数每 host 只留首条（防刷满日志环）。
+        // 字节日志每 host 只留首条。
         if mitm::quiet::first_time("tunnel-bytes", &host) {
             (self.log)(&format!("[隧道] {host} via {ip}: ↑{sent} ↓{recv}B"));
         }
@@ -210,7 +210,7 @@ impl ProxyServer {
                 pool::note_failure(&host, &ip, None).await;
             }
             if recv == 0 {
-                // 透传看不见状态码，不猜风控响应。
+                // 透传不猜风控响应。
                 (self.log)(&format!(
                     "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
                 ));
@@ -240,7 +240,7 @@ impl ProxyServer {
             deny(&mut client, DENY_400).await;
             return;
         }
-        // 开放代理闸：非受管目标一律 502。
+        // 非受管明文目标一律返回 502。
         if !crate::robot::route::is_managed(&host) {
             (self.log)(&format!(
                 "[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"
@@ -248,7 +248,7 @@ impl ProxyServer {
             deny(&mut client, DENY_502).await;
             return;
         }
-        // 分块体不支持，回 501（不静默改坏数据）。
+        // 不支持分块请求体，返回 501。
         if headers_have_chunked(headers) {
             (self.log)(&format!("[拒绝] {host} 明文 HTTP 分块请求体不支持, 回 501"));
             deny(&mut client, DENY_501).await;
@@ -267,7 +267,7 @@ impl ProxyServer {
         for l in head_text.lines() {
             let l = l.trim_end_matches('\r');
             let low = l.to_lowercase();
-            // 逐跳头不过上游（connection: close 会带偏转发）。
+            // 逐跳头不透传上游。
             let name = low.split(':').next().unwrap_or("").trim();
             if name.is_empty()
                 || name == "host"
@@ -279,7 +279,7 @@ impl ProxyServer {
             req.push_str(l);
             req.push_str("\r\n");
         }
-        // 一次交换一条连接：第二个请求会被灌给第一个上游（错 Host）。
+        // 一次交换一条连接。
         req.push_str("Connection: close\r\n");
         req.push_str("\r\n");
         let mut head_sent = upstream.write_all(req.as_bytes()).await.is_ok();
@@ -293,7 +293,7 @@ impl ProxyServer {
         } else {
             0
         };
-        // 受管闸在上方已把过关；ip == "system-dns" 是 80 口走系统 DNS 的腿，不记游标。
+        // system-dns 腿不记游标。
         if ip != "system-dns" {
             if recv > 0 {
                 pool::cursor_note(&host, &ip);
@@ -304,7 +304,7 @@ impl ProxyServer {
     }
 }
 
-/// 裸状态行回写（502/400/501 共一份字节串；加原因体/Connection 头只改这里）。
+/// 回写裸状态行。
 const DENY_502: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
 const DENY_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
 const DENY_501: &[u8] = b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n";
@@ -313,7 +313,7 @@ async fn deny<S: AsyncWrite + Unpin>(client: &mut S, status_line: &[u8]) {
     let _ = client.write_all(status_line).await;
 }
 
-/// 无可用上游：502 + 原因日志；原因区分保险拦截与拨不通。
+/// 无可用上游时返回 502 并记录原因。
 async fn reject<S: AsyncWrite + Unpin>(client: &mut S, log: &LogFn, host: &str, why: &str) {
     deny(client, DENY_502).await;
     log(&format!("[拒绝] {host} 无可用上游({why})"));
@@ -327,7 +327,7 @@ async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         if buf.len() >= 65536 || find_head_end(&buf).is_some() {
             break;
         }
-        // 超时/读错误/连接关闭同归一路：有内容按已有内容续传，空手而归才报 EOF。
+        // 读错误时续传已有内容，空内容才报 EOF。
         let n = match tokio::time::timeout_at(deadline, client.read(&mut chunk)).await {
             Err(_) | Ok(Err(_)) | Ok(Ok(0)) => {
                 if buf.is_empty() {
@@ -345,12 +345,12 @@ async fn read_head(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// 头块结束位置（\r\n\r\n 起点）；读头与拆头共用。
+/// 查找头块结束位置。
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// 明文请求头是否声明分块体（本路径无法转发）。
+/// 判断明文请求是否声明分块体。
 fn headers_have_chunked(headers: &[u8]) -> bool {
     String::from_utf8_lossy(headers).lines().any(|l| {
         let low = l.to_ascii_lowercase();
@@ -362,7 +362,7 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-/// 剥 Host 的 :port（IPv6 字面量安全，不改大小写）。
+/// 去掉 Host 的端口，兼容 IPv6 字面量。
 pub fn host_only(h: &str) -> &str {
     if let Some(idx) = h.rfind(':') {
         if !h[idx..].contains(']') {
@@ -372,7 +372,7 @@ pub fn host_only(h: &str) -> &str {
     h
 }
 
-/// 解析 CONNECT/绝对 URI 的 host:port，无端口时用 def。
+/// 解析 host:port，缺端口用默认值。
 pub fn split_target(target: &str, def: u16) -> (String, u16) {
     if let Some((h, p)) = target.rsplit_once(':') {
         if !p.contains(']') {
@@ -386,11 +386,11 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
     (target.to_lowercase(), def)
 }
 
-/// 上游唯一入口：受管域走池，表内全灭直接失败（系统 DNS 解不出新信息）；表外/非 443 走系统 DNS。
+/// 上游唯一入口：受管域走池，其余走系统 DNS。
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
-    // 非 443 不走 IP 表（串发恒拨 443）。
+    // 非 443 不走 IP 路由表。
     if port == 443 && crate::robot::route::is_managed(host) {
-        // 按类分流：竞速域 TCP 竞速，会话域串发+游标。
+        // 按分类选择竞速或串发。
         return if crate::robot::route::is_content(host) {
             crate::robot::tcp_race_connect(host).await
         } else {
@@ -404,7 +404,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
             .await
         };
     }
-    // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。
+    // 表外或非 443 走系统 DNS。
     let addrs = crate::robot::resolve::system(host, port)
         .await
         .map_err(|e| e.to_string())?;
@@ -419,7 +419,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
     Ok((Either::Left(tcp), "system-dns".to_string()))
 }
 
-/// 双向透传，任一方向结束即关两侧；首字节判死掐断另一路（只 shutdown 写半部会永久 pending）。
+/// 双向透传，任一方向结束即关闭两侧。
 async fn bidir_copy<A, B>(
     a: &mut A,
     b: &mut B,
@@ -432,7 +432,7 @@ where
 {
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
-    // 两路共用 gate：超时/停止一起收；正常 EOF 不取消，保留半关闭。
+    // 超时或停止一起收尾，正常 EOF 保留半关闭。
     let gate = CancellationToken::new();
     let pair = async {
         tokio::join!(
@@ -450,7 +450,7 @@ where
         }
     };
     if first_byte.is_some() {
-        // 透明隧道有总时长上限；明文 HTTP 不限。
+        // 透明隧道有总时长上限。
         match tokio::time::timeout(
             std::time::Duration::from_secs(config::TUNNEL_MAX_LIFETIME_SECS),
             flow,
@@ -468,7 +468,7 @@ where
     }
 }
 
-/// 转发一路：可选首字节看门狗（超时判死），其后普通泵，收尾 shutdown 让对端见 EOF。
+/// 转发单向数据，可选首字节看门狗。
 async fn copy_with_first_byte_timeout<R, W>(
     r: &mut R,
     w: &mut W,
@@ -497,7 +497,7 @@ where
                 total += n as u64;
             }
             _ => {
-                // 黑洞判死：两路一起收，不留僵尸。
+                // 首字节超时则两路一起收尾。
                 gate.cancel();
                 let _ = w.shutdown().await;
                 return total;

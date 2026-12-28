@@ -1,4 +1,4 @@
-//! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发；分诊见 switchboard 总机。
+//! MITM 代理主体：本地终结 TLS 并转发请求，分诊由 switchboard 负责。
 use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::config;
@@ -41,7 +41,7 @@ pub async fn handle_connect_mitm<S>(
     {
         return;
     }
-    // 调用侧已被 mitm_scope 闸过（authority 为 None 不会进来）。
+    // 调用侧已由 mitm_scope 过滤。
     let acceptor = crate::certgen::tls_acceptor_of(srv.authority.as_ref().expect("mitm_scope 已确认 authority"));
     let accept = tokio::time::timeout(
         Duration::from_secs(15),
@@ -64,7 +64,7 @@ pub async fn handle_connect_mitm<S>(
     });
     let result = if alpn == b"h2" {
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-            // h2 窗口顶到 2^31−1（默认 64KB 会把上百流压成按 RTT 串行）；背压靠 release_capacity。
+            // h2 窗口设为 2^31−1，背压靠 release_capacity。
             .initial_stream_window_size(i32::MAX as u32)
             .initial_connection_window_size(i32::MAX as u32)
             .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
@@ -76,12 +76,12 @@ pub async fn handle_connect_mitm<S>(
     };
     if let Err(e) = result {
         let msg = e.to_string();
-        // 浏览器掐断连接不刷屏；协议类错误保留。
+        // 浏览器断开不刷屏，协议错误保留。
         let benign = msg.contains("connection error")
             || e.is_incomplete_message()
             || e.is_closed()
             || e.is_body_write_aborted();
-        // h1 写体失败归客户端断开，同 host 只留首条。
+        // h1 写体失败按客户端断开处理，同 host 限一条。
         if client_gone_text(&msg) {
             if quiet::first_time("client-gone", host) {
                 (srv.log)(&format!("[MITM] {host} 客户端已断开"));
@@ -92,24 +92,24 @@ pub async fn handle_connect_mitm<S>(
     }
 }
 
-/// 客户端提前断开的文案：只认这几类，避免吞掉真故障。
+/// 识别客户端提前断开的错误文案。
 fn client_gone_text(msg: &str) -> bool {
     msg.contains("error writing a body to connection")
         || msg.contains("broken pipe")
         || msg.contains("connection reset")
         || msg.contains("connection closed")
 }
-/// 实际命中的上游 (ip, id)：编号供风控重试精确摘通道；ip 空 = 无效，id 为该通道在池中的唯一编号；单写者，收尾读一次。
+/// 命中的上游 (ip, id)，供风控重试精确摘通道。
 pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
-/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；分诊全在 switchboard 总机，这里不含任何"归谁"判断。
+/// 代理主体：TLS 解密后的请求收发与流式直通。
 async fn proxy_http(
     log: LogFn,
     mut req: hyper::Request<Incoming>,
 ) -> axum::response::Response<BoxBody> {
-    // h2 用 :authority；隧道内 h1 origin-form 无 host，回退 Host 头。
+    // h2 用 :authority，h1 回退 Host 头。
     let mut host = {
         let from_uri = crate::server::host_only(req.uri().host().unwrap_or("")).to_lowercase();
         if from_uri.is_empty() {
@@ -122,12 +122,12 @@ async fn proxy_http(
             from_uri
         }
     };
-    // 隧道内 host 自报：不复核可换 Host 探内网/泄露会话头。
+    // 隧道内 host 自报，必须复核。
     if !crate::robot::route::is_managed(&host) {
         (log)(&format!("[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"));
         return plain_502();
     }
-    // 主站 /zip/refs/... 死路径：内部按 codeload 转发，不回 3xx。
+    // 主站 /zip/refs/... 死路径内部转 codeload。
     if let Some(alias) = codeload_alias_host(&host, req.uri().path()) {
         host = alias.to_string();
         if let Some(v) = req.headers_mut().get_mut(http::header::HOST) {
@@ -140,7 +140,7 @@ async fn proxy_http(
     };
 
     let path = path_of(req.uri());
-    // git 智能协议 POST 与声明超限转流式。
+    // git 智能协议 POST 等走流式。
     let mut streaming_reason = stream_decision(req.method(), &path, declared_content_len(&req));
     let mut overflow_prefix: Option<Vec<u8>> = None;
     let mut replay: Option<Bytes> = None;
@@ -180,7 +180,7 @@ async fn proxy_http(
         Some(b) => out.map(|_| upstream::full_body(b.clone())),
         None => out,
     };
-    // 路由名随响应返回，统一包一次诊断头。
+    // 统一附加路由诊断头。
     let ctx = switchboard::Ctx {
         log: &log,
         req: &req,
@@ -202,7 +202,7 @@ async fn proxy_http(
         };
     write_upstream(&log, resp, route, &host, &path)
 }
-/// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在，甩给 codeload 应答）。
+/// github.com 的 codeload 死路径改由 codeload 应答。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     (host == "github.com"
@@ -243,7 +243,7 @@ fn plain_502() -> axum::response::Response<BoxBody> {
         )))
         .unwrap()
 }
-/// HeaderMap → `[[名, 值]]` 快照：set-cookie 恒剔除（缓存元数据不带会话凭据），extra 追加剔除。
+/// 响应头转键值快照，剔除 set-cookie。
 pub(super) fn snapshot_headers(
     map: &hyper::HeaderMap,
     extra_exclude: &[&str],
@@ -258,7 +258,7 @@ pub(super) fn snapshot_headers(
         .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
         .collect()
 }
-/// 流式直通：边收边泵，响应头即交付；泵失败不覆盖已交付响应。
+/// 流式直通响应体，泵失败不覆盖已交付响应。
 async fn stream_passthrough(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -281,7 +281,7 @@ async fn stream_passthrough(
                 }
             }
         }
-        // 缓存腿开流失败必须全新拨号（body 无副本）。
+        // 缓存腿开流失败必须全新拨号。
         match crate::robot::build(host, log, true).await {
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
@@ -311,7 +311,7 @@ async fn stream_passthrough(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
                 t0.elapsed().as_millis()
             ));
-            // git 智能协议 POST：请求侧流式，不在掐断诊断范围。
+            // git 智能协议 POST 请求侧流式，不参与断开诊断。
             write_upstream(&log, resp, "stream", host, &path)
         }
         Ok(Err(e)) => {
@@ -346,8 +346,7 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），代理原样交回、浏览器自己跟跳，真图片那一跳走分片拉取；
-/// 这条引路 302 零信息量却每次刷屏，静音其日志。只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
+/// 静音 github.com /raw/ 引路 302 的日志。
 fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
     host == "github.com"
         && status.is_redirection()
@@ -361,7 +360,7 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 遥测是本地吞掉的 204 黑洞、store 是库存命中的常态成功响应、raw 引路 302 是浏览器自己跟跳的噪音；零信息量不上日志。
+    // 遥测、库存命中与 raw 引路 302 不上日志。
     if route != "telemetry"
         && route != "store"
         && !is_raw_redirect(host, resp.status(), path)

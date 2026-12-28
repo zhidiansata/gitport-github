@@ -1,4 +1,4 @@
-//! 路由表：ips 节点 × 路由键行，行由节点 hosts 并集派生；routes.json 只记 content 名单标注内容域。
+//! 路由表：由 ips 节点与 content 名单派生出路由行。
 
 use crate::util::lock;
 use serde::Deserialize;
@@ -6,31 +6,31 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `ips` 块一条：IP + 支持的路由键。
+/// `ips` 配置项：IP 及其路由键。
 #[derive(Debug, Clone, Deserialize)]
 pub struct IpSpec {
     #[serde(default)]
     pub ip: String,
-    /// 本节点服务的路由键列表。
+    /// 本节点服务的路由键。
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// 拨号实测毫秒（0 = 未测）；写盘统一标量。
+    /// 拨号实测毫秒，0 表示未测。
     #[serde(default)]
     pub latency: Option<u64>,
-    /// ECH 钥匙铺域名：有值 = 本节点走双信封拨号，回写原样保留。
+    /// ECH 钥匙铺域名，有值即走双信封拨号。
     #[serde(default)]
     pub ech: Option<String>,
 }
 
-/// 运行时节点：单个具体 IP。
+/// 运行时节点。
 #[derive(Debug)]
 pub struct IpNode {
     pub ip: String,
     /// 服务的路由键。
     pub hosts: Vec<String>,
-    /// 拨号实测毫秒：事件回流更新（原子量）。
+    /// 拨号实测毫秒，原子更新。
     pub latency: AtomicU64,
-    /// ECH 钥匙铺域名：Some = 双信封拨号。
+    /// ECH 钥匙铺域名。
     pub ech: Option<String>,
 }
 
@@ -45,18 +45,17 @@ impl Clone for IpNode {
     }
 }
 
-/// 拨号候选：一个具体 IP + 拨号实测毫秒。
+/// 拨号候选：IP 与实测毫秒。
 #[derive(Clone, Debug)]
 pub struct NodeIp {
     pub ip: String,
-    /// 拨号实测毫秒（0 = 未测）：串发排序用。
+    /// 实测毫秒，0 表示未测。
     pub latency: u64,
-    /// ECH 钥匙铺域名：Some = 机器人对此 IP 走双信封拨号。
+    /// ECH 钥匙铺域名。
     pub ech: Option<String>,
 }
 
-/// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空；裸键保留 `*.` 前缀（做行键/索引键用）。
-/// 排除项是相对裸键的子域标签（如 viewscreen），支持前导 `*`（后缀匹配，如 `*-asset` 命中 `foo-asset`）。
+/// 拆分 `domain(ex,other)` 为裸键与排除项，排除项支持前导或尾随 `*`。
 pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     let raw = raw.trim().trim_end_matches('.');
     let (base, inside) = match raw.find('(') {
@@ -77,14 +76,14 @@ pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     (base, excludes)
 }
 
-/// 路由键语法校验（裸域名、`*.域名`、可选括号排除项）：只判合不合法，不改写原文。
+/// 校验路由键语法，不改写原文。
 pub(crate) fn validate_key(raw: &str) -> Result<(), String> {
     let (key, excludes) = split_rule(raw);
     RouteRow::build(key, false, excludes)?;
     Ok(())
 }
 
-/// host 的紧邻裸键段是否命中排除列表（如 viewscreen.githubusercontent.com → viewscreen）。
+/// 判断 host 紧邻子域是否命中排除列表。
 fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     if excludes.is_empty() {
         return false;
@@ -99,10 +98,10 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     }
     excludes.iter().any(|e| {
         if let Some(rest) = e.strip_prefix('*') {
-            // 前导 *：后缀匹配（*-asset 命中 foo-asset）
+            // 前导 * 后缀匹配
             !rest.is_empty() && first.ends_with(rest)
         } else if let Some(rest) = e.strip_suffix('*') {
-            // 尾随 *：前缀匹配（copilot-* 命中 copilot-proxy）
+            // 尾随 * 前缀匹配
             !rest.is_empty() && first.starts_with(rest)
         } else {
             first == e
@@ -110,7 +109,7 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     })
 }
 
-/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配；括号排除项在此真正生效，表外纯 host 走精确相等照常命中。
+/// 按规则原文判断 host 是否命中，含括号排除。
 pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     let (key, excludes) = split_rule(raw);
     let Ok(row) = RouteRow::build(key, false, excludes) else {
@@ -119,29 +118,29 @@ pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     row.hits(&host.to_ascii_lowercase())
 }
 
-/// host 侧路由行；裸键只认自身，`*.` 认子域，括号排除把子域让给自己的显式行。
+/// 路由行：裸键精确匹配，`*.` 匹配子域并应用排除项。
 pub struct RouteRow {
-    /// 裸键（保留 `*.`，无括号）：与 host_index 键一致，落盘/展示用 raw_rule 原文。
+    /// 裸键（保留 `*.`），raw_rule 为原文。
     pub key: String,
-    /// 内容域：竞速拨号、游标不记；由 routes.json content 名单标注。
+    /// 内容域标记，由 content 名单决定。
     pub content: bool,
-    /// 去掉 `*.` 的裸域名，全小写。
+    /// 去通配后的全小写裸域名。
     bare: String,
-    /// `*.` 前缀：认子域，裸域不命中。
+    /// 是否匹配子域。
     sub_only: bool,
-    /// 括号排除项：命中泛化键但落在这些子域标签上时，本行不命中。
+    /// 括号排除的子域标签。
     excludes: Vec<String>,
 }
 
 impl RouteRow {
-    /// 测试构造：从 raw 解析裸键与排除项（生产路径统一走 derive_rows → build）。
+    /// 测试构造：从规则原文解析。
     #[cfg(test)]
     pub fn new(raw: &str, content: bool) -> Result<Self, String> {
         let (key, excludes) = split_rule(raw);
         Self::build(key, content, excludes)
     }
 
-    /// 内部构造：裸键 + 排除项已分离（derive_rows 合并后调用）。
+    /// 由已分离的裸键和排除项构造。
     fn build(key: String, content: bool, excludes: Vec<String>) -> Result<Self, String> {
         let lower = key.to_ascii_lowercase();
         let (sub_only, bare) = match lower.strip_prefix("*.") {
@@ -174,11 +173,11 @@ impl RouteRow {
         })
     }
 
-    /// 裸键只认自身，`*.` 认子域且要求点分隔边界；命中子域时再看括号排除。
+    /// 判断 host 是否命中本行。
     #[inline]
     fn hits(&self, host_lower: &str) -> bool {
         if self.sub_only {
-            // 通配只认子域：比裸域长、以裸域结尾、边界是点，且不在括号排除里。
+            // 通配只认点分隔的子域，且不在排除列。
             if host_lower.len() <= self.bare.len()
                 || !host_lower.ends_with(&self.bare)
                 || host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] != b'.'
@@ -187,26 +186,26 @@ impl RouteRow {
             }
             !excluded_by(&self.excludes, host_lower, &self.bare)
         } else {
-            // 裸键只认精确相等，不再向下覆盖子域。
+            // 裸键只认精确相等。
             host_lower == self.bare
         }
     }
 }
 
-/// content 规则：裸键 + 裸域 + 排除项。
+/// content 规则：裸键、裸域与排除项。
 struct ContentRule {
     key: String,
     bare: String,
     excludes: Vec<String>,
 }
 
-/// 一行裸键是否落在某条 content 规则内（裸键/裸域相等或通配覆盖子域，排除项除外）。
+/// 判断裸键是否落在 content 规则内。
 fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
     rules.iter().any(|r| {
         if key == r.key || key == r.bare {
             return true;
         }
-        // 走到这里 key 必不等于裸域（上面已判），只剩子域边界一种命中。
+        // 此时只可能是子域命中。
         let hit = key.len() > r.bare.len()
             && key.ends_with(&r.bare)
             && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.';
@@ -214,7 +213,7 @@ fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
     })
 }
 
-/// 路由行派生：节点 hosts ∪ content 名单裸键，裸键相同处合并排除项；content 标志按规则命中判定（通配覆盖子域、排除项除外），坏键跳过。
+/// 派生路由行：合并节点 hosts 与 content 名单，坏键跳过。
 fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
     let rules: Vec<ContentRule> = content_keys
         .iter()
@@ -259,13 +258,13 @@ fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
         .collect()
 }
 
-/// 表 + 反向索引一体：Arc 持有，脱离锁安全读。
+/// 路由表与反向索引。
 struct Topology {
     rows: Vec<RouteRow>,
     nodes: Vec<IpNode>,
-    /// 路由键 → 节点下标。
+    /// 路由键到节点下标的索引。
     host_index: HashMap<String, Vec<usize>>,
-    /// content 名单原文（含括号排除写法），落盘原样写回。
+    /// content 名单原文，落盘原样写回。
     content_raw: Vec<String>,
 }
 
@@ -274,7 +273,7 @@ impl Topology {
         let mut host_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, n) in nodes.iter().enumerate() {
             for k in &n.hosts {
-                // 括号写法归一到裸键，和 RouteRow.key / dial_targets 对齐。
+                // 括号写法归一到裸键。
                 host_index.entry(split_rule(k).0).or_default().push(i);
             }
         }
@@ -289,7 +288,7 @@ impl Topology {
 
 static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 
-/// 装载路由表（启动一次；测试可反复调用），行由节点 hosts 并集 + content 名单派生。
+/// 装载路由表并派生路由行。
 pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
     let content_raw = content_keys.clone();
     let topo = Arc::new(Topology::build(
@@ -300,14 +299,14 @@ pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
     *lock(&TABLE) = Some(topo);
 }
 
-/// 测试专用：装指定路由行（模拟未装载 = 空表，或钉分类行为）。
+/// 测试专用：装入指定路由行。
 #[cfg(test)]
 pub(crate) fn install_test(rows: Vec<RouteRow>, nodes: Vec<IpNode>) {
     let topo = Arc::new(Topology::build(rows, nodes, Vec::new()));
     *lock(&TABLE) = Some(topo);
 }
 
-/// 命中的路由行。
+/// 查找命中的路由行。
 pub struct Hit {
     topo: Arc<Topology>,
     idx: usize,
@@ -320,7 +319,7 @@ impl std::ops::Deref for Hit {
     }
 }
 
-/// 在一份拓扑快照里找命中的行；转小写后逐行匹配，括号排除已把子域分干净，一个 host 至多命中一行，取首个即可（行数少，不值得再垫缓存层）。
+/// 在拓扑快照中查找 host 命中的路由行。
 fn find_row(topo: &Topology, host: &str) -> Option<usize> {
     let lower = host.to_ascii_lowercase();
     topo.rows.iter().position(|r| r.hits(&lower))
@@ -332,7 +331,7 @@ pub fn route_for(host: &str) -> Option<Hit> {
     Some(Hit { topo, idx })
 }
 
-/// 迭代器 → 去重展开 NodeIp（ip/latency/ech），来源序。
+/// 展开并去重节点 IP。
 fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
     let mut out: Vec<NodeIp> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -349,7 +348,7 @@ fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
     out
 }
 
-/// 查询管线：host → 邻接节点展开 IP → 去重；None = 不在表，Some(空) = 表坏。
+/// 查询 host 的候选 IP，None 表示不在表。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = find_row(&topo, host)?;
@@ -363,14 +362,14 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     Some(collect_nodes(nodes))
 }
 
-/// 按 IP 反查节点声明的全部路由键（通道使用说明）；不在表内返回 None。
+/// 反查 IP 声明的全部路由键。
 pub fn hosts_of_ip(ip: &str) -> Option<Vec<String>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let node = topo.nodes.iter().find(|n| n.ip == ip)?;
     Some(node.hosts.clone())
 }
 
-/// 测速直写：latency 覆盖为实测毫秒（0 = 未测，排序垫底保表序）。
+/// 写入实测延迟，0 表示未测。
 pub fn set_latency(ip: &str, ms: u64) {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -382,7 +381,7 @@ pub fn set_latency(ip: &str, ms: u64) {
     topo.nodes[i].latency.store(ms, Ordering::Relaxed);
 }
 
-/// 测速目标：全部 IP 展开（ip/latency），表序；不过滤冷却/可用性。
+/// 返回测速目标 IP 列表。
 pub fn probe_targets() -> Vec<NodeIp> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -391,7 +390,7 @@ pub fn probe_targets() -> Vec<NodeIp> {
     collect_nodes(topo.nodes.iter())
 }
 
-/// 受管（会进代理、有路由行）的域名？
+/// 判断域名是否受管。
 pub fn is_managed(host: &str) -> bool {
     route_for(host).is_some()
 }
@@ -400,7 +399,7 @@ pub fn is_content(host: &str) -> bool {
     route_for(host).is_some_and(|r| r.content)
 }
 
-/// 游标键只记串发域主键；内容域不占键；settings.lastIp 键序同此表。
+/// 返回需记录游标的串发域主键。
 pub fn cursor_keys() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
@@ -413,7 +412,7 @@ pub fn cursor_keys() -> Vec<String> {
         .collect()
 }
 
-/// PAC 用：走代理的裸域名名单，github 族全走代理。
+/// PAC 使用的代理域名名单。
 pub fn pac_lists() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
@@ -428,7 +427,7 @@ pub fn pac_lists() -> Vec<String> {
     proxy
 }
 
-/// 落盘用 content 名单快照：原样写回装载时的规则写法（含括号排除），不展开、不重排。
+/// 返回 content 名单快照，原样写回。
 pub fn content_keys_snapshot() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
@@ -437,7 +436,7 @@ pub fn content_keys_snapshot() -> Vec<String> {
     t.content_raw.clone()
 }
 
-/// 落盘用节点侧快照。
+/// 返回节点侧快照。
 pub fn nodes_snapshot() -> Vec<IpNode> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
@@ -450,7 +449,7 @@ pub fn route_count() -> usize {
     lock(&TABLE).as_ref().map_or(0, |t| t.rows.len())
 }
 
-/// 概览数字：节点展开后的具体 IP 总数（去重）。
+/// 去重后的具体 IP 总数。
 pub fn ip_count() -> usize {
     lock(&TABLE).as_ref().map_or(0, |t| {
         t.nodes

@@ -1,4 +1,4 @@
-//! 覆盖表钉子：区间合并、空隙计算与随机位图对拍。
+//! 覆盖表测试：区间合并、缺口计算与位图对拍。
 
 use super::*;
 
@@ -13,47 +13,47 @@ fn insert_and_gaps() {
 
 #[test]
 fn insert_overlapping_dedupes() {
-    // 新写入起点在旧段之前、右边压到旧段：重叠部分不重复计
+    // 左侧重叠写入不重复计数。
     let mut v = Vec::new();
     assert_eq!(insert_covered(&mut v, 1000, 2000), 1000);
     assert_eq!(insert_covered(&mut v, 3000, 4600), 1600);
     assert_eq!(insert_covered(&mut v, 2000, 3548), 1000);
     assert_eq!(insert_covered(&mut v, 3548, 5000), 400);
     assert_eq!(v, vec![Span { start: 1000, end: 5000 }]);
-    // 新写入整段包住一段旧区间
+    // 新写入完全包住旧区间。
     let mut v = Vec::new();
     assert_eq!(insert_covered(&mut v, 20, 30), 10);
     assert_eq!(insert_covered(&mut v, 5, 35), 20);
     assert_eq!(v, vec![Span { start: 5, end: 35 }]);
 }
 
-/// 定向边界：首尾相接、完全重复、逆序、整段包含旧段。
+/// 定向覆盖边界用例。
 #[test]
 fn insert_edge_shapes() {
-    // 首尾相接：合并成一段，不产生空隙。
+    // 首尾相接合并为一段。
     let mut v = Vec::new();
     assert_eq!(insert_covered(&mut v, 0, 10), 10);
     assert_eq!(insert_covered(&mut v, 10, 20), 10);
     assert_eq!(v, vec![Span { start: 0, end: 20 }]);
-    // 完全重复：零新增。
+    // 完全重复新增为零。
     assert_eq!(insert_covered(&mut v, 0, 20), 0);
-    // 逆序写入：仍合并、计数正确。
+    // 逆序写入仍正确合并。
     let mut v = Vec::new();
     assert_eq!(insert_covered(&mut v, 40, 50), 10);
     assert_eq!(insert_covered(&mut v, 30, 40), 10);
     assert_eq!(insert_covered(&mut v, 20, 30), 10);
     assert_eq!(v, vec![Span { start: 20, end: 50 }]);
-    // 整段包含旧段：旧段不重复计。
+    // 包含旧段不重复计数。
     let mut v = Vec::new();
     assert_eq!(insert_covered(&mut v, 10, 20), 10);
     assert_eq!(insert_covered(&mut v, 0, 30), 20);
     assert_eq!(v, vec![Span { start: 0, end: 30 }]);
 }
 
-/// 随机对拍：insert_covered 的结果必须与朴素位图一致（段列表、新增计数、gaps 三方对照）。
+/// 随机写入结果须与朴素位图一致。
 #[test]
 fn insert_matches_bitmap_randomly() {
-    // xorshift64 伪随机，零依赖。
+    // xorshift64 零依赖伪随机。
     let mut seed: u64 = 0x9E3779B97F4A7C15;
     let mut rng = move || {
         seed ^= seed << 13;
@@ -79,7 +79,7 @@ fn insert_matches_bitmap_randomly() {
         let after: u64 = bitmap.iter().filter(|&&b| b).count() as u64;
         assert_eq!(newly, after - before, "新增计数不符: 写 [{lo},{hi})");
 
-        // covered 段列表必须与位图推出的区间完全一致。
+        // covered 段须与位图一致。
         let mut expect: Vec<Span> = Vec::new();
         let mut i = 0usize;
         while i < bitmap.len() {
@@ -95,7 +95,7 @@ fn insert_matches_bitmap_randomly() {
         }
         assert_eq!(covered, expect, "段列表与位图不符: 写 [{lo},{hi})");
 
-        // gaps 必须是位图空隙（gaps 按 TOTAL 全域算）。
+        // gaps 须与位图空隙一致。
         let mut gap_expect: Vec<Span> = Vec::new();
         let mut i = 0usize;
         while i < bitmap.len() {
@@ -136,7 +136,7 @@ fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (root.join("part.tmp"), root.join("out"))
 }
 
-/// 覆盖表真实落盘：部分写后 have_from/gaps 正确；写满后 complete、gaps 为空、finish 发布出完整文件且临时文件消失。
+/// 覆盖表落盘后状态与临时文件清理正确。
 #[test]
 fn coverage_write_have_gaps_and_finish() {
     let (tmp, out) = scratch("full");
@@ -171,7 +171,7 @@ fn coverage_write_have_gaps_and_finish() {
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
 
-/// 同名发布自动加 (n) 后缀，不覆盖已有文件。
+/// 同名文件自动加 (n) 后缀。
 #[test]
 fn coverage_finish_avoids_overwriting_existing_names() {
     let (tmp, out) = scratch("collide");
@@ -195,7 +195,7 @@ fn coverage_finish_avoids_overwriting_existing_names() {
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
 
-/// 未 open 就 finish 返回明确错误；Drop 清走临时文件。
+/// 未 open 就 finish 报错，Drop 清理临时文件。
 #[test]
 fn coverage_unopened_and_drop_cleanup() {
     let (tmp, out) = scratch("drop");

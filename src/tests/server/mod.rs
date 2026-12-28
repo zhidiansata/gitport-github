@@ -22,14 +22,14 @@ fn split_target_parses_and_defaults() {
     );
 }
 
-/// 明文 HTTP 分发：头体同包的请求体须原样续传；受管域走假上游，非受管 502。
+/// 明文 HTTP 分发：头体同包续传，非受管返回 502。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn plain_http_post_body_forwarded_intact() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // 自建路由表 github.com → 127.0.0.1（拨号端口指假上游）。
+    // 路由表指向本机假上游。
     let dir = std::env::temp_dir().join(format!("gitport_srv_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(
@@ -38,7 +38,7 @@ async fn plain_http_post_body_forwarded_intact() {
     )
     .unwrap();
     crate::robot::route_store::serial_load(&dir, Vec::new(), None);
-    // 假上游：读满 头 + Content-Length 体，校验体原样、头无混入，然后回 200。
+    // 假上游校验请求体完整后返回 200。
     let up_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = up_ln.local_addr().unwrap().port();
     crate::robot::hands::set_dial_port(up_port);
@@ -80,7 +80,7 @@ async fn plain_http_post_body_forwarded_intact() {
             1,
             "Content-Length 不应重复: {head_text}"
         );
-        // 逐跳头：剥客户端 keep-alive，代理补 Connection: close 强制一连接一请求。
+        // 剥逐跳头并补 Connection: close。
         let lower = head_text.to_lowercase();
         assert!(
             !lower.contains("keep-alive"),
@@ -95,7 +95,7 @@ async fn plain_http_post_body_forwarded_intact() {
             .unwrap();
     });
 
-    // 代理本体：随机端口起，直接复用 serve()。
+    // 随机端口启动代理，复用 serve()。
     let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = ln.local_addr().unwrap().port();
     let log: LogFn = Arc::new(|_: &str| {});
@@ -109,7 +109,7 @@ async fn plain_http_post_body_forwarded_intact() {
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await
         .unwrap();
-    // 一次 write 头体同包；绝对 URI + Connection/Keep-Alive，受管域+443 进串发池。
+    // 单次写入头体，受管域走连接池。
     let req = format!(
         "POST http://github.com:443/x HTTP/1.1\r\nHost: github.com\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello"
     );
@@ -124,7 +124,7 @@ async fn plain_http_post_body_forwarded_intact() {
             .expect("客户端读超时: 未收到响应")
             .unwrap();
         if n == 0 {
-            // Connection: close 后上游发完即关，属预期：响应收全即可。
+            // 上游返回后关闭连接属预期。
             break;
         }
         resp.extend_from_slice(&chunk[..n]);
@@ -146,12 +146,12 @@ async fn plain_http_post_body_forwarded_intact() {
     let _ = serve_task.await;
 }
 
-/// 开放代理闸：非受管目标一律 502。
+/// 非受管目标一律返回 502。
 #[tokio::test]
 async fn unmanaged_targets_are_rejected() {
     let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = ln.local_addr().unwrap().port();
-    // 留日志区分被闸拦（非受管域名）还是拨不通（TCP 失败也回 502）。
+    // 日志区分闸拦与拨号失败。
     let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = logs.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
@@ -165,7 +165,7 @@ async fn unmanaged_targets_are_rejected() {
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await
         .unwrap();
-    // CONNECT 到云元数据地址：不得建隧道。
+    // 云元数据地址不得建隧道。
     cli.write_all(b"CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
         .await
         .unwrap();
@@ -201,7 +201,7 @@ async fn unmanaged_targets_are_rejected() {
         "闸必须留下「非受管域名」拒绝日志——is_managed 闸被删时这里要红"
     );
 
-    // 明文 HTTP 打内网地址：同样 502。
+    // 明文请求内网地址返回 502。
     let mut cli2 = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await
         .unwrap();
@@ -228,7 +228,7 @@ async fn unmanaged_targets_are_rejected() {
     let _ = serve_task.await;
 }
 
-/// 兜底腿地址保险：hosts 劫持把受管域名指进环回/私网/链路本地时必须拒拨。
+/// 域名解析到环回或私网地址时必须拒拨。
 #[test]
 fn bogon_filter_blocks_loopback_and_private_ranges() {
     let p = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
@@ -247,7 +247,7 @@ fn bogon_filter_blocks_loopback_and_private_ranges() {
     ] {
         assert!(crate::robot::resolve::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
     }
-    // v4-mapped 内网地址折回 v4 判，不因 v6 形状漏过。
+    // v4-mapped 地址折回 v4 判断。
     assert!(crate::robot::resolve::bogon_addr(p("::ffff:127.0.0.1")));
     assert!(crate::robot::resolve::bogon_addr(p("::ffff:10.0.0.5")));
     for ok in ["140.82.121.3", "185.199.110.133", "2606:50c0:8000::153"] {
@@ -255,7 +255,7 @@ fn bogon_filter_blocks_loopback_and_private_ranges() {
     }
 }
 
-/// 地址保险补段：CGNAT / 0/8 / 组播 / 240/4 / IETF 保留段 / 内嵌 v4 的 v6。
+/// 地址保险覆盖 CGNAT、保留段与内嵌 v4 地址。
 #[test]
 fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
     let p = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
@@ -286,7 +286,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
     }
 }
 
-/// 非受管 443 走 DNS 兜底腿后由地址保险拒拨本机（不闸处拒绝）。
+/// 非受管域解析到本机时由地址保险拒绝。
 #[tokio::test]
 async fn unmanaged_443_reaches_dns_fallback_and_bogon() {
     let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -340,12 +340,12 @@ async fn unmanaged_443_reaches_dns_fallback_and_bogon() {
     let _ = serve_task.await;
 }
 
-/// 首字节判死后两路一起关，防 join! 永久 pending。
+/// 首字节超时后两路一起关闭。
 #[tokio::test]
 async fn first_byte_timeout_closes_both_directions() {
     let (mut client, mut relay_a) = tokio::io::duplex(4096);
     let (mut relay_b, upstream) = tokio::io::duplex(4096);
-    // 客户端发一点数据后故意不关写半部；上游侧也保持连接但不发任何字节。
+    // 客户端与上游均保持连接但不发数据。
     let holder = tokio::spawn(async move {
         client.write_all(b"hello").await.unwrap();
         std::future::pending::<()>().await;
@@ -371,7 +371,7 @@ async fn first_byte_timeout_closes_both_directions() {
     hold_upstream.abort();
 }
 
-/// 明文 HTTP 分块体：识别出来就走 501，不把块长度行当正文喂给上游。
+/// 明文分块请求体返回 501。
 #[test]
 fn chunked_request_body_is_refused() {
     assert!(headers_have_chunked(

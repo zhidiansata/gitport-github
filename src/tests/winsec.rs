@@ -1,7 +1,7 @@
 use super::*;
 use std::process::Command;
 
-/// 契约：收紧后只剩「当前用户 + SYSTEM」两条 ACE，且继承标记 (I) 全部消失。
+/// 收紧后仅剩当前用户与 SYSTEM，无继承标记。
 #[test]
 fn acl_keeps_only_user_and_system() {
     let dir = std::env::temp_dir().join(format!("gitport_acl_{}", std::process::id()));
@@ -13,7 +13,7 @@ fn acl_keeps_only_user_and_system() {
 
     let out = Command::new("icacls").arg(&p).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    // Mandatory Label 不是权限 ACE，过滤掉。
+    // 过滤非权限 ACE。
     let aces: Vec<&str> = text
         .lines()
         .filter(|l| l.contains(":(") && !l.contains("Mandatory Label"))

@@ -1,4 +1,4 @@
-//! 文件 ACL 收紧：ca.key 与 settings.json 只授当前用户与 SYSTEM（私钥可读即可伪造叶子证书）；原生 SetNamedSecurityInfoW 零子进程（icacls 关机时序会弹 0xc0000142）。
+//! 收紧 ca.key/settings.json 的 ACL 为当前用户与 SYSTEM，原生 API 避免子进程。
 
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{
@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 /// 受保护 DACL：仅 SYSTEM 与当前用户完全控制。
 pub fn restrict_to_current_user(path: &str) -> Result<(), String> {
     unsafe {
-        // 1) 当前用户 SID 从进程令牌直取；SID 指向 _sid_buf，须活到 SetEntriesInAclW 之后。
+        // 当前用户 SID 指向 _sid_buf，须活到 SetEntriesInAclW 之后。
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
             .map_err(|e| format!("打开进程令牌失败: {e}"))?;
@@ -26,12 +26,12 @@ pub fn restrict_to_current_user(path: &str) -> Result<(), String> {
         let _ = CloseHandle(token);
         let (user_sid, _sid_buf) = sid_result?;
 
-        // 2) SYSTEM SID（S-1-5-18）：ConvertStringSidToSidW 分配，用完 LocalFree。
+        // SYSTEM SID 由 ConvertStringSidToSidW 分配，用完 LocalFree。
         let mut system_sid = PSID::default();
         ConvertStringSidToSidW(&HSTRING::from("S-1-5-18"), &mut system_sid)
             .map_err(|e| format!("构造 SYSTEM SID 失败: {e}"))?;
 
-        // 3) 两条授权条目：当前用户 + SYSTEM；基线传 None 从零构建 DACL，PROTECTED 断继承。
+        // 当前用户与 SYSTEM 两条授权，PROTECTED 断继承。
         let entries = [
             explicit_access(&user_sid, GENERIC_ALL.0, ACE_FLAGS(0), TRUSTEE_IS_USER),
             explicit_access(
@@ -86,7 +86,7 @@ fn explicit_access(
     }
 }
 
-/// 取当前用户 SID；SID 指向 buf 内部，buf 须与 SID 同生命周期。
+/// 取当前用户 SID，buf 须与 SID 同生命周期。
 unsafe fn get_token_user_sid(token: HANDLE) -> Result<(PSID, Vec<u8>), String> {
     let mut len = 0u32;
     let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);

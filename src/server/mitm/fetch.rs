@@ -1,21 +1,20 @@
-//! 分片拉取器：给一个 URL 还完整内容；128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并。
-//! 纯拉取不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
+//! 分片拉取器：按 URL 拉取完整内容，纯拉取不查缓存、不落盘。
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
 
-/// 段粒度：初片与续段统一按此切。
+/// 分段粒度。
 const SEGMENT_BYTES: u64 = 128 * 1024;
 const HEAD_STALL_SECS: u64 = 30;
 const BODY_STALL_SECS: u64 = 30;
 
-/// 段数 = 剩余 ÷ 粒度向上取整，无上限。
+/// 段数为剩余字节除以粒度向上取整。
 fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
-/// 分片整包交付（总机 Shard 路由）：提取 referer 与条件头，骑池通道拉整包→组装；失败记日志回 502。
+/// 分片整包交付，失败记录日志并返回 502。
 pub(in crate::server::mitm) async fn deliver(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
@@ -57,17 +56,16 @@ pub(in crate::server::mitm) async fn deliver(
     }
 }
 
-/// 整包直答拉取（viewscreen 资产存用）：不带 Range 的普通 GET。
-/// 该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管。
+/// 整包 GET 拉取，头与体各 30s 停滞界限。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
     host: &str,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    // 本次申请的编码：请求头与响应观察共用一份。
+    // 请求与响应观察共用同一编码。
     let accept = background_accept(host);
-    // 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力，有值才写头）。
+    // 构造整包请求，按域名压缩标记申请编码。
     let mut b = hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
@@ -93,13 +91,12 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；后台无客户端头可交集，按浏览器全能力申请，响应由 upstream::observe 记表。
+/// 按域名压缩标记申请后台编码，未知时发送全部常见编码。
 fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
-/// H2 整单拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
-/// 分片交付（deliver）与资产叫存（cache::serve_assets）共用。
+/// 整单拉取：初片探大小，再按需开段合并。
 pub(in crate::server::mitm) async fn fetch_bytes(
     up: &crate::pool::ledger::H2Upstream,
     host: &str,
@@ -108,9 +105,9 @@ pub(in crate::server::mitm) async fn fetch_bytes(
     referer: Option<&str>,
     conds: &[(&'static str, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    // 本次申请的编码：初片请求与响应观察共用一份。
+    // 初片请求与响应观察共用同一编码。
     let accept = background_accept(host);
-    // 初片请求：按压缩标记申请 + Range 首段；防盗链域（如 pximg）带上 Referer。
+    // 初片请求申请首段 Range，防盗链域带 Referer。
     let req2 = range_request(
         url,
         0,
@@ -133,12 +130,12 @@ pub(in crate::server::mitm) async fn fetch_bytes(
         log,
     );
 
-    // 304：条件请求命中，原样回（空体）。
+    // 304 条件请求命中，直接返回空体。
     if parts.status == StatusCode::NOT_MODIFIED {
         let hdrs = replay_headers(&parts.headers, 0);
         return Ok((StatusCode::NOT_MODIFIED.as_u16(), hdrs, Bytes::new()));
     }
-    // 206：响应头免费探明总大小，按大小分流。
+    // 206 由响应头得到总大小并分流。
     if parts.status == StatusCode::PARTIAL_CONTENT {
         let (seg_end, total) = parts
             .headers
@@ -149,7 +146,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
             .and_then(|(_, e, t)| t.map(|t| (e, t)))
             .ok_or_else(|| "content-range 不可读".to_string())?;
         if total <= SEGMENT_BYTES {
-            // 小文件：初片收完即全文件，修头后回。
+            // 小文件收完初片即完成。
             let first = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
                 .await
                 .map_err(|e| format!("初片收体失败({e})"))?;
@@ -163,7 +160,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
             let hdrs = replay_headers(&parts.headers, first.len());
             return Ok((StatusCode::OK.as_u16(), hdrs, first));
         }
-        // 大文件：头一到就开段并发，初片流继续收着当 1 号分片，两拨同跑省一段串行等待。
+        // 大文件立即并发开段，初片继续作为 1 号分片。
         let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
         let enc = parts
@@ -187,7 +184,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
                 referer,
             ));
         }
-        // 两拨都收完才拼；任何一段败整单败。
+        // 全部收完才拼接，任一段失败则整单失败。
         let (first_res, strand_res) = tokio::join!(
             collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS)),
             futures_util::future::join_all(futs)
@@ -211,7 +208,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
         let hdrs = replay_headers(&parts.headers, full.len());
         return Ok((StatusCode::OK.as_u16(), hdrs, Bytes::from(full)));
     }
-    // 其余状态码（200 不理 Range / 404 等）：收体原样回。
+    // 其他状态码原样收体返回。
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -219,7 +216,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死（库存直答任务共用）。
+/// 逐帧收体，只设单帧停滞超时。
 pub(in crate::server::mitm) async fn collect_stall_bounded(
     mut body: BoxBody,
     stall: std::time::Duration,
@@ -239,14 +236,14 @@ pub(in crate::server::mitm) async fn collect_stall_bounded(
     }
 }
 
-/// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
+/// 剥掉分段响应头并补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     let mut out = super::snapshot_headers(map, &["content-range", "content-length"]);
     out.push(vec!["content-length".to_string(), body_len.to_string()]);
     out
 }
 
-/// Range GET 统一构造（初片/续段共用）：按压缩标记申请（全程同编码防漂移）+ Range，防盗链域带 Referer；conds = 浏览器条件头，续段与库存传空表。
+/// 构造统一 Range GET，全程使用同一编码。
 fn range_request(
     url: &str,
     a: u64,
@@ -276,7 +273,7 @@ fn range_request(
                 .map_err(|e| format!("referer 头构造失败: {e}"))?,
         ));
     }
-    // Range GET：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
+    // Range GET 带浏览器 UA 和 extra 头，使用绝对 URL。
     let mut req = hyper::Request::builder()
         .method(http::Method::GET)
         .uri(url)
@@ -289,7 +286,7 @@ fn range_request(
         .map_err(|e| format!("请求构造失败({e})"))
 }
 
-/// 单段拉取：只发一次，失败整批放弃。
+/// 单段拉取一次，失败即放弃整批。
 async fn pull_range(
     up: &crate::pool::ledger::H2Upstream,
     url: &str,
@@ -299,7 +296,7 @@ async fn pull_range(
     anchor_enc: Option<&str>,
     referer: Option<&str>,
 ) -> Result<(u64, Vec<u8>), String> {
-    // 用初片实际编码申请段，保证全程同编码；初片没压（None）则段也不申请。
+    // 续段沿用初片实际编码。
     let req = range_request(url, a, b, anchor_enc, referer, &[])?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
@@ -308,7 +305,7 @@ async fn pull_range(
     .await
     .map_err(|_| format!("段{a}-{b}: {HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
-    // 段响应校验：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
+    // 校验段响应为 206 且定位、总长与编码一致。
     if parts.status != StatusCode::PARTIAL_CONTENT {
         return Err(format!(
             "段{a}-{b}: 上游 {}, 未按分段交付",
@@ -359,7 +356,7 @@ async fn pull_range(
     Ok((a, data.to_vec()))
 }
 
-/// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err（起点必须等于期望位置）。
+/// 校验并拼装乱序分段，缺口、重叠或总长不符返回 Err。
 fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Vec<u8>, String> {
     segments.sort_by_key(|(s, _)| *s);
     let mut pos = 0u64;

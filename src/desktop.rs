@@ -1,4 +1,4 @@
-//! 桌面框架：tao 窗口 + wry(WebView2) + 托盘；✕ 收托盘即释放 WebView2，单实例 mutex。
+//! 桌面窗口、WebView2 与托盘框架，关闭时收托盘并释放 WebView2。
 
 use crate::settings;
 use crate::util::LogFn;
@@ -9,7 +9,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::{Window, WindowBuilder};
 
-/// 写系统剪贴板（JS 剪贴板 API 兜底）。
+/// 写系统剪贴板，作为 JS API 的兜底。
 #[cfg(target_os = "windows")]
 fn write_clipboard(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
@@ -26,7 +26,7 @@ fn write_clipboard(text: &str) -> bool {
             let hglobal = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).ok()?;
             let dst = GlobalLock(hglobal);
             if dst.is_null() {
-                // 锁失败：句柄未交出，须释放。
+                // 锁失败时句柄未交出，须释放。
                 let _ = GlobalFree(Some(hglobal));
                 return None;
             }
@@ -34,7 +34,7 @@ fn write_clipboard(text: &str) -> bool {
             let _ = GlobalUnlock(hglobal);
             let set = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))).is_ok();
             if !set {
-                // 系统没接管：句柄仍归我们，须释放。
+                // 系统未接管时句柄仍归我们，须释放。
                 let _ = GlobalFree(Some(hglobal));
             }
             Some(set)
@@ -46,9 +46,9 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
-    /// 浏览器转交的下载开始：显示窗口并切到下载页（开关控制）。
+    /// 下载开始：按开关显示窗口并切到下载页。
     ShowDownloadPage,
-    /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
+    /// 下载完成：按开关收窗回托盘，代理不停。
     HideWindow,
     RequestQuit,
 }
@@ -57,11 +57,11 @@ const WIN_W: f64 = 1250.0;
 const WIN_H: f64 = 795.0;
 const WIN_DY: f64 = 60.0;
 
-// ---- 托盘 ----：自做窗口+消息泵记 Shell_NotifyIcon 真实结果（tray-icon 丢返回值）。
+// 自建窗口和消息泵，以拿到 Shell_NotifyIcon 的真实返回值。
 
 const TRAY_CLASS: windows::core::PCWSTR = windows::core::w!("GitPortTrayWnd");
 const TRAY_UID: u32 = 1;
-/// 托盘注册失败重试定时器（Explorer 未就绪）。
+/// 托盘注册失败重试定时器。
 const TRAY_RETRY_TIMER: usize = 1;
 const WM_TRAY_NOTIFY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 1;
 const ID_TRAY_SHOW: usize = 1;
@@ -69,11 +69,11 @@ const ID_TRAY_QUIT: usize = 2;
 
 static TRAY_MENU: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static TRAY_ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-/// WebView2 建失败不自愈重建（避免无限重建循环）。
+/// WebView2 创建失败后不自愈重建。
 static WV_FAILED: AtomicBool = AtomicBool::new(false);
-/// 窗口对象是否存在（含 WebView2 失败后保留的提示窗）。
+/// 窗口对象是否存在，含失败提示窗。
 static WIN_ALIVE: AtomicBool = AtomicBool::new(false);
-/// 托盘注册连续失败次数：超上限停重试。
+/// 托盘注册连续失败次数，超限停重试。
 static TRAY_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -102,7 +102,7 @@ unsafe fn tray_add(
     (ok.as_bool(), err)
 }
 
-/// 删掉已注册的托盘图标（重挂前清残留记录）。
+/// 删除已注册的托盘图标。
 fn tray_delete(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
     let nid = NOTIFYICONDATAW {
@@ -114,7 +114,7 @@ fn tray_delete(hwnd: windows::Win32::Foundation::HWND) {
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-/// NIM_ADD 的 TRUE 可能是假成功：反查 GetRect 才算数，失败删残留重挂（仍失败由调用方设定时重试）。
+/// NIM_ADD 后用 GetRect 反查才算成功，失败删残留待重试。
 fn tray_self_check(
     hwnd: windows::Win32::Foundation::HWND,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
@@ -133,7 +133,7 @@ fn tray_self_check(
     Some(format!("重加失败 err={err}, 已转后台重试"))
 }
 
-/// 问系统要图标矩形：拿到才算真进了通知区。
+/// 取图标矩形，确认图标已进入通知区。
 fn tray_rect(
     hwnd: windows::Win32::Foundation::HWND,
 ) -> Result<(i32, i32), String> {
@@ -150,7 +150,7 @@ fn tray_rect(
     }
 }
 
-/// 右键菜单：先置前再弹，弹完补 WM_NULL（否则点空白关不掉）。
+/// 弹出右键菜单，置前并在弹完后补 WM_NULL 保证可关闭。
 unsafe fn tray_popup(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -202,7 +202,7 @@ unsafe extern "system" fn tray_proc(
         DefWindowProcW, KillTimer, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
     };
     unsafe {
-        // 定时器每 2s 重挂直到成功（开机 Explorer 未就绪时 NIM_ADD 会失败）。
+        // 每 2s 重挂直到成功。
         if msg == WM_TIMER && wp.0 == TRAY_RETRY_TIMER {
             let n = TRAY_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
             let (ok, _) = tray_add(
@@ -215,7 +215,7 @@ unsafe extern "system" fn tray_proc(
                 TRAY_RETRIES.store(0, Ordering::Relaxed);
                 let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
             } else if n >= 10 {
-                // err=5 = 系统拒绝注册，停止重试。
+                // err=5 表示系统拒绝注册，停止重试。
                 let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
             }
             return LRESULT(0);
@@ -232,7 +232,7 @@ unsafe extern "system" fn tray_proc(
         }
         let restart = TASKBAR_CREATED.load(Ordering::Relaxed);
         if restart != 0 && msg == restart {
-            // explorer 重启：重新挂图标。
+            // Explorer 重启后重挂图标。
             let _ = tray_add(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HICON(
@@ -244,7 +244,7 @@ unsafe extern "system" fn tray_proc(
     }
 }
 
-/// 托盘独立线程：建窗、挂图标、泵消息；注册结果经回执通道立即发回。
+/// 托盘线程：建窗、挂图标、泵消息，并立即回执注册结果。
 fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_log = log.clone();
@@ -299,7 +299,7 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
                         return;
                     }
                 };
-                // 系统默认图标兜底：重试用 LR_SHARED 共享句柄。
+                // 取系统默认图标兜底，重试时用 LR_SHARED。
                 let sys_icon = |shared: bool| {
                     LoadImageW(
                         None,
@@ -312,7 +312,7 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
                     .map(|h| HICON(h.0))
                     .unwrap_or_default()
                 };
-                // 图标取 exe 内嵌资源 1（assets/app.rc），失败退系统默认。
+                // 取 exe 内嵌图标资源 1，失败退系统默认。
                 let hicon: HICON = match LoadImageW(
                     Some(hinst),
                     windows::core::PCWSTR(std::ptr::without_provenance(1)),
@@ -327,7 +327,7 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
                 TRAY_ICON.store(hicon.0 as isize, Ordering::Relaxed);
                 let (mut ok, mut err) = tray_add(hwnd, hicon);
                 if !ok {
-                    // 图标句柄有问题时换系统默认图标再试。
+                    // 图标句柄无效时换系统默认图标重试。
                     let sys_icon = sys_icon(true);
                     let (ok2, err2) = tray_add(hwnd, sys_icon);
                     if ok2 {
@@ -338,10 +338,10 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
                         err = err2; // 两次都失败报后一次（当前真实原因）
                     }
                 }
-                // 回执立即发，图标自检放后台。
+                // 立即回执，自检放后台。
                 let _ = tx.send((ok, err));
                 if ok {
-                    // 等 200ms 再反查真实位置。
+                    // 等 200ms 后反查真实位置。
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     match tray_self_check(hwnd, hicon) {
                         None => {
@@ -381,7 +381,7 @@ fn spawn_tray(log: LogFn) -> std::sync::mpsc::Receiver<(bool, u32)> {
     rx
 }
 
-/// 单实例守卫：已有实例则弹提示并返回 true；mutex 句柄用 static 锚住。
+/// 单实例守卫：已有实例则返回 true，句柄用 static 锚住。
 struct SingleMutexHandle {
     _handle: windows::Win32::Foundation::HANDLE,
 }
@@ -393,8 +393,7 @@ static SINGLE_MUTEX: Mutex<Option<SingleMutexHandle>> = Mutex::new(None);
 static EVENT_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<AppEvent>> =
     std::sync::OnceLock::new();
 
-/// 向主事件循环投递事件；事件循环未起（false）调用方自行兜底。
-/// 同一个事件代理（EVENT_PROXY 在主线程建循环后即就位，托盘菜单点击随到随投），托盘侧直接用它。
+/// 向主事件循环投递事件，未就起时返回 false 由调用方兜底。
 fn proxy_send(ev: AppEvent) -> bool {
     EVENT_PROXY
         .get()
@@ -406,17 +405,17 @@ pub fn show_via_proxy() -> bool {
     proxy_send(AppEvent::ShowWindow)
 }
 
-/// 浏览器转交的下载开始：显示窗口并切到下载页。
+/// 下载开始：显示窗口并切到下载页。
 pub fn show_download_page_via_proxy() -> bool {
     proxy_send(AppEvent::ShowDownloadPage)
 }
 
-/// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
+/// 下载完成：收窗回托盘，代理不停。
 pub fn hide_via_proxy() -> bool {
     proxy_send(AppEvent::HideWindow)
 }
 
-/// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
+/// 界面已死的实例必须让出单实例锁。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
 }
@@ -428,7 +427,7 @@ pub fn quit_via_proxy() {
 pub fn already_running() -> bool {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    // 本进程已持锁时直接认自己（否则 ALREADY_EXISTS 会把"自己"判成"另一个实例"）。
+    // 本进程已持锁时直接认自己。
     if SINGLE_MUTEX
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -436,7 +435,7 @@ pub fn already_running() -> bool {
     {
         return false;
     }
-    // CreateMutexW 已存在时也返回成功句柄，必须查 LastError 的 ERROR_ALREADY_EXISTS。
+    // CreateMutexW 已存在也返回句柄，须查 ERROR_ALREADY_EXISTS。
     let r = unsafe { CreateMutexW(None, false, windows::core::w!("Local\\gitport-github")) };
     match r {
         Ok(h) => {
@@ -511,7 +510,7 @@ fn create_window(
         }
     }
     let mut g = slot.lock().unwrap();
-    // 窗口按 winRect 出生即在位；无记录则居中偏下并写回。
+    // 按保存的矩形建窗，无记录则居中偏下并写回。
     let (sw, sh) = elwt
         .primary_monitor()
         .map(|m| {
@@ -541,7 +540,7 @@ fn create_window(
         Ok(w) => w,
         Err(_) => return false,
     };
-    // 数据目录放 %LOCALAPPDATA%（exe 同目录 ACL 会导致 0x80070005）。
+    // 数据目录放 %LOCALAPPDATA%，避免 ACL 报 0x80070005。
     let data_dir = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -554,7 +553,7 @@ fn create_window(
         let mut ctx = wry::WebContext::new(Some(dir.to_path_buf()));
         wry::WebViewBuilder::new_with_web_context(&mut ctx)
             .with_ipc_handler(move |req: http::Request<String>| {
-                // 复制静默直写，不打日志（避免递归污染）。
+                // 静默复制，不打日志。
                 if let Some(text) = req.body().strip_prefix("copy:") {
                     write_clipboard(text);
                 }
@@ -564,11 +563,11 @@ fn create_window(
     };
     let mut built = build_wv(&data_dir);
     if built.is_err() {
-        // 建失败先等 300ms 重试，再挪目录轮换，最后认输。
+        // 创建失败先等 300ms 重试，再轮换目录。
         std::thread::sleep(std::time::Duration::from_millis(300));
         built = build_wv(&data_dir);
         if built.is_err() && data_dir.join("EBWebView").exists() {
-            // 先清历史轮换目录（各为完整 profile），只留本次新生成的。
+            // 清历史轮换目录，只留本次新目录。
             if let (Some(parent), Some(name)) = (
                 data_dir.parent(),
                 data_dir.file_name().and_then(|n| n.to_str()),
@@ -583,7 +582,7 @@ fn create_window(
                 }
             }
             let aside = data_dir.with_extension(format!("broken-{}", std::process::id()));
-            // rename 可能短暂 err=5：300ms×3 重试。
+            // rename 遇 err=5 时 300ms×3 重试。
             let mut renamed = Err(std::io::Error::other("未尝试"));
             for _ in 0..3 {
                 renamed = std::fs::rename(&data_dir, &aside);
@@ -627,7 +626,7 @@ fn save_window_rect(slot: &Mutex<WinSlot>) {
     let g = slot.lock().unwrap();
     let Some(w) = &g.win else { return };
     let Ok(pos) = w.outer_position() else { return };
-    // 尺寸存 inner_size（存 outer_size 会每轮叠加装饰）。
+    // 尺寸存 inner_size，避免装饰尺寸累加。
     let size = w.inner_size();
     let (wpx, hpx) = (size.width as i32, size.height as i32);
     if wpx < 400 || hpx < 300 {
@@ -644,7 +643,7 @@ fn show_window(slot: &Mutex<WinSlot>) -> bool {
     true
 }
 
-/// 没有窗口就建；建失败只记原因，不开浏览器。
+/// 没有窗口就创建，失败仅记录原因。
 fn show_or_open(
     slot: &Mutex<WinSlot>,
     elwt: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
@@ -656,7 +655,7 @@ fn show_or_open(
     }
 }
 
-/// 清窗槽：释放 WebView2 与窗口句柄，熄窗标记（收托盘/退出/外部销毁共用）。
+/// 释放窗口与 WebView2，清空窗口槽。
 fn clear_slot(slot: &Mutex<WinSlot>) {
     let mut g = slot.lock().unwrap();
     g.wv = None;
@@ -664,7 +663,7 @@ fn clear_slot(slot: &Mutex<WinSlot>) {
     WIN_ALIVE.store(false, Ordering::SeqCst);
 }
 
-/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
+/// 收窗到托盘：存矩形并释放 WebView2。
 fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
     save_window_rect(slot);
     tray_hidden.store(true, Ordering::SeqCst);
@@ -693,7 +692,7 @@ pub fn run(args: DesktopArgs) -> ! {
     }));
 
     let quitting = Arc::new(AtomicBool::new(false));
-    // 主动收托盘标记：供 Destroyed 区分自收与外部销毁。
+    // 标记主动收托盘，供 Destroyed 区分。
     let tray_hidden = Arc::new(AtomicBool::new(false));
     let slot2 = slot.clone();
     let quitting2 = quitting.clone();
@@ -701,7 +700,7 @@ pub fn run(args: DesktopArgs) -> ! {
     let do_quit = move |cf: &mut ControlFlow| {
         if !quitting2.swap(true, Ordering::SeqCst) {
             save_window_rect(&slot2);
-            // 先释放 WebView2，浏览器退出后用户数据目录才解锁。
+            // 先释放 WebView2，用户数据目录才会解锁。
             clear_slot(&slot2);
             (on_quit2)(); // 撤系统代理 + 停代理核心
             *cf = ControlFlow::Exit;
@@ -709,10 +708,10 @@ pub fn run(args: DesktopArgs) -> ! {
     };
 
     let mut created_once = false;
-    // 不删 WebView2 数据目录（残缺 profile 会 0x80070005）；托盘先挂再建窗（WebView2 起来后注册被拒 err=5）。
+    // 不删 WebView2 数据目录，且托盘先挂再建窗。
     let t_desktop = std::time::Instant::now();
     let tray_rx = spawn_tray(log.clone());
-    // 只兜"线程根本没回话"。
+    // 只兜线程无回执的情况。
     match tray_rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok((ok, _)) => (log)(&format!(
             "[启动] 托盘{} +{}ms",
@@ -731,13 +730,13 @@ pub fn run(args: DesktopArgs) -> ! {
             }
             Event::UserEvent(AppEvent::ShowDownloadPage) => {
                 if show_window(&slot) {
-                    // 窗口已在：切页面不用重建网页。
+                    // 窗口已在则只切页面。
                     let g = slot.lock().unwrap();
                     if let Some(wv) = &g.wv {
                         let _ = wv.evaluate_script("location.hash = '#download'");
                     }
                 } else {
-                    // 窗口被收进托盘（网页已销毁）：新建时直接带 #download 打开。
+                    // 网页已销毁时新建并带 #download 打开。
                     show_or_open(&slot, elwt, &format!("{url}#download"), &log);
                 }
             }
@@ -752,7 +751,7 @@ pub fn run(args: DesktopArgs) -> ! {
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
             Event::LoopDestroyed => {
-                // 系统关机/注销：还原系统代理防残留（tao 仅 wParam=TRUE 时发）。
+                // 关机或注销时还原系统代理。
                 if !quitting.swap(true, Ordering::SeqCst) {
                     save_window_rect(&slot);
                     (on_quit)();

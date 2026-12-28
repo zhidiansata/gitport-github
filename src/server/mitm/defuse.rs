@@ -1,4 +1,4 @@
-//! gh_defuse：GitHub 风控拦截页(403 restricted / 400 Whoa)本地嗅探与 IP 轮换化解。
+//! 嗅探 GitHub 风控页并通过换 IP 化解。
 use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// 换尽 IP 仍风控的限频：同 host 30s 只留首条。
+/// 风控日志限频：同 host 30s 一条。
 static LAST_GIVEUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 fn giveup_logged_recently(host: &str) -> bool {
@@ -20,7 +20,7 @@ fn giveup_logged_recently(host: &str) -> bool {
     g.insert(host.to_string(), now).is_some()
 }
 
-/// 边收边解压判前 4KB（br/gzip），原始压缩帧留作 PeekRaw。
+/// 解压前 4KB 以识别风控页。
 async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
     let ct = resp
         .headers()
@@ -75,14 +75,14 @@ async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
         return false;
     }
     let chunk = String::from_utf8_lossy(&plain[..plain.len().min(4096)]).to_lowercase();
-    // 400 只认 GitHub 风控文案（"has been restricted"/"whoa there"）；通用 400 不换 IP。
+    // 400 只认 GitHub 风控文案，通用 400 不换 IP。
     chunk.contains("has been restricted") || chunk.contains("whoa there")
 }
 
-/// 风控重试上限 24 ≈ 路由候选全试一遍；后续请求共享边冷却不重扫。
+/// 风控重试上限 24 次。
 const DEFUSE_MAX_TRIES: usize = 24;
 
-/// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，zstd→ruzstd 流式解码，deflate→先按 zlib 包裹解、解不动退裸 deflate；其余原样截取。
+/// 按编码解压前 max 字节，未知编码原样截取。
 pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
     use std::io::Read;
     let mut out = Vec::new();
@@ -104,7 +104,7 @@ pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> 
             let _ = dec.take(max as u64).read_to_end(&mut out);
         }
         "deflate" => {
-            // HTTP deflate 规范是 zlib 包裹；个别服务器裸 deflate，zlib 解不动再试裸。
+            // deflate 先按 zlib 解，失败再试裸 deflate。
             let _ = flate2::read::ZlibDecoder::new(data)
                 .take(max as u64)
                 .read_to_end(&mut out);
@@ -133,7 +133,7 @@ pub(super) async fn gh_defuse(
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
         }
-        // 调用侧只认 github.com/api.github.com（proxy_http 已挡非受管域），host 恒在表内；get_direct 成功必回填归属，空值说明内部状态异常，明确报错不静默放行。
+        // 仅处理受管 GitHub 域，归属为空说明内部异常，直接报错。
         let (ip, id) = crate::util::lock(info).clone();
         if ip.is_empty() {
             return Err("内部状态异常: 上游归属未回填".to_string());
@@ -141,9 +141,9 @@ pub(super) async fn gh_defuse(
         pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;
         seen.push(ip.to_string());
-        // 正常分支试满 DEFUSE_MAX_TRIES。
+        // 正常分支最多重试 DEFUSE_MAX_TRIES 次。
         if tried >= DEFUSE_MAX_TRIES {
-            // 这是 GitHub 对本机出口 IP 的人机验证，不是本程序故障。
+            // 这是 GitHub 对出口 IP 的验证，不是程序故障。
             if !giveup_logged_recently(host) {
                 (log)(&format!(
                     "[MITM] {host} 连换 {tried} 个 IP({}) 都是 GitHub 风控页, 原样返回该请求(后台请求页面未必看得见)",
@@ -152,7 +152,7 @@ pub(super) async fn gh_defuse(
             }
             return Ok(resp);
         }
-        // 静默重试（物理换 IP 有拨号日志）。
+        // 静默重试，换 IP 由拨号日志记录。
         resp = get_direct(log, out, host, info, body).await?;
     }
 }

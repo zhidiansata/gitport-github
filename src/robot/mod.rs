@@ -1,4 +1,4 @@
-//! 通道搭建机器人：竞速/串发造通道并交付进池收录，只管"造"；IP 测速（probe）也在此。
+//! 通道搭建机器人：竞速或串发拨号并交付入池，另含 IP 测速。
 
 pub mod hands;
 pub mod probe;
@@ -15,12 +15,12 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
+/// 候选全被其他 host 认领，调用方稍后重查。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
-/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序；游标不在此插队——有游标走 serial_dial_skip 第一段单独拨，候选表只在无游标时才加载。
+/// 候选按延迟升序排列，未测垫底。
 fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..circle.len()).collect();
     order.sort_by_key(|&i| {
@@ -66,8 +66,7 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
-/// 串发腿共用段：认领（仅 TLS/池腿；被别的 host 占着返回 None）→ 计时拨号 → 放认领。
-/// 拨法：TLS 腿带 ech 走双信封否则普通握手；日志与失败记账归调用方按腿语义处置（游标腿/候选腿文案不同）。
+/// 串发腿共用流程：认领、按需 ECH 拨号、释放。
 async fn try_leg(
     ip: &str,
     host: &str,
@@ -75,7 +74,7 @@ async fn try_leg(
     ech: Option<&str>,
 ) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
     use hands::{claim_dial, dial_one, dial_one_ech};
-    // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。守卫跨 await 持有，取消/abort 自动释放。
+    // 认领守卫跨 await 持有，取消或 abort 自动释放。
     let _claim = if tls_handshake {
         match claim_dial(ip) {
             Some(c) => Some(c),
@@ -92,7 +91,7 @@ async fn try_leg(
     Some((result, t0.elapsed()))
 }
 
-/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后才加载候选按延迟从低到高串发，成功驻留游标，候选全试完仍败才报错。
+/// 两段式建通道：先试游标 IP，失败再按延迟串发候选。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
@@ -107,10 +106,10 @@ pub async fn serial_dial_skip(
         return Err(format!("域名不在路由表({host})"));
     };
     let key = row.key.clone();
-    // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
+    // 内容域不记游标。
     let track = !row.content;
 
-    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表；游标只存 IP 不带 ech 配置走普通拨号，失败作废后第二段带完整信息重试 ——
+    // 第一段：只拨游标 IP，不加载候选表。
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
             if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, None).await {
@@ -128,7 +127,7 @@ pub async fn serial_dial_skip(
                                 ));
                             }
                         }
-                        // 游标失败无通道对象：只清游标 + 延迟沉底（摘通道自动跳过），随后转第二段重选。
+                        // 游标失败则清游标并沉底延迟，转入第二段。
                         note_failure(host, &cursor_ip, None).await;
                     }
                 }
@@ -136,7 +135,7 @@ pub async fn serial_dial_skip(
         }
     }
 
-    // —— 第二段：无游标(含刚作废) → 加载候选表，按延迟从低到高串发 ——
+    // 第二段：按延迟从低到高串发候选。
     let circle = route::dial_targets(host).unwrap_or_default();
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
@@ -147,13 +146,13 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for &ci in order.iter() {
         let p = &circle[ci];
-        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
+        // ECH 候选走双信封拨号。
         let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, p.ech.as_deref()).await
         else {
             continue;
         };
         tried += 1;
-        // 失败才留行（限速）；成功腿必有 [上游] 行。
+        // 失败才记录限速日志。
         if let (Some(log), Err(e)) = (log, &result) {
             if serial_try_allowed(host) {
                 log(&format!(
@@ -167,7 +166,7 @@ pub async fn serial_dial_skip(
         }
         match result {
             Ok(conn) => {
-                // 成功驻留，快照落盘 settings.last_ip。
+                // 成功则驻留游标并落盘 settings.last_ip。
                 if track {
                     let snap = cursor_commit(&key, &p.ip);
                     settings::set_last_ips(snap);
@@ -182,10 +181,10 @@ pub async fn serial_dial_skip(
     }
 
     if tried == 0 {
-        // 一条腿都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
+        // 没有腿可拨说明候选全被认领。
         return Err(ERR_ALL_CLAIMED.to_string());
     }
-    // 绕表全灭：如实报错，不设冷却窗口。
+    // 全部失败时如实报错。
     if let Some(log) = log {
         log(&format!(
             "[串发] {host} [{key}] 全灭({tried} 试, 累计 {:?})",
@@ -198,7 +197,7 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域 TCP 竞速（仅 MITM 关隧道用）：全部候选 IP 同时拨到裸 TCP，首个成功的胜出，其余随 rx 关闭自灭；不认领、不错峰、不建池；全部失败报最后一个错。
+/// 内容域 TCP 竞速：候选并发拨号，首通胜出。
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     use hands::dial_one;
     let cands = route::dial_targets(host).unwrap_or_default();
@@ -222,7 +221,7 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
         });
     }
     drop(tx);
-    // 首个通的即胜，其余随 rx drop 自灭。
+    // 首通即胜，其余自动退出。
     let mut last: Option<String> = None;
     loop {
         match rx.recv().await {
@@ -237,7 +236,7 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
 
 /* ---------- h2 通道诞生 ---------- */
 
-/// h2 客户端握手统一配置（生产连接池与下载镜像共用）：窗口顶到 2^31−1（默认 64KB 太窄，仅是在途额度不预分配内存，连接级须一次给足）+ 限时防对端装死。
+/// h2 握手配置：最大流窗口并限时。
 pub(crate) async fn h2_handshake<T>(
     io: T,
     tag: &str,
@@ -270,7 +269,7 @@ where
     Ok((send, conn))
 }
 
-/// 通道诞生：h2 握手 + 交给池子看护任务；返回句柄（尚未入库）。
+/// 完成 h2 握手并启动看护任务。
 pub async fn h2_from_dialed(
     host: &str,
     conn_io: Dialed,
@@ -279,13 +278,13 @@ pub async fn h2_from_dialed(
 ) -> Result<H2Upstream, String> {
     let (send, conn) = h2_handshake(conn_io, host).await?;
     let session = !route::is_content(host);
-    // 使用说明：表内域名取该 IP 节点声明的全部 host，表外只有本次拨号的 host。
+    // 表内域名带节点声明的全部 host，表外只有当前 host。
     let hosts = if route::route_for(host).is_some() {
         route::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()])
     } else {
         vec![host.to_string()]
     };
-    // id 建连时定下，驱动据此精确自摘；连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
+    // 建连时定下通道 id，由其任务管理生命周期。
     let up = H2Upstream::new(ip.to_string(), hosts, send);
     ledger::spawn_conn_driver(ledger::ConnDriver {
         ip: up.ip.clone(),
@@ -300,7 +299,7 @@ pub async fn h2_from_dialed(
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
-/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。pool=false 建出的通道不进公共池，交给调用方管生死。
+/// 单通道拨号，pool=false 时不进公共池。
 pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
@@ -314,9 +313,9 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Ups
     .map_err(|e| e.to_string())?;
     let dial_ms = t_dial.elapsed().as_millis();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 默认先入库再交付；不进池的通道不登记，看护任务查不到记录，不受 20s 闲置焚毁。
+    // 默认先入库再交付。
     let up = if pool { ledger::store_h2(up) } else { up };
-    // ECH 腿按候选实况打标，不冒充无SNI。
+    // ECH 腿按实际候选打标。
     let via_ech = route::dial_targets(host)
         .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
         .is_some();
@@ -327,24 +326,24 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Ups
     Ok(up)
 }
 
-/// 竞速腿带实测 dial_ms，胜者当场交付并收录池子。
+/// 竞速腿携带实测拨号耗时。
 pub(crate) struct RaceLeg {
     pub ip: String,
     pub dial_ms: u64,
     up: H2Upstream,
 }
 
-/// 竞速硬窗 8s。
+/// 竞速总时限 8s。
 const RACE_WINDOW_SECS: u64 = 8;
 
-/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。pool=false 首胜通道不进公共池。
+/// 内容域竞速：每 IP 一腿并发，首胜即收。
 async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
-        // 候选不足两条：退回单腿串发。
+        // 候选不足两条时退回串发。
         return h2_dial(host, log, pool).await;
     }
-    // 每条腿自带认领守卫带入任务：任务自然结束或被 abort 时守卫析构自动释放。
+    // 每腿自带认领守卫，任务结束自动释放。
     let mut started = 0usize;
     let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
     for node in cands {
@@ -371,7 +370,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
             })
         }));
     }
-    // 首胜即收；全灭或窗到点收摊。
+    // 首胜即收，全灭或超时结束。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
     let mut winner: Option<RaceLeg> = None;
     let mut last: Option<String> = None;
@@ -394,16 +393,16 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
                 }
             }
             Err(_) => {
-                // 窗到点：中止全部在途腿，不等晚到连接。
+                // 超时中止全部在途腿。
                 break;
             }
         }
     }
-    // 斩杀在途腿：输家死在握手半途，通道压根不生成；认领随任务析构释放。
+    // 中止输家腿并释放认领。
     for h in &pending {
         h.abort();
     }
-    // 收尸：斩前已完成并拿到成品的腿当场关闭，绝不入池。
+    // 关闭已完成的输家通道，绝不入池。
     for h in pending {
         if let Ok(Ok(leg)) = h.await {
             leg.up.close.notify_one();
@@ -421,37 +420,35 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
         }
         None => {
             if attempted == 0 {
-                // 一条都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
+                // 没有腿可拨说明候选全被认领。
                 return Err(ERR_ALL_CLAIMED.to_string());
             }
-            // 全败如实报错，交上层兜底（与串发一致，不骑现成）。
+            // 全败时如实报错。
             Err(last.unwrap_or_else(|| format!("{host} 竞速全败")))
         }
     }
 }
 
-/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
-/// pool=true 成品登记进公共池（受闲置焚化）；pool=false 下载器直连来源专用，不进公共池、
-/// 不受闲置焚化，由持有者用通道的 close 信号释放。
+/// 建连统一入口，pool=false 的通道不进公共池，由持有者关闭。
 pub(crate) async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
         return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
-    // 内容域竞速；总机的拦截/下载/缓存分诊与此无关，不查那张表。
+    // 内容域走竞速。
     if route::is_content(host) {
         return race_build(host, log, pool).await;
     }
-    // 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
+    // 串发建连，同 IP 全局仅一条腿。
     let host = host.to_string();
     let log2 = log.clone();
     let mut handle = tokio::spawn(async move { h2_dial(&host, &log2, pool).await });
-    // 串发独立跑，超窗只影响本请求；池内晚成腿已自入库，不等不补。
+    // 串发独立运行，超窗仅影响当前请求。
     match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), &mut handle).await {
         Err(_) => {
             if !pool {
-                // 不在池里的通道没人替它收尾：中止并确认退出，晚到成品补发关闭。
+                // 不入池的通道取消后需确认退出，晚到成品直接关闭。
                 handle.abort();
                 if let Ok(Ok(up)) = handle.await {
                     up.close.notify_one();

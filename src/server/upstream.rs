@@ -1,4 +1,4 @@
-﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算；通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
+﻿//! 上游工具：h2 开流、头处理、压缩协商与共享类型。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
 use crate::util::{lock, LogFn};
 use std::sync::atomic::AtomicU32;
@@ -12,10 +12,10 @@ pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
 
 pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;
 
-/// 镜像/后台拉取恒定浏览器 UA（CF 系镜像拦非浏览器 UA），全仓唯一一份。
+/// 后台请求统一使用浏览器 UA。
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// hop-by-hop 头（RFC 7230 §6.1）；镜像与 h2 请求头构造单点共用。
+/// hop-by-hop 头列表。
 pub fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
@@ -23,7 +23,7 @@ pub fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// 纯 CDN 域（githubassets.com / github.io）剥 Cookie/Authorization，其余不剥。
+/// 纯 CDN 域剥除 Cookie 与 Authorization。
 pub fn strip_credentials(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     h == "githubassets.com"
@@ -33,7 +33,7 @@ pub fn strip_credentials(host: &str) -> bool {
 }
 
 pub(crate) fn h2_request_head(out: &hyper::Request<BoxBody>) -> Result<hyper::Request<()>, String> {
-    // 按 :authority（真实目标域名）判是否剥凭据。
+    // 按 :authority 判断是否剥凭据。
     let strip = out
         .uri()
         .authority()
@@ -54,7 +54,7 @@ pub(crate) fn h2_request_head(out: &hyper::Request<BoxBody>) -> Result<hyper::Re
     }
     builder.body(()).map_err(|e| e.to_string())
 }
-/// 在途计数凭据：建流 +1，body 结束/丢弃 -1（随 body 生命周期）。
+/// 在途流计数凭据，随 body 生命周期增减。
 pub struct StreamGuard {
     inflight: Arc<AtomicU32>,
 }
@@ -73,7 +73,7 @@ impl Drop for StreamGuard {
     }
 }
 
-/// h2 响应头 future → Response；体逐块即时 release_capacity。
+/// 等待 h2 响应并构造流式响应。
 pub async fn h2_recv_response(
     resp_fut: h2::client::ResponseFuture,
     guard: StreamGuard,
@@ -81,7 +81,7 @@ pub async fn h2_recv_response(
     let resp = resp_fut.await.map_err(|e| format!("h2 响应: {e}"))?;
     let (parts, mut recv) = resp.into_parts();
     let body_stream = futures_util::stream::poll_fn(move |cx| {
-        // guard 随 body 存活，body 结束/丢弃时归还槽位。
+        // guard 随 body 存活并归还槽位。
         let _keep = &guard;
         match recv.poll_data(cx) {
         std::task::Poll::Ready(Some(Ok(chunk))) => {
@@ -100,7 +100,7 @@ pub async fn h2_recv_response(
         BoxBody::new(http_body_util::StreamBody::new(body_stream)),
     ))
 }
-/// 流前置三步：等配额 → 剥逐跳头 → 发头帧；eos 表示头帧即请求终点。
+/// 开流三步：等配额、剥逐跳头、发头帧。
 pub async fn h2_open_stream(
     up: &H2Upstream,
     out: &hyper::Request<BoxBody>,
@@ -113,7 +113,7 @@ pub async fn h2_open_stream(
     ),
     String,
 > {
-    // 每次开流刷新连接空闲期。
+    // 开流时刷新连接空闲期。
     {
         let mut g = lock(conn_pool());
         if let Some(c) = g.get_mut(&up.id) {
@@ -125,7 +125,7 @@ pub async fn h2_open_stream(
     let (fut, stream) = send
         .send_request(h2_request_head(out)?, eos)
         .map_err(|e| format!("h2 发送: {e}"))?;
-    // 流真正建出才计入在途；ready() 前的配额等待不占槽位。
+    // 流建出后才计入在途。
     Ok((fut, stream, StreamGuard::new(up.inflight.clone())))
 }
 
@@ -143,7 +143,7 @@ pub async fn h2_send(
     }
     h2_recv_response(resp_fut, guard).await
 }
-/// 请求体泵：按对端窗口分片发送，客户端断开弃流不补 EOS。
+/// 按对端窗口发送请求体，断开不补 EOS。
 pub fn h2_spawn_pump(
     mut send: h2::SendStream<Bytes>,
     mut body: BoxBody,
@@ -197,7 +197,7 @@ pub fn h2_spawn_pump(
 }
 /* ---------- h1 发送原语（仅单测用） ---------- */
 
-/// hyper h1 不自动补 Host，绝对-form 会被服务端路由到默认后端；发送前改 origin-form + 显式补 Host。
+/// h1 发送前改 origin-form 并显式补 Host。
 #[cfg(test)]
 pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {
     let host = req
@@ -222,14 +222,14 @@ pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::
 
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 
-/// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
+/// 判断客户端是否接受指定压缩编码。
 fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     req.headers()
         .get("accept-encoding")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
             v.split(',').any(|item| {
-                // 分号切段、去空白（"gzip ; q=0" 合法）；首段须精确等于 token（"gzipx" 之于 "gzip" 不算命中）。
+                // 按分号切段并去除空白，首段精确等于 token。
                 let parts: Vec<String> = item
                     .split(';')
                     .map(|p| p.chars().filter(|c| !c.is_whitespace()).collect())
@@ -238,7 +238,7 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
                     Some(p) if p.eq_ignore_ascii_case(token) => {}
                     _ => return false,
                 }
-                // 有 q 参数时以第一个 q 为准；无参裸 token = 默认接受。
+                // 有 q 参数时以第一个 q 为准。
                 parts[1..]
                     .iter()
                     .find_map(|p| p.strip_prefix("q="))
@@ -250,7 +250,7 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
         })
 }
 
-/// Content-Range 解析（下载/缓存两侧共用单份）：`bytes a-b/total` → (起点, 末偏移, 总长)；单元不分大小写，总长 `*`（服务器不知长度）记 None，起点/区间不可读整体返回 None。
+/// 解析 `bytes a-b/total`，长度未知记 None。
 pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
     let (unit, rest) = s.split_once(' ')?;
     if !unit.eq_ignore_ascii_case("bytes") {
@@ -269,8 +269,7 @@ pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
     ))
 }
 
-/// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商——标记来自总机查表，查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集），
-/// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。
+/// 重写上游请求并按压缩标记协商编码，未知时发送全部编码。
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
@@ -285,7 +284,7 @@ pub fn upstream_request<B>(
         .parse()
         .map_err(|_| format!("非法上游 URI: {host}{path}"))?;
     let mut out = hyper::Request::builder().method(method).uri(uri);
-    // accept-encoding 一律由压缩标记决定，客户端原头剥掉；代理头恒剥。
+    // accept-encoding 由压缩标记决定，代理头一律剥除。
     for (k, v) in req.headers() {
         let low = k.as_str().to_lowercase();
         if low == "accept-encoding" || low == "proxy-connection" || low == "proxy-authorization" {
@@ -305,9 +304,7 @@ pub fn upstream_request<B>(
     out.body(empty_body()).map_err(|e| e.to_string())
 }
 
-/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）且上游回清单内明确编码才下正结论；"没回压缩头/identity"不下结论
-/// ——劣化窗口会剥编码，identity 不能证明上游不压缩（实证：viewscreen 被一条 identity 误记 None 后永远裸传 182KB，撞上饿死窗口 30s 装死；
-/// 同一服务器带 br 头实测 32KB/742ms 秒回）。错误 None 代价（裸传被饿死）远大于不记录的代价（多发全量头）。
+/// 仅在发过 br 且响应为清单内编码时更新压缩能力，identity 不记结论。
 pub fn infer_encoding(
     sent_accept: Option<&str>,
     got_encoding: Option<&str>,
@@ -319,12 +316,12 @@ pub fn infer_encoding(
     {
         return None;
     }
-    // 无 content-encoding 头 / identity：不下结论（见上），维持"未知=全发"状态。
+    // 无压缩头或 identity 时不更新结论。
     let got = got_encoding?.trim();
     if got.eq_ignore_ascii_case("identity") || got.is_empty() {
         return None;
     }
-    // 回的编码必须在我们发过的清单里（上游违反协商不下结论）。
+    // 响应编码不在发送清单内时不更新结论。
     if !sent
         .split(',')
         .any(|t| t.trim().eq_ignore_ascii_case(got))
@@ -344,7 +341,7 @@ pub fn infer_encoding(
     }
 }
 
-/// 观察上游实际用的压缩编码并记表：有结论才写。返回是否新记了一条。
+/// 观察响应压缩编码并记表。
 pub fn observe_encoding(
     host: &str,
     sent_accept: Option<&str>,
@@ -356,7 +353,7 @@ pub fn observe_encoding(
     crate::settings::note_encoding(host, mark)
 }
 
-/// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
+/// 首次得出压缩结论时写回 settings.json。
 pub(crate) fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
     let got = headers.get("content-encoding").and_then(|v| v.to_str().ok());
     if observe_encoding(host, sent, got) {
@@ -384,7 +381,7 @@ pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 pub type Incoming = hyper::body::Incoming;
 
-/// BoxBody 构造收口：Empty/Full + io 错误映射统一走此。
+/// 构造 BoxBody 并映射 IO 错误。
 pub fn empty_body() -> BoxBody {
     BoxBody::new(http_body_util::Empty::<Bytes>::new().map_err(std::io::Error::other))
 }

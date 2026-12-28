@@ -1,4 +1,4 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::get）。
+//! 总机：URL 级分诊入口，分流下载、缓存或直连。
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
@@ -7,12 +7,12 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use std::time::Duration;
 
-/// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
+/// 通用分片门：仅 GET 且不带 Range。
 fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
     method == Method::GET && !headers.contains_key("range")
 }
 
-/// 一条已分诊请求的公共行李：分诊后的机构层共享只读上下文（进出请求、host/path、上游信息、重放体）。
+/// 已分诊请求的共享上下文。
 #[derive(Clone, Copy)]
 pub(super) struct Ctx<'a> {
     pub log: &'a LogFn,
@@ -24,16 +24,7 @@ pub(super) struct Ctx<'a> {
     pub replay: &'a Option<Bytes>,
 }
 
-/// 总机直接把浏览器侧的 no-store 写到位：缓存分诊命中的响应让浏览器每次回代理取，代理自身不读响应 no-store。
-pub(super) fn set_browser_no_store(resp: &mut axum::response::Response<BoxBody>) {
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-store"),
-    );
-}
-
-/// 全路由分诊：查一次静态表即定去向，命中哪支由哪支负责到底；缓存/分片各要求过对应门，任一不满足落直连。
-/// Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
+/// 全路由分诊：任一机构门未过则落直连。
 pub(super) async fn dispatch(
     ctx: &Ctx<'_>,
 ) -> Result<
@@ -43,7 +34,7 @@ pub(super) async fn dispatch(
     let Ctx { log, req, host, path, .. } = *ctx;
     use crate::server::mitm::intent::{intent_of, Intent};
     match intent_of(host, path) {
-        // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
+        // 前端遥测直接返回 204。
         Some(Intent::Intercept) => {
             let resp = hyper::Response::builder()
                 .status(StatusCode::NO_CONTENT)
@@ -51,7 +42,7 @@ pub(super) async fn dispatch(
                 .unwrap();
             Ok((resp, "telemetry"))
         }
-        // 浏览器下载交内置下载器：递原始 (host, path_and_query)，由下载器拼 URL、展开镜像。
+        // 浏览器下载转交内置下载器。
         Some(Intent::Download) if shard_gate_open(req.method(), req.headers()) => {
             let full = format!("https://{host}{path}");
             match super::download::start(full, true, log.clone()) {
@@ -69,29 +60,15 @@ pub(super) async fn dispatch(
                 }
             }
         }
-        // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
+        // 缓存机构负责命中或拉取交付。
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => {
-            match cache::get(ctx).await {
-                Some(Ok((mut resp, route))) => {
-                    set_browser_no_store(&mut resp);
-                    Ok((resp, route))
-                }
-                Some(Err(bail)) => Err(bail),
-                // 缓存未命中：借直连腿自取（cache::get 无随请求行时），直连腿不重复走；响应直接写浏览器侧 no-store。
-                None => {
-                    let resp = direct_full(ctx).await;
-                    resp.map(|mut r| {
-                        set_browser_no_store(&mut r);
-                        (r, "direct")
-                    })
-                }
-            }
+            cache::handle(ctx).await
         }
-        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；不写 no-store，浏览器按上游策略缓存。
+        // 通用分片直接整包拉取交付。
         Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => {
             super::fetch::deliver(log, req, host, path).await
         }
-        // 表未命中或门未过：总机直连（get_direct + 风控页重试 + 兜底页）。
+        // 未命中或门未过时走直连腿。
         _ => {
             let resp = direct_full(ctx).await;
             resp.map(|r| (r, "direct"))
@@ -99,7 +76,7 @@ pub(super) async fn dispatch(
     }
 }
 
-/// 直连腿全套：get_direct + 风控页 gh_defuse 重试 + 兜底页；与缓存门随请求行共用同一条腿。
+/// 直连腿：get_direct、风控重试与兜底页。
 pub(super) async fn direct_full(ctx: &Ctx<'_>) -> Result<
     axum::response::Response<BoxBody>,
     axum::response::Response<BoxBody>,
@@ -117,7 +94,7 @@ pub(super) async fn direct_full(ctx: &Ctx<'_>) -> Result<
         Ok(r) => r,
         Err(e) => {
             (log)(&format!("[MITM] {host}{path} 上游失败: {e}"));
-            // 受管域全在表内，系统 DNS 解不出新信息还可能给污染 IP——不问 DNS，直接兜底页。
+            // 受管域不在表内时直接返回兜底页，不查 DNS。
             return Err(mitm_unavailable(
                 req,
                 host,
@@ -125,7 +102,7 @@ pub(super) async fn direct_full(ctx: &Ctx<'_>) -> Result<
             ));
         }
     };
-    // 风控页：GET/HEAD 的 4xx/5xx 先试 gh_defuse 重放。
+    // GET/HEAD 的 4xx/5xx 先尝试风控重放。
     if matches!(out_body.method(), &Method::GET | &Method::HEAD)
         && (host == "github.com" || host == "api.github.com")
         && resp.status().as_u16() >= 400
@@ -147,7 +124,7 @@ pub(super) async fn direct_full(ctx: &Ctx<'_>) -> Result<
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
 
-/// 响应头预算按 host 分类：静态/其他 2s，会话域 2.5s。
+/// 响应头预算：静态域 2s，会话域 2.5s。
 fn request_budget(host: &str) -> Duration {
     if !crate::robot::route::is_content(host) {
         SESSION_REQUEST_BUDGET
@@ -156,7 +133,7 @@ fn request_budget(host: &str) -> Duration {
     }
 }
 
-/// 直连腿：发请求与记账；复用失败与新通道首流失败各给一次重试（失败 IP 记账暂缓），全败才认输。
+/// 直连请求与记账，失败 IP 记账暂缓并重试一次。
 pub(super) async fn get_direct(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -170,7 +147,7 @@ pub(super) async fn get_direct(
     let mut retried = false;
     let mut fresh_retried = false;
     loop {
-        // 开流：字节由 hyper 直接搬运；预算超时报 ERR_BUDGET_TIMEOUT。
+        // 字节由 hyper 搬运，超时报 ERR_BUDGET_TIMEOUT。
         let t0 = std::time::Instant::now();
         let sent = tokio::time::timeout(budget, upstream::h2_send(&up, out, body))
             .await
@@ -180,7 +157,7 @@ pub(super) async fn get_direct(
             Ok((resp, ms)) => {
                 let id = up.id;
                 let ip = up.ip.clone();
-                // 421：该 IP 不服务此域名，拆通道 + 作废游标 + 延迟沉底，换下一条。
+                // 421 时拆通道、清游标并沉底该 IP。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
                     pool::note_failure(host, &ip, Some(id)).await;
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
@@ -191,7 +168,7 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
-                // 顺便观察压缩能力：读本次实际发出的 accept-encoding 与上游回的 content-encoding，只在全发(未知)首次拿到结论时记表；已有结论不覆盖。失败响应(421/风控)不观察。
+                // 首次得知压缩能力时记表，已有结论不覆盖，失败响应不观察。
                 if resp.status().is_success() {
                     let sent = out
                         .headers()
@@ -200,7 +177,7 @@ pub(super) async fn get_direct(
                     upstream::observe(host, sent, resp.headers(), log);
                 }
                 *info.lock().unwrap() = (ip.clone(), id);
-                // 成功只清短冷却，洗不掉风控冷却。
+                // 成功只清短冷却，不清风控冷却。
                 pool::cursor_note(host, &ip);
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
@@ -210,7 +187,7 @@ pub(super) async fn get_direct(
                 return Ok(resp);
             }
             Err(e) => {
-                // 通道失败：统一三清（摘通道 + 清游标 + 延迟沉底），复用/新拨一致。
+                // 通道失败统一摘通道、清游标并沉底延迟。
                 pool::note_failure(host, &up.ip, Some(up.id)).await;
                 if fresh {
                     (log)(&format!(

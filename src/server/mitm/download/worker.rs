@@ -1,5 +1,4 @@
-//! 来源机器人：每来源一个（镜像或直连）。拨一条常驻 h2、拨好立刻探路（只取文件大小与首个数据帧）、
-//! 按起跑 3s 的时间轴算 ECT。TLS 握手复用 robot::hands，h2 窗口与主程序生产连接池同一套配置。
+//! 来源机器人：拨号探路、跟跳、测算 ECT 并维护来源连接。
 use super::channel::{
     StreamCtrl, content_range, disposition, disposition_name, has_content_encoding, header_str,
     is_redirect, location, open_range, resolve_location,
@@ -15,24 +14,24 @@ use tokio::sync::mpsc;
 
 const PROBE_LEN: u64 = 8192;
 
-/// 一条通向某个地址的常驻 h2 通道：连接句柄 + 它该请求的地址。跟跳重拨后整个换掉，地址和连接不会分家。
+/// 常驻 h2 通道：固定绑定目标地址，跟跳后整体替换。
 #[derive(Clone)]
 pub struct MirrorConn {
     pub send: ::h2::client::SendRequest<bytes::Bytes>,
-    /// 这条通道通向的地址；在它上面发请求一律用这个地址。
+    /// 通道绑定的目标地址。
     pub url: String,
-    // 关闭信号：看护任务收到即丢掉连接，TCP 立刻断。两种通道都有。
+    // 关闭信号：看护任务收到即断开连接。
     close: Arc<tokio::sync::Notify>,
 }
 
 impl MirrorConn {
-    /// 物理掐断这条连接：发关闭信号，看护任务立刻丢掉连接，不发 GOAWAY。
+    /// 发关闭信号物理断开连接。
     pub fn close(&self) {
         self.close.notify_one();
     }
 }
 
-/// 解析 URL 的 host（含端口），用于拨号与 SNI。
+/// 解析 URL 的 host 和端口。
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split('/').next().unwrap_or("");
@@ -42,14 +41,12 @@ pub fn host_of(url: &str) -> Option<String> {
     Some(authority.to_string())
 }
 
-/// 域名是否在路由表里：在就走 robot 直连，不在按镜像域名拨。
+/// 判断域名是否在路由表内。
 pub fn routed(host: &str) -> bool {
     crate::robot::route::dial_targets(host).is_some()
 }
 
-/// 拨一条通向 url 的常驻通道（每来源一条，流在连接上复用），拨出来的通道自带这个地址。
-/// 域名在路由表里走 robot 的不进池通道（直连 GitHub）；否则按镜像域名拨（证书不校验、SNI=host）。
-/// 两种通道的看护任务都带关闭信号，close() 都是物理掐断。
+/// 按地址拨常驻通道：表内域名直连，其余按镜像域名拨。
 pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
     let host = host_of(&url).ok_or_else(|| format!("URL 无 host: {url}"))?;
     let host_only = host.split(':').next().unwrap_or(&host).to_string();
@@ -66,9 +63,9 @@ pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
     let tls = crate::robot::hands::dial_host(&host_only, b"h2")
         .await
         .map_err(|e| format!("镜像 TLS 握手失败({host_only}): {e}"))?;
-    // 与主程序生产连接池同一套窗口配置（robot::h2_handshake）
+    // 复用生产连接池的 h2 握手配置。
     let (send, conn) = crate::robot::h2_handshake(tls, &host_only).await?;
-    // 看护任务：连接结束或收到关闭信号就退出；退出即丢掉连接，TCP 立刻断。
+    // 看护任务：连接结束或收到关闭信号即退出。
     let close = Arc::new(tokio::sync::Notify::new());
     {
         let close = close.clone();
@@ -88,11 +85,11 @@ pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
 
 pub struct Source {
     pub label: String,
-    /// 原始地址，探路从它出发。
+    /// 探路起始地址。
     pub url: String,
-    // 来源线程的常驻通道：拨好即存入，探路跟跳时会整个换掉；没拨上的来源本轮不参与。
+    // 常驻通道：拨好后存入，跟跳时整体替换。
     conn: std::sync::RwLock<Option<MirrorConn>>,
-    // 探路流把手：比选一结束，落选的探路流靠它物理掐掉。
+    // 探路流把手，用于掐掉落选的探路流。
     probe: Mutex<Option<::h2::SendStream<Bytes>>>,
     pub points: Arc<Mutex<Vec<(u64, u64)>>>,
     streams: Arc<Mutex<Vec<Arc<StreamCtrl>>>>,
@@ -112,7 +109,7 @@ impl Source {
         }
     }
 
-    /// 是否拨上了。
+    /// 是否已拨通。
     pub fn dialed(&self) -> bool {
         self.conn
             .read()
@@ -120,7 +117,7 @@ impl Source {
             .is_some()
     }
 
-    /// 常驻连接句柄；只对拨上的来源调用。
+    /// 常驻连接句柄。
     pub fn conn(&self) -> MirrorConn {
         self.conn
             .read()
@@ -141,7 +138,7 @@ impl Source {
         *g = c;
     }
 
-    /// 收尾：关掉本来源的通道（直连的不进池没人替它收尾，镜像也一并掐断），留一行日志。
+    /// 关闭来源通道并记录日志。
     pub fn shutdown(&self, log: &LogFn) {
         self.closed.store(true, Ordering::SeqCst);
         let cur = self.conn.write().unwrap_or_else(|e| e.into_inner()).take();
@@ -151,7 +148,7 @@ impl Source {
         }
     }
 
-    /// 物理掐掉本来源的探路流；还没发出或已掐过就是空操作。
+    /// 物理掐掉探路流。
     pub fn cut_probe(&self) {
         let send = lock(&self.probe).take();
         if let Some(mut s) = send {
@@ -164,8 +161,7 @@ impl Source {
             .push(ctrl);
     }
 
-    /// 物理掐掉本来源所有流（keep 那条不动）：立标记 + 对发送端 send_reset；
-    /// 交回任务句柄，调用方等它们真正退出后再取缺口快照。
+    /// 掐掉除 keep 外的所有流，返回任务句柄。
     pub fn kill_streams(&self, keep: Option<&Arc<StreamCtrl>>) -> Vec<tokio::task::JoinHandle<()>> {
         let mut g = lock(&self.streams);
         let mut stopped = Vec::new();
@@ -190,18 +186,18 @@ impl Source {
     }
 }
 
-/// 探路上报。第一份合法响应头定分支，所以 200 与 206 的头一到就先报上来。
+/// 探路上报：合法响应头到达即上报。
 pub enum ProbeMsg {
-    /// 206 的头到了：分支定为分片，这条流接着等首帧
+    /// 206 响应头到达，等待首帧。
     Head,
-    /// 200 的头到了：不支持分片，这条流原样交出，不等数据帧
+    /// 200 响应头到达，直接交出流。
     Stream {
         idx: usize,
         total: Option<u64>,
         name: String,
         recv: ::h2::RecvStream,
     },
-    /// 206 的首帧到了
+    /// 206 首帧到达。
     First {
         idx: usize,
         first: Bytes,
@@ -211,15 +207,15 @@ pub enum ProbeMsg {
     },
 }
 
-/// 探路分支的结果。
+/// 探路分支结果。
 pub enum Branch {
-    /// 200 不支持分片：保留最先给头的来源的流；总长可能没有。
+    /// 200 单源流式分支。
     Stream {
         total: Option<u64>,
         name: String,
         recv: ::h2::RecvStream,
     },
-    /// 206 支持分片：首帧先到者胜出。
+    /// 206 分片分支，首帧先到者胜出。
     First {
         first: Bytes,
         total: Option<u64>,
@@ -228,11 +224,7 @@ pub enum Branch {
     },
 }
 
-/// 来源线程：拨一条常驻 h2 → 立刻发探路流。回的是跳转就掐掉探路流、关掉当前通道，
-/// 按跳转地址的域名重拨，同一个请求再发一遍，最多 4 跳；回到真实数据才把最终地址和通道记为常驻。
-/// 合法的响应头一到就上报：200（不支持分片）把流原样交出，206 等首帧到了再交出。
-/// 只认两种合法的头：200 且不是网页/JSON；206 且起点为 0。
-/// 比选结束后（结果通道已关）落选的探路静默收场；比选中的失败才留日志。拨号失败无论早晚都留日志。
+/// 来源线程：拨号并探路，遇跳转最多跟 4 跳，合法响应交回结果通道。
 pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, log: LogFn) {
     let conn = match dial(s.url.clone(), &log).await {
         Ok(c) => {
@@ -242,13 +234,13 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         Err(e) => return (log)(&format!("[建连] ❌ {e}")),
     };
     s.set_conn(Some(conn.clone()));
-    // 拨号期间比选可能已结束：不再发探路请求，连接留着备换源用
+    // 比选已结束时不再发探路请求。
     if tx.is_closed() {
         return;
     }
     let mut conn = conn;
     let mut hops = 0usize;
-    // 比选结束后落选的探路静默收场；未结束才留日志。
+    // 比选结束后落选探路静默退出。
     let note = |s: String| {
         if !tx.is_closed() {
             (log)(&s);
@@ -271,7 +263,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
                 return;
             }
         };
-        // 请求发出后比选才结束：主流程扫探路流时这条的把手可能还没存进去，自己掐掉
+        // 比选已结束则自行掐掉本流。
         if tx.is_closed() {
             s.cut_probe();
             return;
@@ -279,7 +271,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         if !is_redirect(&parts) {
             break (parts, recv);
         }
-        // 跳转：先掐探路流、关掉当前通道，再按新地址的域名重拨（防跳转成环，最多 4 跳）
+        // 跳转：掐流并关通道，按新地址重拨，最多 4 跳。
         let status = parts.status.as_u16();
         let Some(loc) = location(&parts) else {
             note(format!("[探路] {} ❌ status={status} 跳转缺 Location", s.label));
@@ -288,7 +280,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         };
         let next = resolve_location(&conn.url, loc);
         drop(recv);
-        // 物理掐断旧通道：掐探路流、发关闭信号、清掉来源格子
+        // 物理掐断旧通道并清空来源槽。
         s.cut_probe();
         conn.close();
         s.set_conn(None);
@@ -304,7 +296,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
             s.label,
             host_of(&next).as_deref().unwrap_or("?")
         ));
-        // 拿新地址拨新通道：拨出来的通道自带新地址，整个换进来源格子，地址和连接不分家
+        // 按新地址拨通道并整体替换。
         conn = match dial(next, &log).await {
             Ok(c) => c,
             Err(e) => return (log)(&format!("[建连] ❌ {e}")),
@@ -312,14 +304,14 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         s.set_conn(Some(conn.clone()));
     };
     let status = parts.status.as_u16();
-    // 只认两种合法的头：200 且不是网页/JSON（镜像爱拿错误页冒充小文件）；206 且起点为 0
+    // 只认 200 非网页/JSON 和起点为 0 的 206。
     let ct = header_str(&parts, &http::header::CONTENT_TYPE).to_ascii_lowercase();
     let bad = if status != 200 && status != 206 {
         format!("status={status} 不是 200/206")
     } else if ct.contains("text/html") || ct.contains("json") {
         format!("status={status} 回的是网页/JSON({ct}), 不是文件")
     } else if has_content_encoding(&parts) {
-        // 请求发的是 accept-encoding: identity，回压缩体 = 首包字节就不是文件本体。
+        // 请求 identity 却返回压缩体，说明首包不是文件本体。
         format!("status={status} 带 Content-Encoding, 请求的是 identity")
     } else if status == 206
         && parse_content_range(content_range(&parts))
@@ -345,7 +337,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
     };
     let name = disposition_name(disposition(&parts));
     if status == 200 {
-        // 不支持分片：流原样交出，不等数据帧
+        // 不支持分片，直接交出流。
         let _ = tx
             .send(ProbeMsg::Stream { idx, total, name, recv })
             .await;
@@ -384,17 +376,15 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         .await;
 }
 
-/// 一条时间轴的 ECT 读数：回归斜率、下完剩余字节的预计耗时。
+/// 时间轴的 ECT：回归斜率与剩余耗时。
 pub struct Ect {
-    /// 回归斜率，字节/毫秒
+    /// 回归斜率，字节/毫秒。
     pub slope: f64,
-    /// 斜率折成下完剩余字节的毫秒数
+    /// 预计剩余下载毫秒数。
     pub ms: f64,
 }
 
-/// 纯 3s 窗口的 ECT：原点 (0,0)、记录的每一帧、未下完的流在 now 处补的平点，一起做最小二乘拟合。
-/// 斜率即有效速度，折成下完 remain 字节还要多久。补平点是因为等下一帧是真实发生的；
-/// 下完的流不补，时间轴停在下完那一刻。一帧都没有 = 没有 ECT，没有兜底值。
+/// 按 3s 时间轴拟合 ECT，无帧时返回 None。
 fn ect(points: &[(u64, u64)], span_len: u64, remain: u64, now_ms: u64) -> Option<Ect> {
     let last = *points.last()?;
     if last.1 == 0 {
@@ -425,7 +415,7 @@ fn ect(points: &[(u64, u64)], span_len: u64, remain: u64, now_ms: u64) -> Option
     })
 }
 
-/// 只给有 ECT 的来源排：预计耗时从小到大；没有起跑时间轴或一帧都没到的不进名单。
+/// 按预计耗时升序返回有 ECT 的来源。
 pub fn source_order(
     sources: &[Arc<Source>],
     spans: &[Option<Span>],

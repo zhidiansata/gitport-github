@@ -35,7 +35,7 @@ pub(crate) fn boring_test_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-/// boring 自带测试证书（证书链 PEM, 私钥 PEM）；MITM 下载门的本机假上游也在用。
+/// 测试用证书与私钥 PEM。
 pub(crate) fn official_material() -> Option<(String, String)> {
     let dir = boring_test_dir()?;
     let cert = std::fs::read_to_string(dir.join("cert.pem")).ok()?;
@@ -139,7 +139,7 @@ async fn no_sni_dial_has_grease() {
     assert!(obs.grease, "Chrome 指纹(GREASE)应存在: {obs:?}");
 }
 
-/// 会话恢复：首拨存 ticket、二拨注入必须命中；域名拨号时 set_hostname 供缓存分键，acceptor 复用同一个。
+/// 会话恢复应命中缓存分键。
 #[tokio::test]
 async fn session_resumed_on_second_dial() {
     let Some(material) = official_material() else {

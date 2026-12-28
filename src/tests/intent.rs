@@ -1,10 +1,9 @@
-﻿//! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
-//! 测试固定装置表也住这里（生产 intent.rs 不再带测试夹具）。
+﻿//! 分诊表测试与固定夹具。
 
 use super::{intent_of, Intent};
 use crate::robot::route_store::IntentRow;
 
-/// 测试固定装置行：等价于原默认表（不含 viewscreen，其运行行为由 routes.json 承载）。
+/// 测试固定分诊表行。
 pub(crate) fn fixture_rows() -> Vec<IntentRow> {
     let row = |intent: &str, pats: &[&str]| IntentRow {
         intent: intent.to_string(),
@@ -58,7 +57,7 @@ pub(crate) fn fixture_rows() -> Vec<IntentRow> {
     ]
 }
 
-/// 并行测试共用：装固定装置表（每次都真装——Once 版在 serial_load 类测试换表后变空操作，后续测试会查到别人的表；装表是纯内存小展开，无成本顾虑。调用方须持 pool::TEST_LOCK）。
+/// 安装固定分诊表，调用方须持 TEST_LOCK。
 pub(crate) fn install_fixture() {
     super::install_rows(fixture_rows());
 }
@@ -70,7 +69,7 @@ fn intercept_hits() {
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
     assert_eq!(intent_of("alive.github.com", "/"), Some(Intent::Intercept));
     assert_eq!(intent_of("ads.pixiv.net", "/any"), Some(Intent::Intercept));
-    // 通配：遥测浏览器端点前缀。
+    // 通配遥测端点前缀。
     assert_eq!(
         intent_of("api.github.com", "/_private/browser/errors"),
         Some(Intent::Intercept)
@@ -94,7 +93,7 @@ fn download_hits() {
         intent_of("release-assets.githubusercontent.com", "/x"),
         Some(Intent::Download)
     );
-    // 图片 CDN 归分片键，不是下载端点。
+    // 图片 CDN 归分片键。
     assert_eq!(
         intent_of("user-images.githubusercontent.com", "/x.png"),
         Some(Intent::Shard)
@@ -105,7 +104,7 @@ fn download_hits() {
 fn cache_hits() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install_fixture();
-    // 首页精确网址。
+    // 首页精确匹配。
     assert_eq!(intent_of("github.com", "/"), Some(Intent::Cache));
     assert_eq!(intent_of("github.com", ""), Some(Intent::Cache));
     // worker 资产通配。
@@ -113,7 +112,7 @@ fn cache_hits() {
         intent_of("github.com", "/assets-cdn/worker/chunk-11852-7a9b.js"),
         Some(Intent::Cache)
     );
-    // githubassets 只缓存资产后缀，图片归 shard。
+    // githubassets 资产归缓存，图片归分片。
     assert_eq!(
         intent_of("github.githubassets.com", "/assets/app.js"),
         Some(Intent::Cache)
@@ -122,7 +121,7 @@ fn cache_hits() {
         intent_of("github.githubassets.com", "/assets/mona.gif"),
         Some(Intent::Shard)
     );
-    // viewscreen 资产走库存，页面/埋点直答。
+    // viewscreen 资产走缓存，页面与埋点直连。
     assert_eq!(
         intent_of("viewscreen.githubusercontent.com", "/static/a.mermaid.js"),
         Some(Intent::Cache)
@@ -134,7 +133,7 @@ fn cache_hits() {
 fn query_stripped_before_match() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install_fixture();
-    // 带 token/签名的查询串剥掉后仍命中同一键。
+    // 剥掉带凭据查询串后仍命中同一键。
     assert_eq!(
         intent_of("github.githubassets.com", "/assets/x.js?token=abc&X-Amz-Signature=deadbeef"),
         Some(Intent::Cache)
@@ -147,12 +146,12 @@ fn query_stripped_before_match() {
 fn shard_hits_github_images() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install_fixture();
-    // 图片域全归分片，不进缓存库存（含无扩展名的 camo/头像）。
+    // 图片域归分片，不进缓存。
     assert_eq!(intent_of("avatars.githubusercontent.com", "/u/1?s=40"), Some(Intent::Shard));
     assert_eq!(intent_of("camo.githubusercontent.com", "/abcdef"), Some(Intent::Shard));
     assert_eq!(intent_of("raw.githubusercontent.com", "/o/r/main/a.png"), Some(Intent::Shard));
     assert_eq!(intent_of("user-images.githubusercontent.com", "/x.gif?token=1"), Some(Intent::Shard));
-    // 全站媒体后缀也归分片。
+    // 媒体后缀归分片。
     assert_eq!(intent_of("example.com", "/a/b/c.WEBP?token=x"), Some(Intent::Shard));
     assert_eq!(intent_of("example.com", "/a/b/c.js"), None);
 }
@@ -161,10 +160,10 @@ fn shard_hits_github_images() {
 fn shard_hits_pixiv_image_and_asset() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install_fixture();
-    // 图片 CDN 全域：任意子域、任意路径。
+    // 图片 CDN 全域归分片。
     assert_eq!(intent_of("i.pximg.net", "/img-master/img/2024/01/01/x_p0.jpg"), Some(Intent::Shard));
     assert_eq!(intent_of("s.pximg.net", "/img/illust/123.png"), Some(Intent::Shard));
-    // 主站/嵌入页：图片后缀与资产后缀都命中，剥查询串后判定。
+    // 主站与嵌入页按后缀分诊并忽略查询串。
     assert_eq!(intent_of("www.pixiv.net", "/img/illust/123.jpg?token=x"), Some(Intent::Shard));
     assert_eq!(intent_of("www.pixiv.net", "/assets/x.WEBP"), Some(Intent::Shard));
     assert_eq!(intent_of("www.pixiv.net", "/assets/app.js?v=1"), Some(Intent::Shard));
@@ -175,13 +174,13 @@ fn shard_hits_pixiv_image_and_asset() {
 fn shard_spares_pixiv_pages_and_github() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install_fixture();
-    // pixiv 首页/接口不命中（无图片/资产后缀）→ 直连。
+    // pixiv 首页与接口直连。
     assert_eq!(intent_of("www.pixiv.net", "/"), None);
     assert_eq!(intent_of("www.pixiv.net", "/ajax/user/illusts"), None);
     assert_eq!(intent_of("embed.pixiv.net", "/"), None);
-    // 广告遥测仍归拦截键，没被分片表项抢走。
+    // 广告遥测归拦截键。
     assert_eq!(intent_of("ads.pixiv.net", "/any"), Some(Intent::Intercept));
-    // GitHub 图片归分片键，资产仍归缓存键。
+    // GitHub 图片归分片，资产归缓存。
     assert_eq!(intent_of("camo.githubusercontent.com", "/x.png"), Some(Intent::Shard));
     assert_eq!(intent_of("github.githubassets.com", "/assets/x.js"), Some(Intent::Cache));
 }
@@ -195,14 +194,14 @@ fn miss_goes_direct() {
     assert_eq!(intent_of("api.github.com", "/graphql"), None);
 }
 
-/// 分诊表从 routes.json 装载：换表即时生效（按代际重建缓存），恢复后回到默认命中。
+/// 分诊表从 routes.json 装载，换表即时生效。
 #[test]
 fn intent_follows_loaded_table() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     use crate::robot::route_store::IntentRow;
-    // 默认表：collector 归拦截；release 下载第一跳就转交，先于 github.com/ 缓存键命中。
+    // 默认表将 collector 归拦截，release 下载优先转交。
     install_fixture();
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
     assert_eq!(
@@ -210,7 +209,7 @@ fn intent_follows_loaded_table() {
         Some(Intent::Download),
         "release 下载须先于 github.com/ 缓存键命中"
     );
-    // 换成一张把 collector 归缓存的表。
+    // 换成 collector 归缓存的表。
     crate::server::mitm::intent::install_rows(vec![IntentRow {
         intent: "cache".into(),
         patterns: vec!["collector.github.com".into()],
