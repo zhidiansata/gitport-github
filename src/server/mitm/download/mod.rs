@@ -54,12 +54,8 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
         .into_iter()
         .filter(|m| m.on && !m.invalid)
         .map(|m| {
-            let tpl = if m.template.is_empty() {
-                "{mirror}/{url}".to_string()
-            } else {
-                m.template.clone()
-            };
-            let full = fill_template(tpl, &m.url, &url);
+            // 模板以文件为准：随包内置与探测命中的条目都带写法；空模板属配置残缺，原样拼出让错误可见。
+            let full = fill_template(m.template.clone(), &m.url, &url);
             (host_of(&m.url).unwrap_or_else(|| m.url.clone()), full)
         })
         .collect();
