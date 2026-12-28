@@ -42,7 +42,7 @@ pub(in crate::server::mitm) async fn deliver(
         .collect();
     let pulled = async {
         let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
-        fetch_once(&up, host, &url, referer.as_deref(), &conds, log).await
+        fetch_bytes(&up, host, log, &url, referer.as_deref(), &conds).await
     }
     .await;
     match pulled {
@@ -98,20 +98,9 @@ fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
-/// H2 整单拉取；资产任务拉取（存在途任务用）也走此。
-pub(in crate::server::mitm) async fn fetch_once(
-    up: &crate::pool::ledger::H2Upstream,
-    host: &str,
-    url: &str,
-    referer: Option<&str>,
-    conds: &[(&'static str, String)],
-    log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    fetch_bytes(up, host, log, url, referer, conds).await
-}
-
-/// 拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
-async fn fetch_bytes(
+/// H2 整单拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
+/// 分片交付（deliver）与资产叫存（cache::serve_assets）共用。
+pub(in crate::server::mitm) async fn fetch_bytes(
     up: &crate::pool::ledger::H2Upstream,
     host: &str,
     log: &LogFn,

@@ -17,25 +17,29 @@ fn parse_root(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, S
     }
 }
 
-fn parse_block<T: Block>(raw: &str, key: &str) -> Result<T, String> {
+fn parse_block<T: serde::de::DeserializeOwned + Default>(
+    raw: &str,
+    key: &str,
+    validate: fn(T) -> Result<T, String>,
+) -> Result<T, String> {
     match parse_root(raw)?.get(key) {
         Some(v) => serde_json::from_value::<T>(v.clone())
             .map_err(|e| format!("区块 {key} 不合法: {e}"))
-            .and_then(|v| Block::validate(v)),
+            .and_then(validate),
         None => Ok(T::default()),
     }
 }
 
 fn parse_config(raw: &str) -> ConfigBlock {
-    parse_block(raw, "config").unwrap()
+    parse_block(raw, "config", validate_config).unwrap()
 }
 
 fn parse_state(raw: &str) -> StateBlock {
-    parse_block(raw, "state").unwrap()
+    parse_block(raw, "state", plain).unwrap()
 }
 
 fn parse_last_ip(raw: &str) -> LastIpTable {
-    parse_block(raw, "lastIp").unwrap()
+    parse_block(raw, "lastIp", plain).unwrap()
 }
 
 /// 四分区模板解析往返不得丢 workerMirrors 与其他分区。
@@ -69,7 +73,7 @@ fn parse_keeps_mirrors() {
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
     assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
-    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
@@ -305,9 +309,9 @@ fn save_emits_full_schema_in_canonical_order() {
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
     // 落盘 → 再读必须回同值（写读闭环）
-    let back_cfg: ConfigBlock = parse_block(&json, "config").unwrap();
-    let back_st: StateBlock = parse_block(&json, "state").unwrap();
-    let back_ip: LastIpTable = parse_block(&json, "lastIp").unwrap();
+    let back_cfg: ConfigBlock = parse_block(&json, "config", validate_config).unwrap();
+    let back_st: StateBlock = parse_block(&json, "state", plain).unwrap();
+    let back_ip: LastIpTable = parse_block(&json, "lastIp", plain).unwrap();
     assert_eq!(back_ip.0, last_ip.0);
     assert_eq!(back_cfg.win_rect, [1, 2, 3, 4]);
     assert_eq!(back_cfg.worker_mirrors.len(), 1);
@@ -400,7 +404,7 @@ fn bad_section_is_rejected_whole_and_other_sections_survive() {
     crate::robot::route::install_test(Vec::new(), Vec::new());
     // 分区内任一字段类型写错：整个 config 分区反序列化失败，其他分区照常解析。
     let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"},"lastIp":{"edge/io":"1.1.1.1"}}"#;
-    let err = parse_block::<ConfigBlock>(raw, "config").err().unwrap();
+    let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
     assert!(err.contains("区块 config 不合法"), "应指明坏分区: {err}");
     assert!(!parse_last_ip(raw).0.is_empty(), "另一个好分区应保留");
     let err = parse_root("not json").unwrap_err();
@@ -427,23 +431,23 @@ fn settings_sections_isolated() {
             "lastIp": "oops",
             "encodingTable": {"a.example": "br"}
         }"#;
-    assert!(parse_block::<LastIpTable>(raw, "lastIp").is_err());
+    assert!(parse_block::<LastIpTable>(raw, "lastIp", plain).is_err());
     let cfg = parse_config(raw);
     assert!(cfg.mitm);
-    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
     assert_eq!(cfg.worker_mirrors.len(), 1);
     // 镜像注册表地址不合法：整个 config 分区报错，其他分区不受影响。
     let raw = r#"{"config":{"mitm":true,"downloadPath":"D:\\x","workerMirrors":[{"url":"http://bad.example"}]},"encodingTable":{"a.example":"br"}}"#;
-    let err = parse_block::<ConfigBlock>(raw, "config").err().unwrap();
+    let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
     assert!(err.contains("workerMirrors"), "{err}");
-    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
     // 整个分区类型写错：只影响该分区，根级其它分区照常生效。
     let raw = r#"{"config":"oops","lastIp":{"a.example":"1.1.1.1"},"encodingTable":{"a.example":"br"}}"#;
-    assert!(parse_block::<ConfigBlock>(raw, "config").is_err());
+    assert!(parse_block::<ConfigBlock>(raw, "config", validate_config).is_err());
     assert!(parse_last_ip(raw).0.iter().any(|(k, _)| k == "a.example"));
-    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
 }
 
@@ -461,7 +465,7 @@ fn worker_mirrors_roundtrip() {
     let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());
     // 整段类型写坏：整个 config 分区报错。
-    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config").is_err());
+    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config", validate_config).is_err());
 }
 
 /// 初始开关只由发布模板提供；缺键归零，显式 true 尊重。
@@ -470,7 +474,7 @@ fn download_open_page_missing_is_off() {
     assert!(!parse_config("{}").download_open_page);
     assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
     assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
-    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config").err().unwrap();
+    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config", validate_config).err().unwrap();
     assert!(err.contains("invalid type"), "{err}");
 }
 
@@ -487,7 +491,7 @@ fn worker_mirrors_strict_schema() {
         r#"{"config":{"workerMirrors":[{"url":" https://pad.example"}]}}"#,
     ] {
         assert!(
-            parse_block::<ConfigBlock>(raw, "config").is_err(),
+            parse_block::<ConfigBlock>(raw, "config", validate_config).is_err(),
             "应报错: {raw}"
         );
     }

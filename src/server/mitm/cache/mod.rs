@@ -269,7 +269,7 @@ async fn serve_assets(
                 .await
                 .map_err(|e| format!("要通道失败: {e}"))?;
             let (st, hdrs, body) =
-                super::fetch::fetch_once(&up, &h, &u, referer.as_deref(), &[], &lg).await?;
+                super::fetch::fetch_bytes(&up, &h, &lg, &u, referer.as_deref(), &[]).await?;
             Ok(Cached { status: st, hdrs, body })
         }
     })

@@ -497,7 +497,7 @@ pub fn set_mitm(on: bool) -> Result<(), String> {
 }
 
 /// 串发游标表：只保留非空游标；路由表已装载时按路由键序排列并丢弃表外旧键。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
 
 impl LastIpTable {
@@ -516,12 +516,6 @@ impl LastIpTable {
             .filter_map(|key| pending.remove(&key).map(|ip| (key, ip)))
             .collect();
         LastIpTable(rows)
-    }
-}
-
-impl Default for LastIpTable {
-    fn default() -> Self {
-        LastIpTable(Vec::new())
     }
 }
 
@@ -590,29 +584,23 @@ struct StateBlock {
 
 type EncodingTable = HashMap<String, String>;
 
-trait Block: serde::de::DeserializeOwned + Default {
-    fn validate(self) -> Result<Self, String> {
-        Ok(self)
-    }
+/// 无需校验区块的恒等校验（lazy_block! 宏第 5 参传入）。
+fn plain<T>(v: T) -> Result<T, String> {
+    Ok(v)
 }
 
-impl Block for ConfigBlock {
-    fn validate(self) -> Result<Self, String> {
-        for (i, m) in self.worker_mirrors.iter().enumerate() {
-            if !valid_mirror_url(&m.url) {
-                return Err(format!(
-                    "workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
-                    m.url
-                ));
-            }
+/// config 区块校验：镜像注册表逐条查 URL 合法性。
+fn validate_config(c: ConfigBlock) -> Result<ConfigBlock, String> {
+    for (i, m) in c.worker_mirrors.iter().enumerate() {
+        if !valid_mirror_url(&m.url) {
+            return Err(format!(
+                "workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
+                m.url
+            ));
         }
-        Ok(self)
     }
+    Ok(c)
 }
-
-impl Block for StateBlock {}
-impl Block for LastIpTable {}
-impl Block for EncodingTable {}
 
 /// 四分区惰性缓存：未访问的区块保留 JSON 原值，直到对应读取函数首次用到才反序列化。
 #[derive(Default)]
@@ -627,14 +615,14 @@ struct LazySettings {
 }
 
 macro_rules! lazy_block {
-    ($name:ident, $field:ident, $key:literal, $ty:ty) => {
+    ($name:ident, $field:ident, $key:literal, $ty:ty, $validate:expr) => {
         fn $name(&mut self) -> &mut $ty {
             if self.$field.is_none() {
                 let raw = self.raw_root().remove($key);
                 let val = match raw {
                     Some(v) => match serde_json::from_value::<$ty>(v)
                         .map_err(|e| format!("区块 {} 不合法: {e}", $key))
-                        .and_then(|v| Block::validate(v))
+                        .and_then($validate)
                     {
                         Ok(v) => v,
                         Err(e) => {
@@ -689,10 +677,10 @@ impl LazySettings {
         self.raw.as_mut().unwrap()
     }
 
-    lazy_block!(config, config, "config", ConfigBlock);
-    lazy_block!(state, state, "state", StateBlock);
-    lazy_block!(last_ip, last_ip, "lastIp", LastIpTable);
-    lazy_block!(encoding_table, encoding_table, "encodingTable", EncodingTable);
+    lazy_block!(config, config, "config", ConfigBlock, validate_config);
+    lazy_block!(state, state, "state", StateBlock, plain);
+    lazy_block!(last_ip, last_ip, "lastIp", LastIpTable, plain);
+    lazy_block!(encoding_table, encoding_table, "encodingTable", EncodingTable, plain);
 }
 
 fn settings_path() -> PathBuf {

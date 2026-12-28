@@ -359,7 +359,8 @@ fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
     }
 }
 
-/// IpSpec → 运行时节点：只校验不修改，不合规返回具体原因。
+/// 测试专用：IpSpec → 运行时节点，只校验不修改，不合规返回具体原因。
+#[cfg(test)]
 pub(crate) fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
     validate_node(&spec)?;
     Ok(node_from_valid(spec))
