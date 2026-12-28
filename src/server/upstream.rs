@@ -1,13 +1,11 @@
 ﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算；通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
-use crate::robot::hands::Dialed;
 use crate::util::{lock, LogFn};
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use bytes::Bytes;
 use http::Uri;
 use http_body_util::BodyExt;
-use hyper_util::rt::TokioIo;
 
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
@@ -197,9 +195,10 @@ pub fn h2_spawn_pump(
         (log)(&format!("[上游] 请求体转发完成: {sent}B"));
     })
 }
-/* ---------- h1 发送原语（镜像试探专用） ---------- */
+/* ---------- h1 发送原语（仅单测用） ---------- */
 
 /// hyper h1 不自动补 Host，绝对-form 会被服务端路由到默认后端；发送前改 origin-form + 显式补 Host。
+#[cfg(test)]
 pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {
     let host = req
         .uri()
@@ -219,27 +218,6 @@ pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::
         .map_err(|e| format!("host 头构造失败({host}): {e}"))?;
     req.headers_mut().insert("host", value);
     Ok(req)
-}
-
-/// h1 发送栈：一条连接一个请求，连接随响应体用完即弃，连接任务读完体自灭。
-pub(crate) async fn h1_send(
-    dialed: Dialed,
-    req: hyper::Request<BoxBody>,
-) -> Result<hyper::Response<BoxBody>, String> {
-    let req = h1_origin_form(req)?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
-        .await
-        .map_err(|e| format!("h1 握手失败: {e}"))?;
-    tokio::spawn(conn);
-    sender
-        .ready()
-        .await
-        .map_err(|e| format!("h1 就绪: {e}"))?;
-    sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("h1 发送: {e}"))
-        .map(|resp| resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
 }
 
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;

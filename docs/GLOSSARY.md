@@ -38,7 +38,7 @@
 | --- | --- |
 | 转交 | 总机把下载类请求（GET 无 Range：github.com `/releases/download/` 路径、release-assets / objects.githubusercontent.com、codeload.github.com）就地转交内置下载器按保存目录落盘；下载器忙或无可用来源时回兜底页（8 秒自动刷新重试）。HEAD 与带 Range 的请求不转交 |
 | 单任务闸门 | 进程内同时只跑一个下载（临时文件/进度槽/发布收尾都是单份的）；进行中第二次启动直接被拒，任务收尾（含 panic）由 Drop 守卫复位 |
-| 来源 | 镜像（settings.workerMirrors，on 且未标红，按用法模板展开）+ 直连（原地址域名在路由表里才有）；一个来源都没有直接失败 |
+| 来源 | 镜像（settings.workerMirrors，on，按用法模板展开）+ 直连（原地址域名在路由表里才有）；一个来源都没有直接失败 |
 | 探路片 | 全部来源并发拨常驻 h2（最多跟跳 4 跳）发 `[0, 8KB)` 探路片，一探三用：总长（Content-Range/Length）、文件名（Content-Disposition）、这源活不活——非 200/206、网页/JSON、带压缩头按废源拒收 |
 | 胜者 | 206 分支谁的首包先到谁赢，败者探路流当场掐掉；赢家的 8KB 首包先落盘，起跑从首包末尾接着分 |
 | 200 流式兜底 | 探路回 200（不认 Range）：胜者切流式单源写到底（已知长度收满校验 Content-Length，上游截断不交残件），其余来源退场——单条流虽慢，总比并行抢一个不认区间的服务端强 |
@@ -51,7 +51,6 @@
 | 文件名 | Content-Disposition 的 filename 优先（release-assets 签名 URL 末段是 UUID，必须靠服务器名），没有才退 URL 末段；同名自动加 ` (n)` 后缀，绝不静默覆盖 |
 | 下载看门狗 | 200ms 一拍，落盘 60 秒零进展 → 任务失败报错；全部来源试尽同判 |
 | 身份头剥除 | 下载器对镜像的请求现造新头（浏览器 UA、identity，无 Cookie/Authorization/Referer）——账号凭据不外流，CF 系镜像拦非浏览器 UA |
-| 用法试探 | 添加镜像时并发真拉 5 种已知模板（`{mirror}/{url}`、`{url_noscheme}`、`{url_enc}`、`?url=` 与 `?url_enc=` 变体），首个命中存档进 settings.json；探测失败标红不进链 |
 
 ## 缓存
 

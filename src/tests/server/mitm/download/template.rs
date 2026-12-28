@@ -24,3 +24,8 @@ fn legacy_templates_unchanged() {
         format!("https://m/{}", utf8_percent_encode(ORIG, UNRESERVED_SET))
     );
 }
+
+#[test]
+fn empty_template_is_left_as_is() {
+    assert_eq!(fill_template(String::new(), "https://m", ORIG), "");
+}

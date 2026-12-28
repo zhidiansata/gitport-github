@@ -60,7 +60,7 @@ impl Encoding {
     }
 }
 
-/// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（空=前缀拼接）。
+/// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（界面新增自动写 {mirror}/{url}，可手改）。
 /// 初始镜像表只写在发布包 settings.json 的 config.workerMirrors 里，代码不留种子表。
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -68,8 +68,6 @@ pub struct WorkerMirror {
     pub url: String,
     pub on: bool,
     pub template: String,
-    /// 探测失败：标红、不进镜像链，不删条目。
-    pub invalid: bool,
 }
 
 /// 进程内设置真源，按四分区惰性加载；持守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
@@ -1529,80 +1527,46 @@ pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
     g.config().worker_mirrors = list;
 }
 
-/// 整表更新：校验并请求落盘，返回新增地址（调用方触发用法探测）。
-pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String> {
+/// 镜像清单清洗+去重：逐条校验 URL，保留传入的 template（不补默认值），同 URL 只留首条。
+fn normalize_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<WorkerMirror>, String> {
     let mut norm: Vec<WorkerMirror> = Vec::new();
-    let (added, changed) = {
-        let mut g = settings();
-        let guard = g.config();
-        let old_snapshot = guard.worker_mirrors.clone();
-        for w in list {
-            if w.url.trim().is_empty() {
-                continue;
-            }
-            // sanitize_mirror_url 自带同一套 trim，外层只挡空串。
-            let Some(u) = sanitize_mirror_url(&w.url) else {
-                return Err(format!("镜像地址项以 https:// 开头且不含空格: {}", w.url));
-            };
-            if norm.iter().any(|x| x.url == u) {
-                continue;
-            }
-            // 同 URL 旧条目的模板与探测结论须保留。
-            let (old_tpl, old_bad) = old_snapshot
-                .iter()
-                .find(|x| x.url == u)
-                .map(|x| (x.template.clone(), x.invalid))
-                .unwrap_or_default();
-            norm.push(WorkerMirror {
-                url: u,
-                on: w.on,
-                template: if w.template.is_empty() { old_tpl } else { w.template },
-                invalid: w.invalid || old_bad,
-            });
+    for w in list {
+        if w.url.trim().is_empty() {
+            continue;
         }
-        let added: Vec<String> = norm
-            .iter()
-            .map(|w| w.url.clone())
-            .filter(|u| !old_snapshot.iter().any(|o| o.url == *u))
-            .collect();
-        let changed = guard.worker_mirrors != norm;
-        guard.worker_mirrors = norm;
-        (added, changed)
-    };
-    if changed {
-        schedule_save();
+        // sanitize_mirror_url 自带同一套 trim，外层只挡空串。
+        let Some(u) = sanitize_mirror_url(&w.url) else {
+            return Err(format!("镜像地址项以 https:// 开头且不含空格: {}", w.url));
+        };
+        if norm.iter().any(|x| x.url == u) {
+            continue;
+        }
+        norm.push(WorkerMirror {
+            url: u,
+            on: w.on,
+            template: w.template,
+        });
     }
-    Ok(added)
+    Ok(norm)
 }
 
-/// 写入单条镜像的用法模板（探测命中时调用）并落盘。
-pub fn set_mirror_template(url: &str, template: String) {
-    update_mirror(url, |w| {
-        w.template = template;
-        w.invalid = false;
-    });
-}
-
-/// 探测失败：标红、不进镜像链，不改模板。
-pub fn set_mirror_invalid(url: &str, bad: bool) {
-    update_mirror(url, |w| w.invalid = bad);
-}
-
-fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
-    let u = url.trim().trim_end_matches('/');
+/// 整表更新：校验、去重并请求落盘；template 原样存，不兜底。
+pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
+    let norm = normalize_worker_mirrors(list)?;
     let changed = {
         let mut g = settings();
-        // 全程持锁原地改，避免并发保存的条目被整表回退。
-        let Some(w) = g.config().worker_mirrors.iter_mut().find(|w| w.url == u) else {
-            return;
-        };
-        let before = w.clone();
-        f(w);
-        *w != before
+        let guard = g.config();
+        if guard.worker_mirrors != norm {
+            guard.worker_mirrors = norm;
+            true
+        } else {
+            false
+        }
     };
     if changed {
         schedule_save();
     }
+    Ok(())
 }
 
 /// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用；Any 无码不落盘）。

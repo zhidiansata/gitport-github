@@ -21,7 +21,7 @@ src/server/mitm/download/
 | 阶段 | 做什么 | 谁在做 |
 | --- | --- | --- |
 | 转交 | 总机认出 `Intent::Download` 且 GET、无 Range → 原始 `(host, path_and_query)` 拼成 URL 递给 `download::start`，浏览器侧回 `204 (download)` | `switchboard.rs` |
-| 收源 | 镜像注册表（on 且未标红）按模板展开成完整 URL；原地址域名在路由表里再加一条"直连"来源；一个来源都没有直接报错 | `mod.rs start` |
+| 收源 | 镜像注册表（on）按模板展开成完整 URL；原地址域名在路由表里再加一条"直连"来源；一个来源都没有直接报错 | `mod.rs start` |
 | 探路 | 全部来源并发拨一条常驻 h2（最多跟跳 4 跳），发 `[0, 8KB)` 探路片：探总长 / 文件名 / 是否认 Range；非 200/206、网页/JSON、带压缩头一律拒收 | `worker.rs probe_task` |
 | 起跑 | 总长定案即按存活来源数均分首包之后的区间，每来源直领一片跑 3s 出实测轨迹 | `mod.rs run_inner` |
 | 认准 | 起跑 3s 按回归斜率 ECT 认准最小的那个镜像，掐掉其余所有流 | `commit(keep_winner=true)` |
@@ -136,7 +136,7 @@ src/server/mitm/download/
 ## 9. 边界与已知限制
 
 - **单任务**：进程内同一时刻一个下载；第二个请求直接被拒，不排队。
-- **来源 = 启用镜像 + 可能的直连**：镜像取 `settings.json` 的 `workerMirrors`（on 且未标红，模板展开 `{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}`）；原地址域名在路由表里才追加一条"直连"来源；一个来源都没有直接失败。
+- **来源 = 启用镜像 + 可能的直连**：镜像取 `settings.json` 的 `workerMirrors`（on，模板展开 `{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}`，空模板原样展开）；原地址域名在路由表里才追加一条"直连"来源；一个来源都没有直接失败。
 - **URL 类型决定能否分片**：release 附件多数镜像回 206，可多来源分片并发；codeload / archive 打包链接多数镜像回 200，只能流式单源，断流没有备胎。
 - **零磁盘日志/状态**：总进度只在主程序内存，重启即清空；唯一落盘是 `download.part` 临时文件，任务结束即删。
 - **浏览器断开无所谓**：转交后任务与浏览器连接解耦，浏览器关页照常拉完发布到保存目录。

@@ -95,7 +95,7 @@
     "downloadDoneHideWindow": false,
     "downloadOpenPage": true,
     "workerMirrors": [
-      { "url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false }
+      { "url": "https://gh-proxy.org", "on": true, "template": "{mirror}/{url}" }
     ]
   },
 
@@ -134,8 +134,7 @@
 | --- | --- | --- |
 | `url` | 字符串 | 镜像反代地址，须 `https://` 开头、无任何空白、无尾斜杠（读盘严格校验，界面写入时会自动 trim、去尾斜杠、去重） |
 | `on` | bool / false，模板显式写 true | 是否进镜像链；模板里把初始镜像都写成 `"on": true`，代码不再把缺键视为启用 |
-| `template` | 字符串 / "" | 用法模板：`{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}` 占位符；空 = 前缀拼接 `{mirror}/{url}`。新加镜像自动做用法试探，命中哪个模板就存哪个 |
-| `invalid` | bool / false | 试探失败标红：不进链、不删条目，界面可改可删 |
+| `template` | 字符串 / "" | 用法模板：`{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}` 占位符；界面新增镜像自动写 `{mirror}/{url}`，已有模板原样保留，特殊写法手改此字段；空值不兜底，按空模板原样展开 |
 
 数组元素必须是上述对象，纯字符串形态不再接受（如 `"https://gh-proxy.org"` 会使 `config` 分区校验失败）。
 
@@ -145,6 +144,7 @@
 - 启动时按需读取：哪个分区被用到才解析哪个分区。某个分区反序列化失败时只清空该分区，其它分区照常生效；`config` 整块校验，`workerMirrors` 有一条不合规就整个 `config` 分区按空处理。
 - `settings.json` 由发布包携带；缺失或读取失败时不再自动补写模板，本次按空配置运行并留痕。
 - `downloadPath` 手填时直接写 Windows 形态（经界面或目录选择框写入时会自动清洗成统一形态；手改的值按原样使用）。
+- 改 `template` 要在程序未运行时改（或改完重启）：运行中手改文件，程序内存仍是旧值，后续落盘会把旧值写回覆盖手改内容。
 - 涉及系统接管（`state.githubPAC`、`state` 三兄弟）建议别手改——程序靠它们认领"哪些是我写的"，改乱可能导致撤管时清不掉或误清别家的。
 - 写盘是四分区全量按固定键序整份输出（原子写，不留半份文件）；每次落盘后还会重新收紧文件 ACL 到当前用户。
 

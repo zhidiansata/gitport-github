@@ -54,8 +54,8 @@ fn parse_keeps_mirrors() {
     "downloadDoneHideWindow": true,
     "downloadOpenPage": true,
     "workerMirrors": [
-      {"url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false},
-      {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": false}
+      {"url": "https://gh-proxy.org", "on": true, "template": ""},
+      {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": true}
     ]
   },
   "state": {
@@ -70,6 +70,12 @@ fn parse_keeps_mirrors() {
     let cfg = parse_config(raw);
     assert_eq!(cfg.worker_mirrors.len(), 2, "镜像条目不得丢失");
     assert!(cfg.worker_mirrors.iter().any(|m| m.url.contains("187920")));
+    assert_eq!(cfg.worker_mirrors[0].template, "", "空模板原样保留");
+    assert_eq!(
+        cfg.worker_mirrors.iter().find(|m| m.url.contains("187920")).unwrap().template,
+        "{mirror}/{url}",
+        "旧档多出的 invalid 键应被忽略"
+    );
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
     assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
@@ -255,7 +261,6 @@ fn save_emits_full_schema_in_canonical_order() {
             url: "https://my.worker".to_string(),
             on: true,
             template: String::new(),
-            invalid: false,
         }],
     };
     let st = StateBlock {
@@ -285,7 +290,7 @@ fn save_emits_full_schema_in_canonical_order() {
     "downloadDoneHideWindow": false,
     "downloadOpenPage": true,
     "workerMirrors": [
-      {{ "url": "https://my.worker", "on": true, "template": "", "invalid": false }}
+      {{ "url": "https://my.worker", "on": true, "template": "" }}
     ]
   }},
 
@@ -451,6 +456,39 @@ fn settings_sections_isolated() {
     assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
 }
 
+/// 镜像整表清洗：template 传什么存什么，不补前缀、不兜底。
+#[test]
+fn worker_mirrors_template_saved_as_given() {
+    let norm = normalize_worker_mirrors(vec![
+        WorkerMirror {
+            url: " https://a.example/ ".to_string(),
+            on: true,
+            template: "{mirror}/{url}".to_string(),
+        },
+        WorkerMirror {
+            url: "https://b.example".to_string(),
+            on: true,
+            template: "{mirror}/{url_noscheme}".to_string(),
+        },
+        WorkerMirror {
+            url: "https://c.example".to_string(),
+            on: false,
+            template: String::new(),
+        },
+        WorkerMirror {
+            url: "https://a.example".to_string(),
+            on: false,
+            template: "ignored".to_string(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(norm.len(), 3, "同 URL 只留首条");
+    assert_eq!(norm[0].url, "https://a.example");
+    assert_eq!(norm[0].template, "{mirror}/{url}");
+    assert_eq!(norm[1].template, "{mirror}/{url_noscheme}");
+    assert_eq!(norm[2].template, "", "空模板保持为空，不默认成前缀");
+}
+
 #[test]
 fn worker_mirrors_roundtrip() {
     // 正常清单：url + 启停状态原样回读
@@ -461,6 +499,7 @@ fn worker_mirrors_roundtrip() {
     assert_eq!(v.worker_mirrors[0].url, "https://my.worker");
     assert!(v.worker_mirrors[0].on);
     assert!(!v.worker_mirrors[1].on);
+    assert_eq!(v.worker_mirrors[0].template, "", "缺 template 保持为空");
     // 缺键 = 空注册表
     let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());

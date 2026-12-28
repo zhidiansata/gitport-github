@@ -3,6 +3,7 @@
 //! mod.rs 主流程；worker.rs 来源机器人（拨号、探路、ECT）；channel.rs 流子任务（发 Range、写盘）。
 mod channel;
 mod coverage;
+mod template;
 mod worker;
 
 use channel::{StreamCtrl, spawn_stream};
@@ -11,9 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use template::fill_template;
 use worker::{Branch, ProbeMsg, Source, host_of, probe_task, routed, source_order};
-
-use crate::server::mitm::mirror_discover::fill_template;
 use crate::util::{lock, LogFn};
 
 const SLICE_COUNT: u64 = 32;
@@ -52,9 +52,9 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     let running = RunningGuard;
     let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
         .into_iter()
-        .filter(|m| m.on && !m.invalid)
+        .filter(|m| m.on)
         .map(|m| {
-            // 模板以文件为准：随包内置与探测命中的条目都带写法；空模板属配置残缺，原样拼出让错误可见。
+            // 模板以文件为准：随包内置与界面新增的条目都带写法；空模板属配置残缺，原样拼出让错误可见。
             let full = fill_template(m.template.clone(), &m.url, &url);
             (host_of(&m.url).unwrap_or_else(|| m.url.clone()), full)
         })

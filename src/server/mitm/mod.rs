@@ -16,12 +16,8 @@ pub(crate) mod fetch;
 pub(crate) mod download;
  mod defuse;
 pub(crate) mod intent;
- mod mirror_discover;
  mod switchboard;
 pub(crate) mod quiet;
-
-// 平铺导出：镜像注册的用法试探入口。
-pub(crate) use mirror_discover::discover_template;
 use defuse::gh_defuse;
 
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {

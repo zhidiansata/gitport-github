@@ -199,7 +199,7 @@ function applySettings(s) {
   $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
 }
 function applyMirrors(s) {
-  MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
+  MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, template: w.template || ''}));
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表 */
@@ -315,10 +315,8 @@ function renderMirrors() {
 function mirrorRow(m, i) {
   const toggle = m.on ? '关闭' : '启动';
   const cls = m.on ? 'btn sm' : 'btn sm primary';
-  // 用法试探没过：标红且不进链，但留着让用户改或删，不替他清掉。
   return '<div class="mirror-row">' +
-    '<input type="text" class="text-input' + (m.invalid ? ' invalid' : '') + '" value="' + esc(m.url) + '" data-idx="' + i + '" placeholder="https://your-worker.example.com" spellcheck="false" autocomplete="off"' +
-    (m.invalid ? ' title="不可用"' : '') + '>' +
+    '<input type="text" class="text-input" value="' + esc(m.url) + '" data-idx="' + i + '" placeholder="https://your-worker.example.com" spellcheck="false" autocomplete="off">' +
     '<button class="' + cls + '" data-act="toggle" data-idx="' + i + '">' + toggle + '</button>' +
     '<button class="icon-btn" data-act="del" data-idx="' + i + '" title="删除">' + TRASH_SVG + '</button>' +
     '</div>';
@@ -330,20 +328,20 @@ async function commitMirrors(drop = null) {
     const s = await (await fetch('/api/settings')).json();
     for (const l of (s.workerMirrors || [])) {
       if (drop && l.url === drop) continue;
-      if (!MIRRORS.some(m => m.url === l.url)) MIRRORS.push({url: l.url, on: !!l.on});
+      if (!MIRRORS.some(m => m.url === l.url)) MIRRORS.push({url: l.url, on: !!l.on, template: l.template || ''});
     }
   } catch (e) { /* 拉取失败按本地状态提交 */ }
-  const mirrors = MIRRORS.filter(m => m.url).map(m => ({url: m.url, on: !!m.on}));
+  const mirrors = MIRRORS.filter(m => m.url).map(m => ({url: m.url, on: !!m.on, template: m.template || ''}));
   let r;
   try { r = await postJSON('/api/settings/workerMirrors', {mirrors}); }
   catch (e) { alert('保存失败: ' + e); return; }
   if (!r.ok) { alert('保存失败: ' + (r.error || '')); }
-  MIRRORS = (r.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
+  MIRRORS = (r.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, template: w.template || ''}));
   renderMirrors();
 }
 
 $('mirrorAdd').onclick = () => {
-  MIRRORS.push({url: '', on: false});
+  MIRRORS.push({url: '', on: false, template: '{mirror}/{url}'});
   renderMirrors();
   const inputs = $('mirrorRows').querySelectorAll('input[data-idx]');
   if (inputs.length) inputs[inputs.length - 1].focus();
