@@ -135,6 +135,51 @@ pub fn is_redirect(parts: &http::response::Parts) -> bool {
     let s = parts.status.as_u16();
     (300..400).contains(&s)
 }
+
+/// 两个 URL 是否同源：scheme + authority（域名+端口，缺省端口按协议补 443/80），忽略大小写。
+/// 任一地址解析不出 scheme 或主机都判不同源。
+pub fn same_origin(a: &str, b: &str) -> bool {
+    fn origin(u: &str) -> Option<(String, String, String)> {
+        let (scheme, rest) = u.split_once("://")?;
+        if scheme.is_empty() {
+            return None;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        if authority.is_empty() {
+            return None;
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "https" => "443",
+            "http" => "80",
+            _ => "",
+        };
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (h, after) = rest.split_once(']')?;
+            let port = after
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty())
+                .unwrap_or(default_port);
+            (format!("[{h}]"), port.to_string())
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    (h.to_string(), p.to_string())
+                }
+                _ => (authority.to_string(), default_port.to_string()),
+            }
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some((scheme, host.to_ascii_lowercase(), port))
+    }
+    match (origin(a), origin(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
 pub fn location(parts: &http::response::Parts) -> Option<&str> {
     parts.headers.get(LOCATION).and_then(|v| v.to_str().ok())
 }
@@ -190,18 +235,47 @@ async fn stream_task(
     if sp.start + written >= end {
         return Ok(());
     }
-    let (parts, mut recv) = open_range(
-        &conn,
-        &conn.url,
-        sp.start + written,
-        end - 1,
-        HEAD_BUDGET,
-        &ctrl.send,
-    )
-    .await?;
-    if !is_206(&parts) {
-        return Err(format!("期望 206 实得 {}", parts.status.as_u16()));
-    }
+    let req_start = sp.start + written;
+    let mut cur_url = conn.url.clone();
+    let mut hops = 0usize;
+    let (parts, mut recv) = loop {
+        let (parts, recv) = open_range(
+            &conn,
+            &cur_url,
+            req_start,
+            end - 1,
+            HEAD_BUDGET,
+            &ctrl.send,
+        )
+        .await?;
+        if is_206(&parts) {
+            break (parts, recv);
+        }
+        let status = parts.status.as_u16();
+        if is_redirect(&parts) {
+            let Some(loc) = location(&parts) else {
+                return Err(format!("status={status} 跳转缺 Location"));
+            };
+            if loc.is_empty() {
+                return Err(format!("status={status} 跳转缺 Location"));
+            }
+            let next = resolve_location(&cur_url, loc);
+            if !same_origin(&cur_url, &next) {
+                return Err(format!(
+                    "status={status} 跨 host 跳转不跟: 目标 {}",
+                    host_of(&next).as_deref().unwrap_or("?")
+                ));
+            }
+            drop(recv);
+            hops += 1;
+            if hops > 6 {
+                return Err("跳转超过 6 跳".to_string());
+            }
+            cur_url = next;
+            continue;
+        }
+        return Err(format!("期望 206 实得 {status}"));
+    };
     if has_content_encoding(&parts) {
         return Err("206 区间响应带 Content-Encoding".to_string());
     }

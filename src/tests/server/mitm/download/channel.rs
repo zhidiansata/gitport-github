@@ -118,3 +118,36 @@ fn response_header_classification() {
     assert_eq!(location(&empty), None);
     assert!(!has_content_encoding(&empty));
 }
+
+/// 同源判断：scheme + 域名（忽略大小写）+ 端口（缺省按协议补 443/80），空串/畸形一律不同源。
+#[test]
+fn same_origin_shapes() {
+    // 同协议同域名不同路径：同源。
+    assert!(same_origin(
+        "https://v6.gh-proxy.org/https://github.com/a/b",
+        "https://v6.gh-proxy.org/https://release-assets.githubusercontent.com/x?y=1"
+    ));
+    // 缺省端口与显式默认端口等价。
+    assert!(same_origin(
+        "https://a.example/x",
+        "https://a.example:443/y"
+    ));
+    // 域名/协议大小写忽略。
+    assert!(same_origin("https://A.Example/x", "HTTPS://a.example/y"));
+    // 同域名不同端口：不同源。
+    assert!(!same_origin(
+        "https://a.example:443/x",
+        "https://a.example:8443/y"
+    ));
+    // 端口不同：不同源。
+    assert!(!same_origin("https://a.example/x", "https://a.example:444/y"));
+    // 协议不同：不同源。
+    assert!(!same_origin("http://a.example/x", "https://a.example/y"));
+    // 域名不同：不同源。
+    assert!(!same_origin("https://a.example/x", "https://b.example/x"));
+    // 空串或畸形地址：不同源。
+    assert!(!same_origin("", "https://a.example/x"));
+    assert!(!same_origin("https://a.example/x", ""));
+    assert!(!same_origin("https://", "https://a.example/x"));
+    assert!(!same_origin("a.example/x", "https://a.example/x"));
+}
