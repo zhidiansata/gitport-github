@@ -311,14 +311,22 @@ pub(crate) fn cursor_of(route_key: &str) -> Option<String> {
 /// 拨号认领集：同一 IP 全进程至多一条腿（跨 host 去重），窗口起拨到入库/失败；TCP 隧道腿不认领。
 static DIAL_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// 认领拨号：false = 该 IP 已有腿在拨，本腿不出场。
-pub(crate) fn claim_dial(ip: &str) -> bool {
-    lock(&DIAL_CLAIMS).insert(ip.to_string())
+/// 拨号认领守卫：占住 IP 直到析构；正常返回、失败、future 取消、任务 abort、panic 都自动释放。
+pub(crate) struct DialClaim {
+    ip: String,
+}
+impl Drop for DialClaim {
+    fn drop(&mut self) {
+        lock(&DIAL_CLAIMS).remove(&self.ip);
+    }
 }
 
-/// 释放认领：入库/失败后必调。
-pub(crate) fn release_dial(ip: &str) {
-    lock(&DIAL_CLAIMS).remove(ip);
+/// 认领拨号：Some = 认领成功并持有守卫；None = 该 IP 已有腿在拨，本腿不出场。
+pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
+    if !lock(&DIAL_CLAIMS).insert(ip.to_string()) {
+        return None;
+    }
+    Some(DialClaim { ip: ip.to_string() })
 }
 
 /// 清空内存游标（IP 测速后用；SERIAL 表为权威，settings.json 为副本）。

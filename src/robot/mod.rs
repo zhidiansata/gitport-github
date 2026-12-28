@@ -74,19 +74,21 @@ async fn try_leg(
     tls_handshake: bool,
     ech: Option<&str>,
 ) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
-    use hands::{claim_dial, dial_one, dial_one_ech, release_dial};
-    // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
-    if tls_handshake && !claim_dial(ip) {
-        return None;
-    }
+    use hands::{claim_dial, dial_one, dial_one_ech};
+    // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。守卫跨 await 持有，取消/abort 自动释放。
+    let _claim = if tls_handshake {
+        match claim_dial(ip) {
+            Some(c) => Some(c),
+            None => return None,
+        }
+    } else {
+        None
+    };
     let t0 = Instant::now();
     let result = match (tls_handshake, ech) {
         (true, Some(ech_name)) => dial_one_ech(ip, host, ech_name).await,
         _ => dial_one(ip, tls_handshake).await,
     };
-    if tls_handshake {
-        release_dial(ip);
-    }
     Some((result, t0.elapsed()))
 }
 
@@ -342,17 +344,18 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
         // 候选不足两条：退回单腿串发。
         return h2_dial(host, log, pool).await;
     }
-    // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
-    let mut started: Vec<String> = Vec::new();
+    // 每条腿自带认领守卫带入任务：任务自然结束或被 abort 时守卫析构自动释放。
+    let mut started = 0usize;
     let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
     for node in cands {
-        if !hands::claim_dial(&node.ip) {
+        let Some(claim) = hands::claim_dial(&node.ip) else {
             continue;
-        }
-        started.push(node.ip.clone());
+        };
+        started += 1;
         let host2 = host.to_string();
         let log2 = log.clone();
         pending.push(tokio::spawn(async move {
+            let _claim = claim;
             let t0 = Instant::now();
             let conn = hands::dial_one(&node.ip, true)
                 .await
@@ -396,7 +399,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
             }
         }
     }
-    // 斩杀在途腿：输家死在握手半途，通道压根不生成；认领父级统一释放。
+    // 斩杀在途腿：输家死在握手半途，通道压根不生成；认领随任务析构释放。
     for h in &pending {
         h.abort();
     }
@@ -406,16 +409,13 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
             leg.up.close.notify_one();
         }
     }
-    for ip in &started {
-        hands::release_dial(ip);
-    }
     match winner {
         Some(leg) => {
             (log)(&format!(
                 "[建连] {host} 竞速首胜 {} 拨{}ms({} 路试)",
                 leg.ip,
                 leg.dial_ms,
-                started.len()
+                started
             ));
             Ok(if pool { ledger::store_h2(leg.up) } else { leg.up })
         }
