@@ -304,20 +304,20 @@ fn open_reader(db_path: &Path) -> Result<Connection, String> {
 pub(crate) fn get(url: &str) -> Option<Row> {
     let reader = { lock(&RUNTIME).as_ref().map(|r| r.reader.clone())? };
     let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
-    let res = conn
-        .query_row(
+    let res = (|| -> rusqlite::Result<_> {
+        let mut st = conn.prepare_cached(
             "SELECT b.headers, b.body, m.accessed_at \
              FROM meta m JOIN blob b ON b.url = m.url WHERE m.url = ?1",
-            params![url],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .optional();
+        )?;
+        st.query_row(params![url], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()
+    })();
     match res {
         Ok(Some((hbytes, body, ts))) => match serde_json::from_slice::<Vec<Vec<String>>>(&hbytes) {
             Ok(headers) => Some(Row {
@@ -467,19 +467,31 @@ fn do_store(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO blob (url, headers, body) VALUES (?1, ?2, ?3) \
-         ON CONFLICT(url) DO UPDATE SET headers = excluded.headers, body = excluded.body",
-        params![url, headers, body],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO meta (url, shelf, size, created_at, accessed_at) VALUES (?1, ?2, ?3, ?4, ?4) \
-         ON CONFLICT(url) DO UPDATE SET shelf = excluded.shelf, size = excluded.size, \
-         accessed_at = excluded.accessed_at",
-        params![url, shelf, size, now],
-    )
-    .map_err(|e| e.to_string())?;
+    let blob_updated = tx
+        .prepare_cached("UPDATE blob SET headers = ?2, body = ?3 WHERE url = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![url, headers, body])
+        .map_err(|e| e.to_string())?;
+    if blob_updated == 0 {
+        tx.prepare_cached("INSERT INTO blob (url, headers, body) VALUES (?1, ?2, ?3)")
+            .map_err(|e| e.to_string())?
+            .execute(params![url, headers, body])
+            .map_err(|e| e.to_string())?;
+    }
+    let meta_updated = tx
+        .prepare_cached("UPDATE meta SET shelf = ?2, size = ?3, accessed_at = ?4 WHERE url = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![url, shelf, size, now])
+        .map_err(|e| e.to_string())?;
+    if meta_updated == 0 {
+        // 只插新行时才写 created_at；已有行更新保持原 created_at 不变。
+        tx.prepare_cached(
+            "INSERT INTO meta (url, shelf, size, created_at, accessed_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![url, shelf, size, now])
+        .map_err(|e| e.to_string())?;
+    }
     // 淘汰前先把命中脏表刷进本事务：刚被访问过的热资产按最新时间参与 LRU。
     let touches = drain_touch();
     if !touches.is_empty() {
@@ -487,11 +499,9 @@ fn do_store(
     }
     if let Some(cap) = super::store::shelf_cap(shelf) {
         let total: i64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1",
-                params![shelf],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1")
+            .map_err(|e| e.to_string())?
+            .query_row(params![shelf], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         let total = total.max(0) as u64;
         if total > cap {
@@ -499,26 +509,24 @@ fn do_store(
             // 小于需删字节数的行正是原逐行循环会删的那批（次序键 url 兜底稳定）。
             let floor = cap.saturating_sub(cap / 8);
             let need = total - floor;
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM meta WHERE url IN ( \
                  SELECT url FROM ( \
                  SELECT url, size, SUM(size) OVER (ORDER BY accessed_at ASC, url ASC) AS run \
                  FROM meta WHERE shelf = ?1) WHERE run - size < ?2)",
-                params![shelf, need as i64],
             )
+            .map_err(|e| e.to_string())?
+            .execute(params![shelf, need as i64])
             .map_err(|e| e.to_string())?;
             let removed_n = tx.changes();
-            tx.execute(
-                "DELETE FROM blob WHERE url NOT IN (SELECT url FROM meta)",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
+            tx.prepare_cached("DELETE FROM blob WHERE url NOT IN (SELECT url FROM meta)")
+                .map_err(|e| e.to_string())?
+                .execute([])
+                .map_err(|e| e.to_string())?;
             let after: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1",
-                    params![shelf],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1")
+                .map_err(|e| e.to_string())?
+                .query_row(params![shelf], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
             (log)(&format!(
                 "[缓存] 淘汰 shelf={shelf} 前={total}B 目标≤{floor}B 删除={removed_n}个/{}B 后={}",
@@ -536,9 +544,13 @@ fn do_delete(conn: &mut Connection, url: &str) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM meta WHERE url = ?1", params![url])
+    tx.prepare_cached("DELETE FROM meta WHERE url = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![url])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM blob WHERE url = ?1", params![url])
+    tx.prepare_cached("DELETE FROM blob WHERE url = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![url])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     maybe_incremental_vacuum(conn);
@@ -549,12 +561,19 @@ fn do_sweep_keep(conn: &mut Connection, cutoff_ms: u64) -> Result<u64, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let stale = "url IN (SELECT url FROM meta WHERE shelf = 'keep' AND created_at < ?1)";
     // 先删 blob：删除条件是 meta 的子查询，meta 先删会让子查询变空。
-    tx.execute(&format!("DELETE FROM blob WHERE {stale}"), params![cutoff_ms as i64])
-        .map_err(|e| e.to_string())?;
+    tx.prepare_cached(
+        "DELETE FROM blob WHERE url IN (SELECT url FROM meta WHERE shelf = 'keep' AND created_at < ?1)",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![cutoff_ms as i64])
+    .map_err(|e| e.to_string())?;
     let n = tx
-        .execute(&format!("DELETE FROM meta WHERE {stale}"), params![cutoff_ms as i64])
+        .prepare_cached(
+            "DELETE FROM meta WHERE url IN (SELECT url FROM meta WHERE shelf = 'keep' AND created_at < ?1)",
+        )
+        .map_err(|e| e.to_string())?
+        .execute(params![cutoff_ms as i64])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     if n > 0 {
@@ -564,7 +583,10 @@ fn do_sweep_keep(conn: &mut Connection, cutoff_ms: u64) -> Result<u64, String> {
 }
 
 fn maybe_incremental_vacuum(conn: &Connection) {
-    if let Ok(free) = conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)) {
+    if let Ok(free) = conn
+        .prepare_cached("PRAGMA freelist_count")
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
+    {
         if free >= VACUUM_FREELIST_THRESHOLD {
             let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
         }
