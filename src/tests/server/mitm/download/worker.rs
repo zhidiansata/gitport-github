@@ -12,7 +12,7 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
 
 #[test]
 fn ect_uses_regression_slope() {
-    // A 稳定 300KB/s：每 50ms 一帧 15KB → 斜率即速度，拟合度 1，3MB 要 10s
+    // A 稳定 300KB/s：每 50ms 一帧 15KB → 斜率即速度，3MB 要 10s
     let mut a = Vec::new();
     let mut b = 0;
     for k in 1..=60u64 {
@@ -20,7 +20,7 @@ fn ect_uses_regression_slope() {
         a.push((k * 50, b));
     }
     let e = ect(&a, BIG, REMAIN, NOW).unwrap();
-    assert!(near(e.slope, 300.0, 1e-6) && near(e.fit, 1.0, 1e-9) && near(e.ms, 10_000.0, 1e-3));
+    assert!(near(e.slope, 300.0, 1e-6) && near(e.ms, 10_000.0, 1e-3));
 
     // B 慢启动：首字节 1s 才到，之后稳定 250KB/s → 接近之后的速度，不像平均法那样摊进启动（平均法 18s）
     let mut slow_start = Vec::new();
@@ -33,7 +33,7 @@ fn ect_uses_regression_slope() {
     assert!(e.ms > 10_000.0 && e.ms < 15_000.0);
 
     // C 先猛后停：0.2s 冲完 400KB 后再不出帧 → 补的平点把斜率拉到 ~90KB/s 量级，
-    // 明显慢于稳态；拟合度只作诊断，不再乘进速度（去二次惩罚）。
+    // 明显慢于稳态。
     let mut burst = Vec::new();
     let mut bytes = 0;
     for k in 1..=25u64 {
@@ -41,10 +41,10 @@ fn ect_uses_regression_slope() {
         burst.push((k * 8, bytes));
     }
     let stalled = ect(&burst, BIG, REMAIN, NOW).unwrap();
-    assert!(stalled.fit < 0.25 && stalled.ms > 20_000.0);
+    assert!(stalled.ms > 20_000.0);
     // 同样的帧如果是下完了（片长正好 400KB）：不补平点，时间轴停在 0.2s，速度 2MB/s
     let done = ect(&burst, 400_000, REMAIN, NOW).unwrap();
-    assert!(near(done.fit, 1.0, 1e-9) && near(done.ms, 1_500.0, 1e-3));
+    assert!(near(done.slope, 2000.0, 1e-6) && near(done.ms, 1_500.0, 1e-3));
 
     // D 提前下完：500KB 一片 0.4s 下完 → 1.25MB/s，3MB 要 2.4s
     let mut early = Vec::new();

@@ -3,7 +3,7 @@
 use crate::util::{lock, LogFn};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::robot::route;
@@ -18,11 +18,14 @@ const TEST_SEED: &str = include_str!("../tests/fixtures/routes_seed.json");
 /// 测试专用：用离线夹具装基线表。
 #[cfg(test)]
 pub(crate) fn seed_db() -> TopoDoc {
-    parse_routes(TEST_SEED).expect("测试夹具 routes_seed.json 应通过严格校验")
+    let parsed = parse_routes(TEST_SEED);
+    assert!(
+        parsed.errors.is_empty(),
+        "测试夹具 routes_seed.json 应通过严格校验: {:?}",
+        parsed.errors
+    );
+    parsed.doc
 }
-
-/// 本次启动 routes.json 未成功装载时置位：测速/延迟回流落盘口拒绝覆盖用户文件。
-static WRITE_BLOCKED: AtomicBool = AtomicBool::new(false);
 
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
@@ -89,22 +92,18 @@ pub(crate) fn validate_node(spec: &route::IpSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// 严格解析 routes.json：JSON/schema/节点逐项校验，任何一处不合规返回具体原因（带位置），不清洗不改写。
-pub(crate) fn parse_routes(raw: &str) -> Result<TopoDoc, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
-    let mut doc = TopoDoc::default();
+/// routes.json 解析结果：各分区独立成败，坏分区只留空并记错误，其余分区照常可用。
+pub(crate) struct ParsedRoutes {
+    pub(crate) doc: TopoDoc,
+    pub(crate) errors: Vec<String>,
+}
 
-    let ips_value = obj.get("ips").ok_or_else(|| "缺少 ips 段".to_string())?;
-    let ips_arr = ips_value
-        .as_array()
-        .ok_or_else(|| "ips 必须是数组".to_string())?;
+fn parse_ips_section(value: serde_json::Value) -> Result<Vec<route::IpSpec>, String> {
+    let ips_arr = value.as_array().ok_or_else(|| "ips 必须是数组".to_string())?;
     if ips_arr.is_empty() {
         return Err("ips 不能为空数组".to_string());
     }
+    let mut out = Vec::with_capacity(ips_arr.len());
     for (i, item) in ips_arr.iter().enumerate() {
         if let Some(ech) = item.get("ech") {
             if !ech.is_string() {
@@ -114,74 +113,122 @@ pub(crate) fn parse_routes(raw: &str) -> Result<TopoDoc, String> {
         let spec: route::IpSpec = serde_json::from_value(item.clone())
             .map_err(|e| format!("ips[{i}] 字段不合法: {e}"))?;
         validate_node(&spec).map_err(|e| format!("ips[{i}] {e}"))?;
-        doc.ips.push(spec);
+        out.push(spec);
     }
+    Ok(out)
+}
 
-    // routes：只认 content 名单；其余键忽略（路由行由 ips 段 hosts 自动派生）。
-    if let Some(routes_val) = obj.get("routes") {
-        let map = routes_val
-            .as_object()
-            .ok_or_else(|| "routes 必须是对象".to_string())?;
-        if let Some(content_val) = map.get("content") {
-            let arr = content_val
-                .as_array()
-                .ok_or_else(|| "routes.content 必须是字符串数组".to_string())?;
-            for (i, v) in arr.iter().enumerate() {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| format!("routes.content[{i}] 必须是字符串"))?;
-                validate_literal_key(s).map_err(|e| format!("routes.content[{i}] {e}"))?;
-                if doc.content.iter().any(|c| c == s) {
-                    return Err(format!("routes.content[{i}] 重复域名 {s:?}"));
-                }
-                doc.content.push(s.to_string());
-            }
+fn parse_content_section(value: Option<serde_json::Value>) -> Result<Vec<String>, String> {
+    let Some(routes_val) = value else {
+        return Ok(Vec::new());
+    };
+    let map = routes_val
+        .as_object()
+        .ok_or_else(|| "routes 必须是对象".to_string())?;
+    let Some(content_val) = map.get("content") else {
+        return Ok(Vec::new());
+    };
+    let arr = content_val
+        .as_array()
+        .ok_or_else(|| "routes.content 必须是字符串数组".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("routes.content[{i}] 必须是字符串"))?;
+        validate_literal_key(s).map_err(|e| format!("routes.content[{i}] {e}"))?;
+        if out.iter().any(|c| c == s) {
+            return Err(format!("routes.content[{i}] 重复域名 {s:?}"));
         }
+        out.push(s.to_string());
     }
+    Ok(out)
+}
 
-    // intentTable 总机分诊表（人手可改）：对象形式，键=去向四键、值=非空模式数组；输出按固定四键顺序。
-    if let Some(intent_val) = obj.get("intentTable") {
-        let map = intent_val
-            .as_object()
-            .ok_or_else(|| "intentTable 必须是对象".to_string())?;
-        let mut found: Vec<(String, Vec<String>)> = Vec::new();
-        for (intent, pats_val) in map {
-            if !matches!(intent.as_str(), "intercept" | "download" | "cache" | "shard") {
+fn parse_intent_section(value: Option<serde_json::Value>) -> Result<Vec<IntentRow>, String> {
+    let Some(intent_val) = value else {
+        return Ok(Vec::new());
+    };
+    let map = intent_val
+        .as_object()
+        .ok_or_else(|| "intentTable 必须是对象".to_string())?;
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for (intent, pats_val) in map {
+        if !matches!(intent.as_str(), "intercept" | "download" | "cache" | "shard") {
+            return Err(format!(
+                "intentTable 去向名 {intent:?} 不合法（只允许 intercept/download/cache/shard）"
+            ));
+        }
+        let arr = pats_val
+            .as_array()
+            .ok_or_else(|| format!("intentTable[{intent}] 必须是字符串数组"))?;
+        if arr.is_empty() {
+            return Err(format!("intentTable[{intent}] 不能为空数组"));
+        }
+        let mut patterns = Vec::with_capacity(arr.len());
+        for (i, v) in arr.iter().enumerate() {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("intentTable[{intent}][{i}] 必须是字符串"))?;
+            if s.trim().is_empty() || s.trim() != s {
                 return Err(format!(
-                    "intentTable 去向名 {intent:?} 不合法（只允许 intercept/download/cache/shard）"
+                    "intentTable[{intent}][{i}] 模式不能为空或带首尾空白"
                 ));
             }
-            let arr = pats_val
-                .as_array()
-                .ok_or_else(|| format!("intentTable[{intent}] 必须是字符串数组"))?;
-            if arr.is_empty() {
-                return Err(format!("intentTable[{intent}] 不能为空数组"));
-            }
-            let mut patterns = Vec::with_capacity(arr.len());
-            for (i, v) in arr.iter().enumerate() {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| format!("intentTable[{intent}][{i}] 必须是字符串"))?;
-                if s.trim().is_empty() || s.trim() != s {
-                    return Err(format!(
-                        "intentTable[{intent}][{i}] 模式不能为空或带首尾空白"
-                    ));
-                }
-                patterns.push(s.to_string());
-            }
-            found.push((intent.clone(), patterns));
+            patterns.push(s.to_string());
         }
-        for intent in ["intercept", "download", "cache", "shard"] {
-            if let Some((_, patterns)) = found.iter().find(|(k, _)| k == intent) {
-                doc.intent_table.push(IntentRow {
-                    intent: intent.to_string(),
-                    patterns: patterns.clone(),
-                });
-            }
+        found.push((intent.clone(), patterns));
+    }
+    let mut out = Vec::new();
+    for intent in ["intercept", "download", "cache", "shard"] {
+        if let Some((_, patterns)) = found.iter().find(|(k, _)| k == intent) {
+            out.push(IntentRow {
+                intent: intent.to_string(),
+                patterns: patterns.clone(),
+            });
         }
     }
+    Ok(out)
+}
 
-    Ok(doc)
+/// 解析 routes.json：JSON 语法/根错误整份空表；否则 ips / routes.content / intentTable 三段各自独立解析。
+pub(crate) fn parse_routes(raw: &str) -> ParsedRoutes {
+    let root: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ParsedRoutes {
+                doc: TopoDoc::default(),
+                errors: vec![format!("不是合法 JSON: {e}")],
+            };
+        }
+    };
+    let mut obj = match root {
+        serde_json::Value::Object(m) => m,
+        _ => {
+            return ParsedRoutes {
+                doc: TopoDoc::default(),
+                errors: vec!["根必须是 JSON 对象".to_string()],
+            };
+        }
+    };
+    let mut doc = TopoDoc::default();
+    let mut errors = Vec::new();
+    match obj.remove("ips") {
+        None => errors.push("缺少 ips 段".to_string()),
+        Some(v) => match parse_ips_section(v) {
+            Ok(ips) => doc.ips = ips,
+            Err(e) => errors.push(e),
+        },
+    }
+    match parse_content_section(obj.remove("routes")) {
+        Ok(content) => doc.content = content,
+        Err(e) => errors.push(e),
+    }
+    match parse_intent_section(obj.remove("intentTable")) {
+        Ok(intent_table) => doc.intent_table = intent_table,
+        Err(e) => errors.push(e),
+    }
+    ParsedRoutes { doc, errors }
 }
 
 /// 落盘：ips 实测数据 + content 名单（路由行由节点 hosts 自动派生，不落盘）。
@@ -245,12 +292,6 @@ static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if WRITE_BLOCKED.load(Ordering::Relaxed) {
-        if let Some(l) = lock(&SERIAL_LOG).as_ref() {
-            l("[串发] 本次启动 routes.json 未成功装载，拒绝写回");
-        }
-        return;
-    }
     let data = encode_routes();
     if let Err(e) = crate::fsx::write_atomic(path, data.as_bytes()) {
         // 写盘失败必须留一行日志。
@@ -276,50 +317,52 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     *lock(&SERIAL_DIR) = Some(data_dir.to_path_buf());
     *lock(&SERIAL_LOG) = log.clone();
     let path = routes_path();
-    WRITE_BLOCKED.store(false, Ordering::Relaxed);
 
-    let loaded: Result<(Vec<route::IpNode>, TopoDoc), String> = match std::fs::read_to_string(&path) {
-        Ok(raw) => parse_routes(&raw).and_then(|doc| {
-            let nodes: Vec<route::IpNode> = doc
-                .ips
-                .iter()
-                .cloned()
-                .map(build_node)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((nodes, doc))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("文件不存在".to_string()),
-        Err(e) => Err(format!("读取失败({e})")),
+    let (doc, errors) = match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let parsed = parse_routes(&raw);
+            (parsed.doc, parsed.errors)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            TopoDoc::default(),
+            vec!["文件不存在".to_string()],
+        ),
+        Err(e) => (
+            TopoDoc::default(),
+            vec![format!("读取失败({e})")],
+        ),
     };
-    match loaded {
-        Ok((nodes, doc)) => {
-            route::install(nodes, doc.content);
-            crate::server::mitm::intent::install_rows(doc.intent_table);
-            crate::robot::hands::serial_install(&last_ip);
+    for err in &errors {
+        if let Some(l) = log.as_ref() {
+            l(&format!(
+                "[串发] routes.json 无效: {err}; 对应分区按空处理，其余可用分区照常生效"
+            ));
         }
-        Err(e) => {
-            WRITE_BLOCKED.store(true, Ordering::Relaxed);
-            if let Some(l) = log.as_ref() {
-                l(&format!(
-                    "[串发] routes.json 无效: {e}; 本次空表直连(全部请求直连)，不写盘，修正后重启"
-                ));
-            }
-            route::install(Vec::new(), Vec::new());
-            crate::server::mitm::intent::install_rows(Vec::new());
-            crate::robot::hands::serial_install(&last_ip);
-        }
+    }
+    let TopoDoc {
+        ips,
+        content,
+        intent_table,
+    } = doc;
+    let nodes: Vec<route::IpNode> = ips.into_iter().map(node_from_valid).collect();
+    route::install(nodes, content);
+    crate::server::mitm::intent::install_rows(intent_table);
+    crate::robot::hands::serial_install(&last_ip);
+}
+
+fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
+    route::IpNode {
+        ip: spec.ip,
+        hosts: spec.hosts,
+        latency: AtomicU64::new(spec.latency.unwrap_or(0)),
+        ech: spec.ech,
     }
 }
 
 /// IpSpec → 运行时节点：只校验不修改，不合规返回具体原因。
 pub(crate) fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
     validate_node(&spec)?;
-    Ok(route::IpNode {
-        ip: spec.ip,
-        hosts: spec.hosts,
-        latency: AtomicU64::new(spec.latency.unwrap_or(0)),
-        ech: spec.ech,
-    })
+    Ok(node_from_valid(spec))
 }
 
 /// 测试专用：装种子路由表供不经过 routes.json 的用例。

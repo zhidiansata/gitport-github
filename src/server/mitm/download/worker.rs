@@ -384,12 +384,10 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         .await;
 }
 
-/// 一条时间轴的 ECT 读数：回归斜率、拟合度（仅诊断）、下完剩余字节的预计耗时。
+/// 一条时间轴的 ECT 读数：回归斜率、下完剩余字节的预计耗时。
 pub struct Ect {
     /// 回归斜率，字节/毫秒
     pub slope: f64,
-    /// 拟合度 R²，0 到 1；只作诊断不进公式（平点已惩罚冲完即停，再乘属二次惩罚）
-    pub fit: f64,
     /// 斜率折成下完剩余字节的毫秒数
     pub ms: f64,
 }
@@ -406,27 +404,23 @@ fn ect(points: &[(u64, u64)], span_len: u64, remain: u64, now_ms: u64) -> Option
     let all = std::iter::once((0.0, 0.0))
         .chain(points.iter().map(|&(t, b)| (t as f64, b as f64)))
         .chain(flat_end);
-    let (mut n, mut st, mut sb, mut stt, mut sbb, mut stb) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut n, mut st, mut sb, mut stt, mut stb) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for (t, b) in all {
         n += 1.0;
         st += t;
         sb += b;
         stt += t * t;
-        sbb += b * b;
         stb += t * b;
     }
     let var_t = stt - st * st / n;
-    let var_b = sbb - sb * sb / n;
     let cov = stb - st * sb / n;
-    if var_t <= 0.0 || var_b <= 0.0 {
+    if var_t <= 0.0 {
         return None;
     }
     let slope = cov / var_t;
-    let fit = cov * cov / (var_t * var_b);
     let rate = slope;
     (rate > 0.0).then(|| Ect {
         slope,
-        fit,
         ms: remain as f64 / rate,
     })
 }

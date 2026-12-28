@@ -56,7 +56,7 @@ fn invalid_route_row_rejects_whole_table() {
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
     serial_load(&dir, Vec::new(), Some(log));
 
-    assert!(target_ips("github.com").is_empty(), "整表拒绝后应空表直连");
+    assert!(target_ips("github.com").is_empty(), "坏 ips 段应空表");
     {
         let got = seen.lock().unwrap();
         assert!(
@@ -67,7 +67,11 @@ fn invalid_route_row_rejects_whole_table() {
     assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), bad);
     assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
     save_routes_now();
-    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), bad, "测速落盘必须拒绝写");
+    assert_ne!(
+        std::fs::read_to_string(dir.join("routes.json")).unwrap(),
+        bad,
+        "主动保存应覆盖为内存表"
+    );
 
     // 清场：装回种子并把禁止写标志复位，避免影响并行用例。
     write_seed_routes(&dir);
@@ -159,9 +163,12 @@ fn invalid_routes_start_empty_and_leave_file_untouched() {
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     serial_load(&dir, Vec::new(), None);
-    assert!(target_ips("github.com").is_empty(), "缺文件应空表直连");
+    assert!(target_ips("github.com").is_empty(), "缺文件应空表");
     save_routes_now();
-    assert!(!dir.join("routes.json").exists(), "缺文件启动后测速不得凭空写表");
+    assert!(
+        dir.join("routes.json").exists(),
+        "主动保存应写出文件"
+    );
 
     std::fs::write(dir.join("routes.json"), "{ 这不是 JSON").unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -202,14 +209,20 @@ fn intent_table_lives_in_routes_json() {
         "cache": []
       }
     }"#;
-    let err = parse_routes(raw).expect_err("非法分诊表应拒绝");
-    assert!(err.contains("去向名"), "实际: {err}");
+    let parsed = parse_routes(raw);
+    assert!(
+        parsed.errors.iter().any(|e| e.contains("去向名")),
+        "非法分诊表应记错误: {:?}",
+        parsed.errors
+    );
 
     // 回写：装载种子表后写盘，intentTable 段应带出、且再解析回同样四行。
     crate::robot::route_store::install_seed_routes();
     let out = encode_routes();
     assert!(out.contains("\"intentTable\""), "回写应带 intentTable 段: {out}");
-    let re = parse_routes(&out).expect("回写表应可解析");
+    let parsed = parse_routes(&out);
+    assert!(parsed.errors.is_empty(), "回写表应可解析: {:?}", parsed.errors);
+    let re = parsed.doc;
     assert_eq!(re.intent_table, seed.intent_table, "回写往返分诊表应一致");
 }
 
@@ -257,7 +270,9 @@ fn encode_routes_roundtrip() {
         b.contains("\"hosts\": [\"github.com\"]"),
         "节点 hosts 数组必须单行: {b}"
     );
-    let doc = parse_routes(&b).expect("编码结果应可解析");
+    let parsed = parse_routes(&b);
+    assert!(parsed.errors.is_empty(), "编码结果应可解析: {:?}", parsed.errors);
+    let doc = parsed.doc;
     assert_eq!(
         doc.ips
             .iter()
@@ -309,18 +324,22 @@ fn encode_routes_roundtrip() {
 }
 
 #[test]
-fn legacy_routes_array_rejected_strictly() {
-    // 旧数组格式 routes 不再照读：整表拒绝、原文件不动。
+fn legacy_routes_array_ignored_but_ips_still_loaded() {
+    // 旧数组格式 routes 段不再接受：该段按空处理，ips 段照常装载；启动不改文件。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
     serial_load(&dir, Vec::new(), None);
-    assert!(target_ips("github.com").is_empty(), "旧数组格式应整表拒绝");
+    assert_eq!(
+        target_ips("github.com"),
+        vec!["9.9.9.9".to_string()],
+        "坏 routes 段不应连坐 ips 段"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.join("routes.json")).unwrap(),
         raw,
-        "原文件一个字节不动"
+        "启动读取不改文件"
     );
     assert!(!dir.join("routes.json.bak").exists());
     write_seed_routes(&dir);

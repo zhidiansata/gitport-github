@@ -360,7 +360,6 @@ async fn first_byte_timeout_closes_both_directions() {
             &mut relay_a,
             &mut relay_b,
             Some(std::time::Duration::from_millis(120)),
-            false,
             CancellationToken::new(),
         ),
     )
@@ -385,96 +384,4 @@ fn chunked_request_body_is_refused() {
         b"Content-Length: 5\r\nConnection: close\r\n"
     ));
     assert!(!headers_have_chunked(b""));
-}
-
-/// 分片门槛：TLS 握手(0x16)且够长才拆，SSH/HTTP/过短流不拆；拆分形态 2~3 段无缝覆盖。
-#[test]
-fn hello_split_ranges_gate() {
-    let tls_long: Vec<u8> = std::iter::once(0x16u8)
-        .chain(std::iter::repeat_n(0u8, 300))
-        .collect();
-    let ranges = hello_split_ranges(&tls_long).expect("TLS 握手应拆");
-    assert!(
-        ranges.len() == 2 || ranges.len() == 3,
-        "段数应在 2~3: {ranges:?}"
-    );
-    assert_eq!(ranges.first().unwrap().start, 0);
-    assert!(!ranges.first().unwrap().is_empty());
-    assert!(ranges.first().unwrap().len() <= config::HELLO_SPLIT_FIRST_MAX);
-    let mut cursor = 0usize;
-    for r in &ranges {
-        assert_eq!(r.start, cursor, "切点应无缝衔接: {ranges:?}");
-        cursor = r.end;
-    }
-    assert_eq!(cursor, tls_long.len(), "应覆盖整个首段: {ranges:?}");
-
-    let tls_short = vec![0x16u8, 0x03, 0x01];
-    assert!(hello_split_ranges(&tls_short).is_none(), "过短流不拆");
-
-    let ssh: Vec<u8> = b"SSH-2.0-OpenSSH".to_vec();
-    assert!(hello_split_ranges(&ssh).is_none(), "非 TLS 流不拆");
-
-    assert!(hello_split_ranges(&[]).is_none(), "空流不拆");
-}
-
-/// 随机化：同一载荷多次拆分，首刀位置须有变化。
-#[test]
-fn hello_split_randomizes_cuts() {
-    let tls_long: Vec<u8> = std::iter::once(0x16u8)
-        .chain(std::iter::repeat_n(0u8, 600))
-        .collect();
-    let mut firsts = std::collections::HashSet::new();
-    let mut seg_counts = std::collections::HashSet::new();
-    for _ in 0..40 {
-        let ranges = hello_split_ranges(&tls_long).expect("应拆");
-        firsts.insert(ranges[0].len());
-        seg_counts.insert(ranges.len());
-    }
-    assert!(
-        firsts.len() >= 3,
-        "40 次拆分首刀位置应多变(随机化失效?): {firsts:?}"
-    );
-    assert!(seg_counts.len() >= 2, "段数应在 2~3 间变化: {seg_counts:?}");
-}
-
-/// 首包分片不丢字节：TLS 握手载荷经分片转发后必须完整到达对端。
-#[tokio::test]
-async fn tunnel_hello_split_relays_all_bytes() {
-    let (mut client, mut relay_in) = tokio::io::duplex(4096);
-    let (mut relay_out, mut upstream) = tokio::io::duplex(4096);
-    let payload: Vec<u8> = std::iter::once(0x16u8)
-        .chain((0u8..=255).cycle().take(400))
-        .collect();
-
-    let writer = {
-        let payload = payload.clone();
-        tokio::spawn(async move {
-            client.write_all(&payload).await.unwrap();
-            drop(client); // EOF：让拷贝循环收尾
-        })
-    };
-    let copier = tokio::spawn(async move {
-        copy_with_first_byte_timeout(
-            &mut relay_in,
-            &mut relay_out,
-            None,
-            true,
-            CancellationToken::new(),
-        )
-        .await
-    });
-
-    writer.await.unwrap();
-    let sent = copier.await.unwrap();
-    assert_eq!(sent, payload.len() as u64, "转发字节数应与载荷一致");
-
-    let mut received = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        upstream.read_to_end(&mut received),
-    )
-    .await
-    .expect("读超时：分片转发未收尾")
-    .unwrap();
-    assert_eq!(received, payload, "分片不得丢改字节");
 }

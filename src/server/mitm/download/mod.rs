@@ -242,11 +242,10 @@ async fn run_inner(
                     .iter()
                     .map(|(i, e)| {
                         format!(
-                            "{} {:.1}s (斜率 {:.0}KB/s 拟合度 {:.2})",
+                            "{} {:.1}s (斜率 {:.0}KB/s)",
                             sources[*i].label,
                             e.ms / 1000.0,
-                            e.slope,
-                            e.fit
+                            e.slope
                         )
                     })
                     .collect();

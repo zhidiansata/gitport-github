@@ -195,7 +195,6 @@ impl ProxyServer {
             Some(std::time::Duration::from_secs(
                 config::TUNNEL_FIRST_BYTE_TIMEOUT_SECS,
             )),
-            true,
             cancel,
         )
         .await;
@@ -288,7 +287,7 @@ impl ProxyServer {
             head_sent = upstream.write_all(body_prefix).await.is_ok();
         }
         let recv = if head_sent {
-            bidir_copy(&mut client, &mut upstream, None, false, cancel)
+            bidir_copy(&mut client, &mut upstream, None, cancel)
                 .await
                 .1
         } else {
@@ -425,7 +424,6 @@ async fn bidir_copy<A, B>(
     a: &mut A,
     b: &mut B,
     first_byte: Option<std::time::Duration>,
-    split_hello: bool,
     cancel: CancellationToken,
 ) -> (u64, u64)
 where
@@ -438,8 +436,8 @@ where
     let gate = CancellationToken::new();
     let pair = async {
         tokio::join!(
-            copy_with_first_byte_timeout(&mut ar, &mut bw, None, split_hello, gate.clone()),
-            copy_with_first_byte_timeout(&mut br, &mut aw, first_byte, false, gate.clone()),
+            copy_with_first_byte_timeout(&mut ar, &mut bw, None, gate.clone()),
+            copy_with_first_byte_timeout(&mut br, &mut aw, first_byte, gate.clone()),
         )
     };
     let flow = async {
@@ -470,47 +468,11 @@ where
     }
 }
 
-/// 轻量随机（RandomState 技巧，无 rand 依赖）：每次值不同。
-fn fresh_rand() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish()
-}
-
-fn split_delay() -> std::time::Duration {
-    let span = config::HELLO_SPLIT_DELAY_MAX_MS - config::HELLO_SPLIT_DELAY_MIN_MS + 1;
-    std::time::Duration::from_millis(config::HELLO_SPLIT_DELAY_MIN_MS + (fresh_rand() % span))
-}
-
-/// TLS 握手首段分片：2~3 段、切点随机；仅首字节为 0x16 才拆（非 TLS 流不碰）。
-fn hello_split_ranges(first_read: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
-    if first_read.len() < 32 || first_read[0] != 0x16 {
-        return None;
-    }
-    let n = first_read.len();
-    let r = fresh_rand();
-    let c1 = 1 + (r % config::HELLO_SPLIT_FIRST_MAX as u64) as usize;
-    // 约 2/3 概率三段，二刀落在 n 的 1/3~2/3。
-    let three = !(r >> 8).is_multiple_of(3);
-    if !three {
-        return Some(vec![0..c1, c1..n]);
-    }
-    let lo = (n / 3).max(c1 + 8);
-    let hi = (n * 2 / 3).min(n - 8);
-    if hi <= lo {
-        return Some(vec![0..c1, c1..n]);
-    }
-    let c2 = lo + ((r >> 16) % ((hi - lo) as u64)) as usize;
-    Some(vec![0..c1, c1..c2, c2..n])
-}
-
 /// 转发一路：可选首字节看门狗（超时判死），其后普通泵，收尾 shutdown 让对端见 EOF。
 async fn copy_with_first_byte_timeout<R, W>(
     r: &mut R,
     w: &mut W,
     first_byte: Option<std::time::Duration>,
-    split_tls_hello: bool,
     gate: CancellationToken,
 ) -> u64
 where
@@ -519,7 +481,6 @@ where
 {
     let mut buf = vec![0u8; 32 * 1024];
     let mut total = 0u64;
-    let mut first = true;
     if let Some(dur) = first_byte {
         let read = tokio::select! {
             v = tokio::time::timeout(dur, r.read(&mut buf)) => v,
@@ -534,7 +495,6 @@ where
                     return total;
                 }
                 total += n as u64;
-                first = false;
             }
             _ => {
                 // 黑洞判死：两路一起收，不留僵尸。
@@ -553,32 +513,6 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        // 只对第一条流判定。
-        let ranges = if first && split_tls_hello {
-            hello_split_ranges(&buf[..n])
-        } else {
-            None
-        };
-        first = false;
-        if let Some(ranges) = ranges {
-            let mut ok = true;
-            let mut added = 0u64;
-            for (idx, seg) in ranges.iter().enumerate() {
-                if idx > 0 {
-                    tokio::time::sleep(split_delay()).await;
-                }
-                if w.write_all(&buf[seg.clone()]).await.is_err() {
-                    ok = false;
-                    break;
-                }
-                added += seg.len() as u64;
-            }
-            total += added;
-            if !ok {
-                break;
-            }
-            continue;
-        }
         if w.write_all(&buf[..n]).await.is_err() {
             break;
         }

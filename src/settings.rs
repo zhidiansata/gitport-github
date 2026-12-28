@@ -2,7 +2,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
@@ -108,8 +107,6 @@ fn default_worker_mirrors() -> Vec<WorkerMirror> {
 /// 进程内设置真源，单锁整包；持 state() 守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
 static SETTINGS: OnceLock<Mutex<SettingsFile>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
-/// 启动读 settings.json 失败即置位：本会话设置层拒绝写入，宁可不保存也不拿缺省值覆盖用户文件。
-static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
     // load 前的兜底初值：镜像表铺内置默认。
@@ -642,59 +639,104 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 按字段名校验并取值：错误信息带字段名与原始 serde 原因。
-fn settings_field<T: serde::de::DeserializeOwned>(
-    obj: &serde_json::Map<String, serde_json::Value>,
+struct SettingsParse {
+    settings: SettingsFile,
+    errors: Vec<String>,
+}
+
+fn put_field<T: serde::de::DeserializeOwned>(
+    slot: &mut T,
     name: &str,
-) -> Result<Option<T>, String> {
-    match obj.get(name) {
-        None => Ok(None),
-        Some(v) => serde_json::from_value::<T>(v.clone())
-            .map(Some)
-            .map_err(|e| format!("字段 {name} 不合法: {e}")),
+    value: serde_json::Value,
+    errors: &mut Vec<String>,
+) {
+    match serde_json::from_value::<T>(value) {
+        Ok(v) => *slot = v,
+        Err(e) => errors.push(format!("字段 {name} 不合法: {e}")),
     }
 }
 
-/// 严格解析 settings.json：逐字段按 schema 校验类型、镜像地址逐条校验；不自动清洗。
-fn parse_settings(raw: &str) -> Result<SettingsFile, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
+/// 解析 settings.json：按字段字典匹配，坏字段只回退该字段默认值，其余字段照常生效。
+fn parse_settings(raw: &str) -> SettingsParse {
+    let root: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return SettingsParse {
+                settings: default_settings(),
+                errors: vec![format!("不是合法 JSON: {e}")],
+            };
+        }
+    };
+    let obj = match root {
+        serde_json::Value::Object(m) => m,
+        _ => {
+            return SettingsParse {
+                settings: default_settings(),
+                errors: vec!["根必须是 JSON 对象".to_string()],
+            };
+        }
+    };
     let mut v = SettingsFile {
         download_open_page: true,
         ..SettingsFile::default()
     };
-    macro_rules! take {
-        ($field:ident, $name:literal, $ty:ty) => {
-            if let Some(x) = settings_field::<$ty>(obj, $name)? {
-                v.$field = x;
-            }
-        };
-    }
-    take!(close_to_tray, "closeToTray", bool);
-    take!(mitm, "mitm", bool);
-    take!(win_rect, "winRect", [i32; 4]);
-    take!(github_pac, "githubPAC", bool);
-    take!(download_path, "downloadPath", String);
-    take!(download_done_hide_window, "downloadDoneHideWindow", bool);
-    take!(download_open_page, "downloadOpenPage", bool);
-    take!(proxy_backup, "proxyBackup", String);
-    take!(git_proxy_backup, "gitProxyBackup", String);
-    take!(last_pac, "lastPac", String);
-    take!(last_ip, "lastIp", LastIpTable);
-    take!(worker_mirrors, "workerMirrors", Vec<WorkerMirror>);
-    take!(encoding_table, "encodingTable", HashMap<String, String>);
-    for (i, m) in v.worker_mirrors.iter().enumerate() {
-        if !valid_mirror_url(&m.url) {
-            return Err(format!(
-                "字段 workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
-                m.url
-            ));
+    let mut errors = Vec::new();
+    for (key, value) in obj {
+        match key.as_str() {
+            "closeToTray" => put_field(&mut v.close_to_tray, "closeToTray", value, &mut errors),
+            "mitm" => put_field(&mut v.mitm, "mitm", value, &mut errors),
+            "winRect" => put_field(&mut v.win_rect, "winRect", value, &mut errors),
+            "githubPAC" => put_field(&mut v.github_pac, "githubPAC", value, &mut errors),
+            "downloadPath" => put_field(&mut v.download_path, "downloadPath", value, &mut errors),
+            "downloadDoneHideWindow" => put_field(
+                &mut v.download_done_hide_window,
+                "downloadDoneHideWindow",
+                value,
+                &mut errors,
+            ),
+            "downloadOpenPage" => put_field(
+                &mut v.download_open_page,
+                "downloadOpenPage",
+                value,
+                &mut errors,
+            ),
+            "proxyBackup" => put_field(&mut v.proxy_backup, "proxyBackup", value, &mut errors),
+            "gitProxyBackup" => put_field(
+                &mut v.git_proxy_backup,
+                "gitProxyBackup",
+                value,
+                &mut errors,
+            ),
+            "lastPac" => put_field(&mut v.last_pac, "lastPac", value, &mut errors),
+            "lastIp" => put_field(&mut v.last_ip, "lastIp", value, &mut errors),
+            "workerMirrors" => match serde_json::from_value::<Vec<WorkerMirror>>(value) {
+                Ok(list) => {
+                    let mut ok = true;
+                    for (i, m) in list.iter().enumerate() {
+                        if !valid_mirror_url(&m.url) {
+                            errors.push(format!(
+                                "字段 workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
+                                m.url
+                            ));
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        v.worker_mirrors = list;
+                    }
+                }
+                Err(e) => errors.push(format!("字段 workerMirrors 不合法: {e}")),
+            },
+            "encodingTable" => put_field(
+                &mut v.encoding_table,
+                "encodingTable",
+                value,
+                &mut errors,
+            ),
+            _ => {}
         }
     }
-    Ok(v)
+    SettingsParse { settings: v, errors }
 }
 
 /// 本次设置未成功装载时使用的默认值（与全新安装一致：内置镜像表、自动打开下载页开）。
@@ -709,50 +751,47 @@ fn default_settings() -> SettingsFile {
 pub fn load() {
     let path = settings_path();
     match std::fs::read_to_string(&path) {
-        Ok(raw) => match parse_settings(&raw) {
-            Ok(v) => {
-                apply(v);
-                heal_stale_proxy();
-                // git 残留自愈：启动时清掉故障退出的代理/CA 键。
-                if !github_pac() {
-                    remove_git_proxy();
-                }
-            }
-            Err(e) => {
-                LOAD_FAILED.store(true, Ordering::Relaxed);
-                apply(default_settings());
+        Ok(raw) => {
+            let parsed = parse_settings(&raw);
+            apply(parsed.settings);
+            if !parsed.errors.is_empty() {
                 crate::logger::crash(&format!(
-                    "[设置] settings.json 解析失败({e}), 本次以默认设置运行，不写盘、不动系统代理/git，修正后重启"
+                    "[设置] settings.json 部分内容有误，已按可用字段运行：{}",
+                    parsed.errors.join("; ")
                 ));
             }
-        },
+        }
         // 全新安装首启落全键位空模板。
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             save_logged();
-            heal_stale_proxy();
-            if !github_pac() {
-                remove_git_proxy();
-            }
         }
         Err(e) => {
-            LOAD_FAILED.store(true, Ordering::Relaxed);
             apply(default_settings());
             crate::logger::crash(&format!(
-                "[设置] settings.json 读取失败({e}), 本次以默认设置运行，不写盘、不动系统代理/git，修正后重启"
+                "[设置] settings.json 读取失败({e}), 本次以默认设置运行"
             ));
         }
+    }
+    heal_stale_proxy();
+    // git 残留自愈：启动时清掉故障退出的代理/CA 键。
+    if !github_pac() {
+        remove_git_proxy();
     }
 }
 
 /// 测试诊断用小解析器。
 #[cfg(test)]
 fn parse(raw: &str) -> SettingsFile {
-    parse_settings(raw).expect("测试配置应为合法 JSON")
+    let parsed = parse_settings(raw);
+    assert!(parsed.errors.is_empty(), "测试配置应全部合法: {:?}", parsed.errors);
+    parsed.settings
 }
 
 #[cfg(test)]
 fn parse_err(raw: &str) -> String {
-    parse_settings(raw).err().expect("测试配置应解析失败")
+    let parsed = parse_settings(raw);
+    assert!(!parsed.errors.is_empty(), "测试配置应解析出错误");
+    parsed.errors.join("; ")
 }
 
 fn apply(v: SettingsFile) {
@@ -776,9 +815,6 @@ fn save() -> Result<(), String> {
 
 /// 调用方已持 SAVE_LOCK 时用此函数，锁不可重入。
 fn save_locked() -> Result<(), String> {
-    if LOAD_FAILED.load(Ordering::Relaxed) {
-        return Err("settings.json 本次未成功装载，拒绝覆盖写".into());
-    }
     let json = serde_json::to_string_pretty(&*state()).map_err(|e| e.to_string())?;
     let p = settings_path();
     crate::fsx::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
@@ -825,7 +861,7 @@ const GIT_PROXY_KEYS: &[&str] = &["http.proxy", "https.proxy"];
 /// 备份两段的分隔符。
 const GIT_BACKUP_SEP: char = '\u{1}';
 
-// git 全局配置直接编辑 ~/.gitconfig，避免 git.exe 子进程崩溃(0xc0000142)；只动白名单键，解析失败只读不动。
+// git 全局配置直接编辑 ~/.gitconfig，避免 git.exe 子进程崩溃(0xc0000142)；只按行识别 http 段下的白名单键，其余行按原始字节保留。
 
 /// git 全局配置路径：GIT_CONFIG_GLOBAL > HOME > USERPROFILE。
 fn git_config_path() -> Option<PathBuf> {
@@ -840,57 +876,6 @@ fn git_config_path() -> Option<PathBuf> {
         .or_else(|| std::env::var("USERPROFILE").ok())
         .filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".gitconfig"))
-}
-
-/// .gitconfig 的一行，raw 恒为原文，未编辑行字节级回写。
-enum GitLine {
-    /// 段头：section 小写，subsection 原样（git 大小写敏感）。
-    Section { section: String, sub: Option<String> },
-    /// 键值对：key 小写，value 已反转义，indent 沿用原行。
-    Pair { indent: String, key: String, value: String },
-    /// 注释/空行等。
-    Verbatim,
-}
-
-struct GitEntry {
-    line: GitLine,
-    raw: String,
-}
-
-/// 转义解码核心：sub=true 只认 \\ \"（同 git 段头子节）；terminator=Some 时遇未转义 c 即收束，None 解到流尾（裸值）。
-fn unescape_into(
-    it: &mut std::str::Chars<'_>,
-    sub: bool,
-    terminator: Option<char>,
-    ctx: &str,
-) -> Result<(String, bool), String> {
-    let mut out = String::new();
-    loop {
-        match it.next() {
-            None => return Ok((out, false)),
-            Some(c) if Some(c) == terminator => return Ok((out, true)),
-            Some('\\') => match it.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') if !sub => out.push('\n'),
-                Some('t') if !sub => out.push('\t'),
-                Some('b') if !sub => out.push('\u{8}'),
-                Some(other) => return Err(format!("非法转义 \\{other}{ctx}")),
-                None => return Err(format!("转义符后无字符{ctx}")),
-            },
-            Some(c) => out.push(c),
-        }
-    }
-}
-
-/// 引号段读取：读到未转义的 `"` 为止，内嵌转义就地解码（sub=true 为段头子节，只认 \\ \"）。
-fn read_quoted<'a>(s: &'a str, sub: bool, what: &str, body: &str) -> Result<(String, &'a str), String> {
-    let mut it = s.chars();
-    let (out, closed) = unescape_into(&mut it, sub, Some('"'), &format!("[{what}] {body:?}"))?;
-    if !closed {
-        return Err(format!("{what}未闭合 {body:?}"));
-    }
-    Ok((out, it.as_str()))
 }
 
 /// 值转义：对 \ " 换行 制表 退格转义，其余原样。
@@ -909,67 +894,125 @@ fn git_escape_value(v: &str) -> String {
     out
 }
 
-/// 解析一行：段头、key=value（裸值/引号值）、行内 #/; 注释（前为空白才算）；解析失败 → Err。
-fn git_parse_line(body: &str) -> Result<GitLine, String> {
-    let t = body.trim();
-    if t.starts_with('[') {
-        // 段头：section 到空白或 ]，可选 subsection，须以 ] 收尾。
-        let rest = &t[1..];
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == ']')
-            .ok_or_else(|| format!("段头无结束 {body:?}"))?;
-        let section = rest[..name_end].to_ascii_lowercase();
-        let after = rest[name_end..].trim_start();
-        if let Some(sub_rest) = after.strip_prefix('"') {
-            let (sub, tail) = read_quoted(sub_rest, true, "段头子节", body)?;
-            let tail = tail.trim_start();
-            let tail = tail
-                .strip_prefix(']')
-                .ok_or_else(|| format!("段头无结束 {body:?}"))?;
-            let tail = tail.trim();
-            if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-                return Err(format!("段头 ] 后有多余内容 {body:?}"));
-            }
-            return Ok(GitLine::Section { section, sub: Some(sub) });
+/// 值反转义；不认识的转义返回 None（该行按原样忽略）。
+fn git_unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
         }
-        if after.starts_with(']') {
-            return Ok(GitLine::Section { section, sub: None });
+        match it.next()? {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{8}'),
+            _ => return None,
         }
-        return Err(format!("段头格式 {body:?}"));
     }
-    // 键行：indent 保留；key 到空白/=/#/; 为止。
-    let indent: String = body.chars().take_while(|c| c.is_whitespace()).collect();
+    Some(out)
+}
+
+/// 只认 `[section]` 与 `[section "subsection"]` 两种段头；section 小写，subsection 原样。
+fn git_parse_section(line: &str) -> Option<(String, Option<String>)> {
+    let t = line.trim();
+    let rest = t.strip_prefix('[')?.trim_start();
+    let end = rest.find(|c: char| c.is_whitespace() || c == ']')?;
+    if end == 0 {
+        return None;
+    }
+    let section = rest[..end].to_ascii_lowercase();
+    let after = rest[end..].trim_start();
+    if let Some(q) = after.strip_prefix('"') {
+        let mut sub = String::new();
+        let mut chars = q.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next()? {
+                    '\\' => sub.push('\\'),
+                    '"' => sub.push('"'),
+                    _ => return None,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => sub.push(c),
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let tail = chars.as_str().trim_start();
+        let tail = tail.strip_prefix(']')?.trim();
+        if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
+            return None;
+        }
+        return Some((section, Some(sub)));
+    }
+    let tail = after.strip_prefix(']')?.trim();
+    if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
+        return None;
+    }
+    Some((section, None))
+}
+
+/// 解析键行，返回 (小写键名, 反转义值, 原缩进)；注释/空行/坏行返回 None。
+fn git_parse_pair(body: &str) -> Option<(String, String, String)> {
     let t = body.trim_start();
+    if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with('[') {
+        return None;
+    }
+    let indent: String = body.chars().take_while(|c| c.is_whitespace()).collect();
     let key_end = t
         .find(|c: char| c.is_whitespace() || c == '=' || c == '#' || c == ';')
         .unwrap_or(t.len());
     let key = t[..key_end].to_ascii_lowercase();
     if key.is_empty() {
-        return Err(format!("键行无名 {body:?}"));
+        return None;
     }
     let rest = t[key_end..].trim_start();
     let value = match rest.strip_prefix('=') {
         Some(v) => {
             let v = v.trim_start();
             if let Some(q) = v.strip_prefix('"') {
-                // 引号值：处理内部转义，引号后只许注释/空白。
-                let (out, tail) = read_quoted(q, false, "值", body)?;
-                let tail = tail.trim();
-                if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-                    return Err(format!("引号后有多余内容 {body:?}"));
-                }
-                out
-            } else {
-                // 裸值：#/; 前是空白才算注释，去尾空白后反转义。
-                let chars: Vec<char> = v.chars().collect();
-                let mut i = 0;
-                let mut prev_space = true;
-                let mut end = chars.len();
-                while i < chars.len() {
-                    let c = chars[i];
+                let mut escaped = false;
+                let mut end = None;
+                for (i, c) in q.char_indices() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
                     if c == '\\' {
-                        i += 2;
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                let end = end?;
+                let tail = q[end + 1..].trim();
+                if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
+                    return None;
+                }
+                git_unescape(&q[..end])?
+            } else {
+                let mut end = v.len();
+                let mut prev_space = true;
+                let mut escaped = false;
+                for (i, c) in v.char_indices() {
+                    if escaped {
+                        escaped = false;
                         prev_space = false;
+                        continue;
+                    }
+                    if c == '\\' {
+                        escaped = true;
                         continue;
                     }
                     if (c == '#' || c == ';') && prev_space {
@@ -977,31 +1020,47 @@ fn git_parse_line(body: &str) -> Result<GitLine, String> {
                         break;
                     }
                     prev_space = c.is_whitespace();
-                    i += 1;
                 }
-                let text: String = chars[..end.min(chars.len())].iter().collect();
-                unescape_into(&mut text.trim_end().chars(), false, None, "")?.0
+                git_unescape(v[..end].trim_end())?
             }
         }
-        None => String::new(), // 无等号布尔键读空值（proxy/sslCAInfo 不会如此）
+        None => String::new(),
     };
-    Ok(GitLine::Pair { indent, key, value })
+    Some((key, value, indent))
 }
 
-/// 解析 .gitconfig 全文。
-fn git_parse(content: &str) -> Result<Vec<GitEntry>, String> {
+/// 从字节扫描出所有键值（后出现覆盖前出现）；非 UTF-8 行忽略但不影响其他行。
+fn git_scan_pairs(raw: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for raw in content.split_inclusive('\n') {
-        let body = raw.strip_suffix('\n').unwrap_or(raw);
-        let body = body.strip_suffix('\r').unwrap_or(body);
-        let line = if body.trim().is_empty() {
-            GitLine::Verbatim
-        } else {
-            git_parse_line(body)?
+    let mut section: Option<(String, Option<String>)> = None;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        let mut body = line;
+        if body.last() == Some(&b'\n') {
+            body = &body[..body.len() - 1];
+        }
+        if body.last() == Some(&b'\r') {
+            body = &body[..body.len() - 1];
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            continue;
         };
-        out.push(GitEntry { line, raw: raw.to_string() });
+        if let Some(sec) = git_parse_section(text) {
+            section = Some(sec);
+            continue;
+        }
+        let Some((sec, sub)) = &section else {
+            continue;
+        };
+        let Some((key, value, _)) = git_parse_pair(text) else {
+            continue;
+        };
+        let name = match sub {
+            Some(s) => format!("{sec}.{s}.{key}"),
+            None => format!("{sec}.{key}"),
+        };
+        out.push((name, value));
     }
-    Ok(out)
+    out
 }
 
 /// 键名拆段：末点后为键名，首点前为段，中间为子节。
@@ -1024,89 +1083,121 @@ enum GitEdit {
     Unset,
 }
 
-/// 应用键编辑到行表：Set 替换最后出现（无则追加），Unset 删最后出现；同 git replace-last/unset-last。
-fn git_apply(
-    entries: &mut Vec<GitEntry>,
-    target: (String, Option<String>, String),
-    edit: GitEdit,
-) -> bool {
+/// 对字节内容应用键编辑：Set 替换最后一次出现（无则放进对应段或文件尾），Unset 删最后出现；其余行原样。
+fn git_edit_bytes(
+    raw: &[u8],
+    target: &(String, Option<String>, String),
+    edit: &GitEdit,
+) -> (Vec<u8>, bool) {
     let (tsec, tsub, tkey) = target;
-    let tsub = tsub.as_deref();
-    let mut cur: Option<(String, Option<String>)> = None;
-    let mut last_pair: Option<usize> = None;
+    let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+    let mut section: Option<(String, Option<String>)> = None;
+    let mut last_pair: Option<(usize, String, String)> = None; // 行号、值、缩进
     let mut last_section: Option<usize> = None;
-    for (i, e) in entries.iter().enumerate() {
-        match &e.line {
-            GitLine::Section { section, sub } => {
-                if *section == tsec && sub.as_deref() == tsub {
-                    last_section = Some(i);
-                }
-                cur = Some((section.clone(), sub.clone()));
+    let mut headers: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let mut body = *line;
+        if body.last() == Some(&b'\n') {
+            body = &body[..body.len() - 1];
+        }
+        if body.last() == Some(&b'\r') {
+            body = &body[..body.len() - 1];
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            continue;
+        };
+        if let Some((sec, sub)) = git_parse_section(text) {
+            if sec == *tsec && sub.as_deref() == tsub.as_deref() {
+                last_section = Some(i);
             }
-            GitLine::Pair { key, .. } => {
-                if *key == tkey
-                    && cur
-                        .as_ref()
-                        .map(|(s, b)| s == &tsec && b.as_deref() == tsub)
-                        .unwrap_or(false)
-                {
-                    last_pair = Some(i);
-                }
-            }
-            GitLine::Verbatim => {}
+            section = Some((sec, sub));
+            headers.push(i);
+            continue;
+        }
+        let Some((sec, sub)) = &section else {
+            continue;
+        };
+        if sec != tsec || sub.as_deref() != tsub.as_deref() {
+            continue;
+        }
+        let Some((key, value, indent)) = git_parse_pair(text) else {
+            continue;
+        };
+        if key == *tkey {
+            last_pair = Some((i, value, indent));
         }
     }
     match edit {
         GitEdit::Set(v) => {
-            if let Some(i) = last_pair {
-                if let GitLine::Pair { indent, key, value } = &mut entries[i].line {
-                    if *value == v {
-                        return false;
+            if let Some((i, value, indent)) = last_pair {
+                if value == *v {
+                    return (raw.to_vec(), false);
+                }
+                let mut out = Vec::with_capacity(raw.len() + v.len() + 16);
+                for (j, line) in lines.iter().enumerate() {
+                    if j == i {
+                        out.extend_from_slice(indent.as_bytes());
+                        out.extend_from_slice(tkey.as_bytes());
+                        out.extend_from_slice(b" = ");
+                        out.extend_from_slice(git_escape_value(v).as_bytes());
+                        out.push(b'\n');
+                    } else {
+                        out.extend_from_slice(line);
                     }
-                    let raw_val = git_escape_value(&v);
-                    *value = v;
-                    entries[i].raw = format!("{indent}{key} = {raw_val}\n");
-                    return true;
                 }
+                return (out, true);
             }
-            let pair_raw = format!("\t{tkey} = {}\n", git_escape_value(&v));
-            let pair = GitEntry {
-                line: GitLine::Pair { indent: "\t".into(), key: tkey.clone(), value: v },
-                raw: pair_raw,
-            };
-            match last_section {
-                Some(si) => {
-                    // 插在该段最后（下一个段头之前）。
-                    let next_sec = entries
-                        .iter()
-                        .skip(si + 1)
-                        .position(|e| matches!(e.line, GitLine::Section { .. }))
-                        .map(|p| si + 1 + p)
-                        .unwrap_or(entries.len());
-                    entries.insert(next_sec, pair);
+            let pair_line = format!("\t{tkey} = {}\n", git_escape_value(v));
+            let mut out = Vec::with_capacity(raw.len() + pair_line.len() + 64);
+            if let Some(si) = last_section {
+                // 插在该段最后（下一个段头之前）。
+                let next_sec = headers
+                    .iter()
+                    .copied()
+                    .find(|&h| h > si)
+                    .unwrap_or(lines.len());
+                for (j, line) in lines.iter().enumerate() {
+                    if j == next_sec {
+                        if !out.is_empty() && !out.ends_with(b"\n") {
+                            out.push(b'\n');
+                        }
+                        out.extend_from_slice(pair_line.as_bytes());
+                    }
+                    out.extend_from_slice(line);
                 }
-                None => {
-                    let header = match tsub {
-                        Some(s) => format!("[{tsec} \"{}\"]\n", git_escape_value(s)),
-                        None => format!("[{tsec}]\n"),
-                    };
-                    let sec = GitEntry {
-                        line: GitLine::Section { section: tsec, sub: tsub.map(String::from) },
-                        raw: header,
-                    };
-                    entries.push(sec);
-                    entries.push(pair);
+                if next_sec == lines.len() {
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(pair_line.as_bytes());
                 }
+            } else {
+                out.extend_from_slice(raw);
+                if !out.is_empty() && !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                match tsub {
+                    Some(s) => out.extend_from_slice(
+                        format!("[{tsec} \"{}\"]\n", git_escape_value(s)).as_bytes(),
+                    ),
+                    None => out.extend_from_slice(format!("[{tsec}]\n").as_bytes()),
+                }
+                out.extend_from_slice(pair_line.as_bytes());
             }
-            true
+            (out, true)
         }
-        GitEdit::Unset => match last_pair {
-            Some(i) => {
-                entries.remove(i);
-                true
+        GitEdit::Unset => {
+            let Some((i, _, _)) = last_pair else {
+                return (raw.to_vec(), false);
+            };
+            let mut out = Vec::with_capacity(raw.len());
+            for (j, line) in lines.iter().enumerate() {
+                if j != i {
+                    out.extend_from_slice(line);
+                }
             }
-            None => false,
-        },
+            (out, true)
+        }
     }
 }
 
@@ -1115,99 +1206,21 @@ fn git_get(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(key).cloned().filter(|v| !v.is_empty())
 }
 
-/// 键值对组装：多值键取最后（同 git config --list/--get）。
-fn git_pairs(entries: &[GitEntry]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut cur: Option<(String, Option<String>)> = None;
-    for e in entries {
-        match &e.line {
-            GitLine::Section { section, sub } => cur = Some((section.clone(), sub.clone())),
-            GitLine::Pair { key, value, .. } => {
-                let name = match &cur {
-                    Some((s, Some(sub))) => format!("{s}.{sub}.{key}"),
-                    Some((s, None)) => format!("{s}.{key}"),
-                    None => key.clone(),
-                };
-                out.push((name, value.clone()));
-            }
-            GitLine::Verbatim => {}
-        }
-    }
-    out
-}
-
-/// 读全局键值 map，文件不存在=空。
+/// 读全局键值 map，文件不存在=空；非 UTF-8 行忽略但不影响其他行。
 fn git_map() -> Result<HashMap<String, String>, String> {
-    let entries = git_load_entries()?;
-    let mut m = HashMap::new();
-    for (k, v) in git_pairs(&entries) {
-        m.insert(k, v);
-    }
-    Ok(m)
-}
-
-/// git 配置条目：文件不存在=空，非 UTF-8/语法不认识=Err。
-fn git_load_entries() -> Result<Vec<GitEntry>, String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let s = String::from_utf8(bytes).map_err(|_| ".gitconfig 不是 UTF-8".to_string())?;
-            git_parse(&s)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("读 .gitconfig 失败({e})")),
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("读 .gitconfig 失败({e})")),
+    };
+    let mut m = HashMap::new();
+    for (k, v) in git_scan_pairs(&raw) {
+        m.insert(k, v);
     }
-}
-
-/// 按字节清理（git_map 失败时兜底）：只删值是我们写的整行，其余字节原样，解析不了的行原样保留。
-fn git_byte_scrub(path: &Path) -> Result<bool, String> {
-    let raw = std::fs::read(path).map_err(|e| format!("读 .gitconfig 失败({e})"))?;
-    let ours = git_proxy_url();
-    let ca_str = exe_dir().join("ca.crt").to_string_lossy().to_string();
-    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
-    let mut touched = false;
-    // 当前段：None=段外；键名拼法同 git_split_key（section 小写，subsection 原样）。
-    let mut section: Option<(String, Option<String>)> = None;
-
-    for line in raw.split_inclusive(|&b| b == b'\n') {
-        // lossy 仅用于识别，不用于重写字节；非 UTF-8/坏格式行一律原样保留。
-        let body = String::from_utf8_lossy(line);
-        let body = body.trim_end_matches(['\n', '\r']);
-        match git_parse_line(body) {
-            Ok(GitLine::Section { section: s, sub }) => {
-                section = Some((s, sub));
-                out.extend_from_slice(line);
-            }
-            Ok(GitLine::Pair { key, value, .. }) => {
-                let full = match &section {
-                    Some((s, Some(sub))) => format!("{s}.{sub}.{key}"),
-                    Some((s, None)) => format!("{s}.{key}"),
-                    None => String::new(),
-                };
-                let ours_line = (GIT_PROXY_KEYS.contains(&full.as_str()) && value == ours)
-                    || (GIT_CA_KEYS.contains(&full.as_str()) && value == ca_str);
-                if ours_line {
-                    touched = true;
-                } else {
-                    out.extend_from_slice(line);
-                }
-            }
-            _ => out.extend_from_slice(line),
-        }
-    }
-    if touched {
-        crate::fsx::write_atomic(path, &out).map_err(|e| format!("写 .gitconfig 失败({e})"))?;
-    }
-    Ok(touched)
-}
-
-/// 行表回写：原样拼回 + 原子落盘。
-fn git_save_entries(path: &Path, entries: &[GitEntry]) -> Result<(), String> {
-    let out: String = entries.iter().map(|e| e.raw.as_str()).collect();
-    crate::fsx::write_atomic(path, out.as_bytes())
-        .map_err(|e| format!("写 .gitconfig 失败({e})"))
+    Ok(m)
 }
 
 /// 写/删一个全局键（替换最后一次出现），改动才落盘；删键不存在不建文件。
@@ -1215,11 +1228,16 @@ fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
     };
-    let target =
-        git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
-    let mut entries = git_load_entries()?;
-    if git_apply(&mut entries, target, edit) {
-        git_save_entries(&path, &entries)?;
+    let target = git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("读 .gitconfig 失败({e})")),
+    };
+    let (out, changed) = git_edit_bytes(&raw, &target, &edit);
+    if changed {
+        crate::fsx::write_atomic(&path, &out)
+            .map_err(|e| format!("写 .gitconfig 失败({e})"))?;
     }
     Ok(())
 }
@@ -1292,17 +1310,7 @@ fn ensure_git_proxy() -> String {
 fn remove_git_proxy() -> String {
     let map = match git_map() {
         Ok(m) => m,
-        Err(_) => {
-            // 整份非 UTF-8（如 GBK）时按字节清残留。
-            return match git_config_path() {
-                Some(path) => match git_byte_scrub(&path) {
-                    Ok(true) => "git 配置非标准编码, 已按字节清掉代理残留".to_string(),
-                    Ok(false) => "git 配置非标准编码, 未发现我们的残留".to_string(),
-                    Err(e) => format!("git 配置非标准编码, 字节清理失败: {e}"),
-                },
-                None => "git 不可用, 跳过清理".to_string(),
-            };
-        }
+        Err(_) => return "git 不可用, 跳过清理".to_string(),
     };
     let ours = git_proxy_url();
     let backups: Vec<String> = state()

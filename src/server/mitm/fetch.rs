@@ -47,12 +47,12 @@ pub(in crate::server::mitm) async fn deliver(
     .await;
     match pulled {
         Ok((st, hdrs, body)) => Ok((
-            super::store::response_from_strings(st, &hdrs, body),
+            super::cache::response_from_strings(st, &hdrs, body),
             "shard",
         )),
         Err(e) => {
             (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
-            Err(super::super::plain_502())
+            Err(super::plain_502())
         }
     }
 }
@@ -122,7 +122,7 @@ async fn pull_whole_on(
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
-    let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
+    let hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
@@ -299,7 +299,7 @@ async fn fetch_bytes(
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
-    let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
+    let hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
@@ -325,7 +325,7 @@ pub(in crate::server::mitm) async fn collect_stall_bounded(
 
 /// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
-    let mut out = super::super::snapshot_headers(map, &["content-range", "content-length"]);
+    let mut out = super::snapshot_headers(map, &["content-range", "content-length"]);
     out.push(vec!["content-length".to_string(), body_len.to_string()]);
     out
 }
@@ -470,9 +470,9 @@ fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Ve
 }
 
 #[cfg(test)]
-#[path = "../../../tests/server/mitm/cache/shard_fetch_tests.rs"]
+#[path = "../../tests/server/mitm/cache/shard_fetch_tests.rs"]
 mod shard_fetch_tests;
 
 #[cfg(test)]
-#[path = "../../../tests/server/mitm/cache/merge_tests.rs"]
+#[path = "../../tests/server/mitm/cache/merge_tests.rs"]
 mod assemble_tests;

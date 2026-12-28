@@ -44,11 +44,6 @@ pub const PROXY_MAX_CONNS: usize = 256;
 /// 响应头后 30s 无数据判黑洞。
 pub const BLACKHOLE_FIRST_BYTE_MS: u64 = 30_000;
 
-/// 隧道首包分片：0x16 开头的 ClientHello 拆 2~3 段随机发出，首段 1..=FIRST_MAX 字节（覆盖 TLS 记录头 5B），非 TLS 流不碰。
-pub const HELLO_SPLIT_FIRST_MAX: usize = 16;
-/// 段间隔随机范围（毫秒），每段间隔独立抽取。
-pub const HELLO_SPLIT_DELAY_MIN_MS: u64 = 20;
-pub const HELLO_SPLIT_DELAY_MAX_MS: u64 = 70;
 /// 真实流量拨号总并发闸：防开页面并发打爆自己。
 pub const DIAL_GATE_SIZE: usize = 48;
 pub const LOG_BUFFER_SIZE: usize = 2000;

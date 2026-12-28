@@ -1,4 +1,4 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
+//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::get）。
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
@@ -25,9 +25,12 @@ pub(super) struct Ctx<'a> {
     pub replay: &'a Option<Bytes>,
 }
 
-/// 盖库存承接标记：查表命中缓存键的响应，出口据此写 no-store（浏览器缓存让位库存）。
-fn backed(resp: &mut axum::response::Response<BoxBody>) {
-    resp.extensions_mut().insert(super::InventoryBacked);
+/// 总机直接把浏览器侧的 no-store 写到位：缓存分诊命中的响应让浏览器每次回代理取，代理自身不读响应 no-store。
+pub(super) fn set_browser_no_store(resp: &mut axum::response::Response<BoxBody>) {
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
 }
 
 /// 全路由分诊：查一次静态表即定去向，命中哪支由哪支负责到底；缓存/分片各要求过对应门，任一不满足落直连。
@@ -69,25 +72,25 @@ pub(super) async fn dispatch(
         }
         // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => {
-            match cache::take::get(ctx).await {
+            match cache::get(ctx).await {
                 Some(Ok((mut resp, route))) => {
-                    backed(&mut resp);
+                    set_browser_no_store(&mut resp);
                     Ok((resp, route))
                 }
                 Some(Err(bail)) => Err(bail),
-                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走；查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
+                // 缓存未命中：借直连腿自取（cache::get 无随请求行时），直连腿不重复走；响应直接写浏览器侧 no-store。
                 None => {
                     let resp = direct_full(ctx).await;
                     resp.map(|mut r| {
-                        backed(&mut r);
+                        set_browser_no_store(&mut r);
                         (r, "direct")
                     })
                 }
             }
         }
-        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
+        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘；不写 no-store，浏览器按上游策略缓存。
         Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => {
-            cache::fetch::deliver(log, req, host, path).await
+            super::fetch::deliver(log, req, host, path).await
         }
         // 表未命中或门未过：总机直连（get_direct + 风控页重试 + 兜底页）。
         _ => {

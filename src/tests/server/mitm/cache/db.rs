@@ -3,9 +3,24 @@
 use super::*;
 use super::super::store;
 use super::super::tmpdir;
+use super::super::{mark_touch, Cached};
 use super::test_support::*;
+use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
+
+fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
+    let row = get(url)?;
+    let ts = test_accessed_at(url).unwrap_or(0);
+    Some((
+        Cached {
+            status: 200,
+            hdrs: row.headers,
+            body: Bytes::from(row.body),
+        },
+        ts,
+    ))
+}
 
 fn own(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     let guard = tmpdir::dir_guard();
@@ -36,18 +51,18 @@ fn persists_across_reinit() {
     assert!(!dir.join("cache_index.json").exists(), "不应再写 JSON 索引");
     shutdown();
     init_test(&dir);
-    let (hit, _) = store::take(url, true).expect("重开后应命中");
+    let (hit, _) = take(url, true).expect("重开后应命中");
     assert_eq!(hit.body, &b"p"[..]);
     cleanup(&dir);
 }
 
-/// 新库：WAL 模式 + auto_vacuum=INCREMENTAL（建表前设置生效）。
+/// 新库：WAL 模式，不再设置 INCREMENTAL auto_vacuum。
 #[test]
-fn schema_uses_wal_and_incremental_autovacuum() {
+fn schema_uses_wal_without_incremental_autovacuum() {
     let (dir, _g) = own("schema");
     let conn = rusqlite::Connection::open(dir.join("cache.db")).unwrap();
     let av: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
-    assert_eq!(av, 2, "auto_vacuum 应为 INCREMENTAL(2)");
+    assert_ne!(av, 2, "不应再启用 INCREMENTAL auto_vacuum");
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
     assert_eq!(mode.to_ascii_lowercase(), "wal", "日志模式应为 WAL");
     drop(conn);
@@ -98,7 +113,7 @@ fn corrupt_db_quarantines_db_wal_shm_and_rebuilds() {
     std::fs::write(dir.join("cache.db-shm"), b"junk-shm").unwrap();
 
     init_test(&dir);
-    assert!(store::take(url, true).is_none(), "损坏库重建后旧条目应为空");
+    assert!(take(url, true).is_none(), "损坏库重建后旧条目应为空");
     let bad: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -107,7 +122,7 @@ fn corrupt_db_quarantines_db_wal_shm_and_rebuilds() {
     assert!(!bad.is_empty(), "损坏的主库必须改名隔离（.bad-*）");
 
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"y");
-    let (hit, _) = store::take(url, true).expect("重建后应可正常入库命中");
+    let (hit, _) = take(url, true).expect("重建后应可正常入库命中");
     assert_eq!(hit.body, &b"y"[..]);
     cleanup(&dir);
 }
@@ -159,10 +174,10 @@ fn eviction_is_isolated_per_shelf() {
     }
     let v = "https://viewscreen.githubusercontent.com/static/a.js";
     let _ = store::put(v, "viewscreen.githubusercontent.com", 200, &js_hdrs(), &[b'v'; 1_000]);
-    assert!(store::take(&urls[0], true).is_none(), "githubassets 最旧应被淘汰");
-    assert!(store::take(&urls[1], true).is_some());
-    assert!(store::take(&urls[2], true).is_some());
-    assert!(store::take(v, true).is_some(), "viewscreen 独立容量域不受 githubassets 淘汰影响");
+    assert!(take(&urls[0], true).is_none(), "githubassets 最旧应被淘汰");
+    assert!(take(&urls[1], true).is_some());
+    assert!(take(&urls[2], true).is_some());
+    assert!(take(v, true).is_some(), "viewscreen 独立容量域不受 githubassets 淘汰影响");
     assert_eq!(test_shelf_stats("assets/viewscreen").0, 1);
     store::STORE_CAP_OVERRIDE.store(0, Ordering::Relaxed);
     cleanup(&dir);
@@ -175,7 +190,7 @@ fn corrupt_headers_row_self_heals() {
     let url = "https://github.githubassets.com/assets/h.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"h");
     test_exec("UPDATE blob SET headers = X'00FF';");
-    assert!(store::take(url, true).is_none(), "坏响应头按 miss");
+    assert!(take(url, true).is_none(), "坏响应头按 miss");
     assert_eq!(test_table_counts(), (0, 0), "坏条目两张表一起清");
     cleanup(&dir);
 }
@@ -188,7 +203,8 @@ fn idle_touch_flushes_after_quiet_period() {
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"i");
     let past = crate::util::now_ms().saturating_sub(3600 * 1000);
     test_set_accessed(url, past);
-    let _ = store::take(url, true).expect("应命中并记 TOUCH");
+    assert!(get(url).is_some(), "应命中");
+    mark_touch(url);
     std::thread::sleep(std::time::Duration::from_millis(700));
     let after = test_accessed_at(url).expect("meta 行应存在");
     assert!(
@@ -217,7 +233,7 @@ fn upsert_same_url_replaces_body_and_preserves_created_at() {
         test_accessed_at(url).unwrap() > old_accessed,
         "重拉应刷新 accessed_at"
     );
-    let (hit, _) = store::take(url, true).expect("覆盖后应命中");
+    let (hit, _) = take(url, true).expect("覆盖后应命中");
     assert_eq!(hit.body, &b"version-2"[..]);
     cleanup(&dir);
 }
@@ -230,7 +246,8 @@ fn shutdown_flushes_pending_touch_and_truncates_wal() {
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"s");
     let past = crate::util::now_ms().saturating_sub(3600 * 1000);
     test_set_accessed(url, past);
-    let _ = store::take(url, true).expect("命中并记入待刷 TOUCH");
+    assert!(get(url).is_some(), "命中");
+    mark_touch(url);
     // 不等去抖 500ms，直接正常退出：Shutdown 分支必须先 drain TOUCH 再截断 WAL。
     shutdown();
     let wal_len = std::fs::metadata(dir.join("cache.db-wal"))
@@ -241,7 +258,7 @@ fn shutdown_flushes_pending_touch_and_truncates_wal() {
     init_test(&dir);
     let after = test_accessed_at(url).expect("重开后 meta 行应存在");
     assert!(after > past, "退出前应已把待刷 TOUCH 落库: past={past} after={after}");
-    let (hit, _) = store::take(url, true).expect("重开后仍应命中");
+    let (hit, _) = take(url, true).expect("重开后仍应命中");
     assert_eq!(hit.body, &b"s"[..]);
     cleanup(&dir);
 }
@@ -290,7 +307,7 @@ fn legacy_artifacts_left_untouched_on_init() {
     // 旧产物与新库并存时，新缓存照常写入、读出。
     let url = "https://github.githubassets.com/assets/q.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"q");
-    let (hit, _) = store::take(url, true).expect("新旧并存时应命中新库");
+    let (hit, _) = take(url, true).expect("新旧并存时应命中新库");
     assert_eq!(hit.body, &b"q"[..]);
     cleanup(&dir);
 }

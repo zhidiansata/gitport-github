@@ -1,7 +1,7 @@
-//! 流子任务：在来源的常驻 h2 上发 Range、跟跳、206 校验、逐帧写盘、记时间轴。
+//! 流子任务：在来源的常驻 h2 上发 Range、206 校验、逐帧写盘、记时间轴。
 //! 请求头构造复用主程序现成配置。
 use super::coverage::Span;
-use super::worker::{MirrorConn, dial, host_of};
+use super::worker::{host_of, MirrorConn};
 use super::Shared;
 use crate::server::upstream::{h2_request_head, empty_body, BROWSER_UA};
 use crate::util::{lock, LogFn};
@@ -171,24 +171,8 @@ pub fn spawn_stream(
     *lock(&ctrl.task) = Some(handle);
 }
 
-/// 跟跳自建连接的生命周期：任务退出（正常/失败/取消）都关闭，基础来源通道不在此列。
-struct OwnedConn(Option<MirrorConn>);
-
-impl OwnedConn {
-    fn close(&mut self) {
-        if let Some(c) = self.0.take() {
-            c.close();
-        }
-    }
-}
-
-impl Drop for OwnedConn {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
 /// 一片一流：在常驻 h2 上开 Range 流，逐帧写盘；掐流/缩片由 ctrl 原子控制，不重派。
+/// 重定向已在 worker 探路阶段跟完，这里直接用传入连接的最终地址。
 async fn stream_task(
     conn: MirrorConn,
     sp: Span,
@@ -196,90 +180,72 @@ async fn stream_task(
     cov: &Shared,
     points: Option<&Mutex<Vec<(u64, u64)>>>,
     t0: Instant,
-    log: &LogFn,
+    _log: &LogFn,
 ) -> Result<(), String> {
     let mut written = {
         let g = lock(cov);
         g.have_from(sp.start, sp.end)
     };
-    let mut cur_conn = conn;
-    let mut redirected = OwnedConn(None);
-    let mut hops = 0;
+    let end = ctrl.cur_end.load(Ordering::Relaxed).min(sp.end);
+    if sp.start + written >= end {
+        return Ok(());
+    }
+    let (parts, mut recv) = open_range(
+        &conn,
+        &conn.url,
+        sp.start + written,
+        end - 1,
+        HEAD_BUDGET,
+        &ctrl.send,
+    )
+    .await?;
+    if !is_206(&parts) {
+        return Err(format!("期望 206 实得 {}", parts.status.as_u16()));
+    }
+    if has_content_encoding(&parts) {
+        return Err("206 区间响应带 Content-Encoding".to_string());
+    }
+    let (got_start, _, _) = crate::server::upstream::parse_content_range(content_range(&parts))
+        .ok_or_else(|| "206 缺 Content-Range".to_string())?;
+    if got_start != sp.start + written {
+        return Err(format!(
+            "206 起点不符: 得 {got_start}, 期望 {}",
+            sp.start + written
+        ));
+    }
     loop {
-        if hops >= 6 {
-            return Err("跟跳次数超限".to_string());
-        }
-        hops += 1;
-        let end = ctrl.cur_end.load(Ordering::Relaxed).min(sp.end);
-        if sp.start + written >= end {
+        if !ctrl.alive.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let (parts, mut recv) = open_range(
-            &cur_conn,
-            &cur_conn.url,
-            sp.start + written,
-            end - 1,
-            HEAD_BUDGET,
-            &ctrl.send,
-        )
-        .await?;
-        if is_redirect(&parts) {
-            let loc = location(&parts).ok_or_else(|| "跳转缺 Location".to_string())?;
-            let next = resolve_location(&cur_conn.url, loc);
-            redirected.close();
-            let next_conn = dial(next, log).await?;
-            cur_conn = next_conn.clone();
-            redirected.0 = Some(next_conn);
+        let end = ctrl.cur_end.load(Ordering::Relaxed).min(sp.end);
+        let have = sp.start + written;
+        if have >= end {
+            return Ok(());
+        }
+        let chunk = match tokio::time::timeout(FRAME_BUDGET, recv.data()).await {
+            Ok(Some(Ok(b))) => b,
+            Ok(Some(Err(e))) => return Err(format!("读流失败: {e}")),
+            Ok(None) => return Err("流提前结束".to_string()),
+            Err(_) => return Err(format!("静默超预算 {:?}", FRAME_BUDGET)),
+        };
+        if chunk.is_empty() {
             continue;
         }
-        if !is_206(&parts) {
-            return Err(format!("期望 206 实得 {}", parts.status.as_u16()));
-        }
-        if has_content_encoding(&parts) {
-            return Err("206 区间响应带 Content-Encoding".to_string());
-        }
-        let (got_start, _, _) = crate::server::upstream::parse_content_range(content_range(&parts))
-            .ok_or_else(|| "206 缺 Content-Range".to_string())?;
-        if got_start != sp.start + written {
-            return Err(format!(
-                "206 起点不符: 得 {got_start}, 期望 {}",
-                sp.start + written
-            ));
-        }
-        loop {
-            if !ctrl.alive.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let end = ctrl.cur_end.load(Ordering::Relaxed).min(sp.end);
-            let have = sp.start + written;
-            if have >= end {
-                return Ok(());
-            }
-            let chunk = match tokio::time::timeout(FRAME_BUDGET, recv.data()).await {
-                Ok(Some(Ok(b))) => b,
-                Ok(Some(Err(e))) => return Err(format!("读流失败: {e}")),
-                Ok(None) => return Err("流提前结束".to_string()),
-                Err(_) => return Err(format!("静默超预算 {:?}", FRAME_BUDGET)),
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            let _ = recv.flow_control().release_capacity(chunk.len());
-            let take = (end - have).min(chunk.len() as u64) as usize;
-            let newly = {
-                let mut g = lock(cov);
-                g.write_at(have, &chunk[..take])
-                    .map_err(|e| format!("写盘: {e}"))?
-            };
-            written += take as u64;
-            if let Some(p) = points {
-                let mut v = lock(p);
-                let ms = t0.elapsed().as_millis() as u64;
-                let total = v.last().map(|x| x.1).unwrap_or(0) + newly;
-                v.push((ms, total));
-                if v.len() > 256 {
-                    v.remove(0);
-                }
+        let _ = recv.flow_control().release_capacity(chunk.len());
+        let take = (end - have).min(chunk.len() as u64) as usize;
+        let newly = {
+            let mut g = lock(cov);
+            g.write_at(have, &chunk[..take])
+                .map_err(|e| format!("写盘: {e}"))?
+        };
+        written += take as u64;
+        if let Some(p) = points {
+            let mut v = lock(p);
+            let ms = t0.elapsed().as_millis() as u64;
+            let total = v.last().map(|x| x.1).unwrap_or(0) + newly;
+            v.push((ms, total));
+            if v.len() > 256 {
+                v.remove(0);
             }
         }
     }

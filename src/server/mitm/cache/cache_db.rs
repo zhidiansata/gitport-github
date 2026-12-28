@@ -4,9 +4,7 @@
 
 use crate::util::{lock, LogFn};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -17,8 +15,6 @@ const LOCK_FILE: &str = "cache.db.lock";
 
 /// 最后一次命中后安静多久（去抖）才批量刷 TOUCH；无命中时写线程阻塞，不周期唤醒。
 const TOUCH_FLUSH_MS: u64 = 500;
-/// 空闲页达到该数量才做一次增量回收（不是每次删除都做）。
-const VACUUM_FREELIST_THRESHOLD: i64 = 256;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS blob (
@@ -36,44 +32,18 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE INDEX IF NOT EXISTS idx_meta_shelf_acc ON meta(shelf, accessed_at);
 ";
 
-/// 读到的缓存行：响应头对 + 正文 + 当前 accessed_at（毫秒）。
+/// 读到的缓存行：响应头对 + 正文 + 入库时间（毫秒）。
 pub(crate) struct Row {
     pub headers: Vec<Vec<String>>,
     pub body: Vec<u8>,
-    pub accessed_at: u64,
+    pub created_at: u64,
 }
 
-/// 命中标记脏表：key = URL，value = 最近一次命中时刻（毫秒）。只由写线程批量落库；丢一批只影响淘汰顺序。
-static TOUCH: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-/// 最近一次命中时刻（毫秒）；0 = 当前没有待刷新的 TOUCH。只在持有 TOUCH 锁时与脏表一起更新。
-static LAST_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
-
-/// 先标记再查询：读路径在 SELECT 之前调用，保证已命中的资产在淘汰前已带最新访问时间。
-/// 每次命中只刷新内存与去抖时间点；脏表从空变非空时唤醒写线程，由它在“最后一次命中安静 500ms”后批量落库。
-pub(crate) fn mark_touch(url: &str, ts_ms: u64) {
-    let wake = {
-        let mut g = lock(&TOUCH);
-        let was_empty = g.is_empty();
-        let e = g.entry(url.to_string()).or_insert(0);
-        if ts_ms > *e {
-            *e = ts_ms;
-        }
-        let latest = *e;
-        LAST_TOUCH_MS.fetch_max(latest, Ordering::AcqRel);
-        was_empty
-    };
-    if wake {
-        if let Some(r) = lock(&RUNTIME).as_ref() {
-            let _ = r.tx.send(Cmd::TouchWake);
-        }
+/// 命中任务表从空变非空时唤醒写线程（任务表本体在 mod.rs）。
+pub(crate) fn wake_touch_writer() {
+    if let Some(r) = lock(&RUNTIME).as_ref() {
+        let _ = r.tx.send(Cmd::TouchWake);
     }
-}
-
-fn drain_touch() -> Vec<(String, u64)> {
-    let mut g = lock(&TOUCH);
-    let drained: Vec<(String, u64)> = g.drain().collect();
-    LAST_TOUCH_MS.store(0, Ordering::Release);
-    drained
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +56,7 @@ enum Cmd {
         shelf: &'static str,
         headers: Vec<u8>,
         body: Vec<u8>,
+        cap: Option<u64>,
         done: SyncSender<Result<(), String>>,
     },
     Delete {
@@ -138,7 +109,7 @@ fn recreate_db(root: &Path, db_path: &Path, log: &LogFn) -> Option<Connection> {
         (log)(&format!("[缓存] 隔离损坏库失败({qe})"));
         return None;
     }
-    match open_configured(db_path, true) {
+    match open_configured(db_path) {
         Ok(c) => Some(c),
         Err(e) => {
             (log)(&format!("[缓存] 重建 cache.db 失败({e})，缓存停用"));
@@ -169,7 +140,7 @@ pub(crate) fn init(root: &Path, log: LogFn) {
     let existed = std::fs::metadata(&db_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
-    let mut conn = match open_configured(&db_path, !existed) {
+    let mut conn = match open_configured(&db_path) {
         Ok(c) => c,
         Err(e) => {
             (log)(&format!("[缓存] cache.db 打开失败({e})，准备重建空库"));
@@ -237,15 +208,10 @@ fn acquire_lock(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-fn open_configured(db_path: &Path, fresh: bool) -> Result<Connection, String> {
+fn open_configured(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(5000))
         .map_err(|e| e.to_string())?;
-    // auto_vacuum 必须在建表之前对新库设置；已有库不在这里做在线转换。
-    if fresh {
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
-            .map_err(|e| e.to_string())?;
-    }
     let _mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
@@ -306,7 +272,7 @@ pub(crate) fn get(url: &str) -> Option<Row> {
     let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
     let res = (|| -> rusqlite::Result<_> {
         let mut st = conn.prepare_cached(
-            "SELECT b.headers, b.body, m.accessed_at \
+            "SELECT b.headers, b.body, m.created_at \
              FROM meta m JOIN blob b ON b.url = m.url WHERE m.url = ?1",
         )?;
         st.query_row(params![url], |r| {
@@ -319,11 +285,11 @@ pub(crate) fn get(url: &str) -> Option<Row> {
         .optional()
     })();
     match res {
-        Ok(Some((hbytes, body, ts))) => match serde_json::from_slice::<Vec<Vec<String>>>(&hbytes) {
+        Ok(Some((hbytes, body, created))) => match serde_json::from_slice::<Vec<Vec<String>>>(&hbytes) {
             Ok(headers) => Some(Row {
                 headers,
                 body,
-                accessed_at: ts.max(0) as u64,
+                created_at: created.max(0) as u64,
             }),
             Err(_) => {
                 drop(conn);
@@ -337,18 +303,20 @@ pub(crate) fn get(url: &str) -> Option<Row> {
     }
 }
 
-/// 入库（阻塞等写线程回执）：写线程在一个事务内完成 upsert + 刷 TOUCH + 本 shelf 超限淘汰。
+/// 入库（阻塞等写线程回执）：写线程在一个事务内完成 upsert + 刷 TOUCH + 本 shelf 超限淘汰（cap=None 不限容量）。
 pub(crate) fn store(
     url: &str,
     shelf: &'static str,
     headers_json: Vec<u8>,
     body: Vec<u8>,
+    cap: Option<u64>,
 ) -> Result<(), String> {
     send_cmd(|done| Cmd::Store {
         url: url.to_string(),
         shelf,
         headers: headers_json,
         body,
+        cap,
         done,
     })
 }
@@ -374,7 +342,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Cmd>, log: LogFn) {
     loop {
         // 事件驱动等待：空闲直接阻塞；有待刷 TOUCH 时按“最后一次命中后安静 TOUCH_FLUSH_MS”去抖。
         let cmd = loop {
-            let last = LAST_TOUCH_MS.load(Ordering::Acquire);
+            let last = super::last_touch_ms();
             if last == 0 {
                 match rx.recv() {
                     Ok(c) => break Some(c),
@@ -406,9 +374,10 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Cmd>, log: LogFn) {
                 shelf,
                 headers,
                 body,
+                cap,
                 done,
             } => {
-                let res = do_store(&mut conn, &url, shelf, &headers, &body, &log);
+                let res = do_store(&mut conn, &url, shelf, &headers, &body, cap, &log);
                 let _ = done.send(res);
             }
             Cmd::Delete { url, done } => {
@@ -431,27 +400,26 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Cmd>, log: LogFn) {
     }
 }
 
-fn apply_touches(tx: &rusqlite::Transaction, touches: &[(String, u64)]) -> rusqlite::Result<()> {
+fn apply_touches(tx: &rusqlite::Transaction, urls: &[String], ts: u64) -> rusqlite::Result<()> {
     let mut st = tx.prepare_cached(
         "UPDATE meta SET accessed_at = ?1 WHERE url = ?2 AND accessed_at < ?1",
     )?;
-    for (u, ts) in touches {
-        st.execute(params![*ts as i64, u])?;
+    for u in urls {
+        st.execute(params![ts as i64, u])?;
     }
     Ok(())
 }
 
 fn do_flush_touch(conn: &mut Connection) -> Result<u64, String> {
-    let touches = drain_touch();
-    if touches.is_empty() {
+    let Some((urls, ts)) = super::drain_touch_tasks() else {
         return Ok(0);
-    }
+    };
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    apply_touches(&tx, &touches).map_err(|e| e.to_string())?;
+    apply_touches(&tx, &urls, ts).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(touches.len() as u64)
+    Ok(urls.len() as u64)
 }
 
 fn do_store(
@@ -460,6 +428,7 @@ fn do_store(
     shelf: &'static str,
     headers: &[u8],
     body: &[u8],
+    cap: Option<u64>,
     log: &LogFn,
 ) -> Result<(), String> {
     let size = (headers.len() + body.len()) as i64;
@@ -492,12 +461,11 @@ fn do_store(
         .execute(params![url, shelf, size, now])
         .map_err(|e| e.to_string())?;
     }
-    // 淘汰前先把命中脏表刷进本事务：刚被访问过的热资产按最新时间参与 LRU。
-    let touches = drain_touch();
-    if !touches.is_empty() {
-        apply_touches(&tx, &touches).map_err(|e| e.to_string())?;
+    // 淘汰前先把命中任务表刷进本事务：刚被访问过的热资产按最新时间参与 LRU。
+    if let Some((urls, ts)) = super::drain_touch_tasks() {
+        apply_touches(&tx, &urls, ts).map_err(|e| e.to_string())?;
     }
-    if let Some(cap) = super::store::shelf_cap(shelf) {
+    if let Some(cap) = cap {
         let total: i64 = tx
             .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1")
             .map_err(|e| e.to_string())?
@@ -505,38 +473,40 @@ fn do_store(
             .map_err(|e| e.to_string())?;
         let total = total.max(0) as u64;
         if total > cap {
-            // 目标：最旧优先删到 floor 以下。窗口和 - 本行 size = 本行之前的累计，
-            // 小于需删字节数的行正是原逐行循环会删的那批（次序键 url 兜底稳定）。
             let floor = cap.saturating_sub(cap / 8);
-            let need = total - floor;
-            tx.prepare_cached(
-                "DELETE FROM meta WHERE url IN ( \
-                 SELECT url FROM ( \
-                 SELECT url, size, SUM(size) OVER (ORDER BY accessed_at ASC, url ASC) AS run \
-                 FROM meta WHERE shelf = ?1) WHERE run - size < ?2)",
-            )
-            .map_err(|e| e.to_string())?
-            .execute(params![shelf, need as i64])
-            .map_err(|e| e.to_string())?;
-            let removed_n = tx.changes();
-            tx.prepare_cached("DELETE FROM blob WHERE url NOT IN (SELECT url FROM meta)")
-                .map_err(|e| e.to_string())?
-                .execute([])
-                .map_err(|e| e.to_string())?;
-            let after: i64 = tx
-                .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM meta WHERE shelf = ?1")
-                .map_err(|e| e.to_string())?
-                .query_row(params![shelf], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
+            let mut remaining = total;
+            let mut removed_n = 0u64;
+            while remaining > floor {
+                let oldest: Option<(String, i64)> = tx
+                    .prepare_cached(
+                        "SELECT url, size FROM meta WHERE shelf = ?1 \
+                         ORDER BY accessed_at ASC, url ASC LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .query_row(params![shelf], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some((victim, vsize)) = oldest else {
+                    break;
+                };
+                tx.prepare_cached("DELETE FROM meta WHERE url = ?1")
+                    .map_err(|e| e.to_string())?
+                    .execute(params![victim])
+                    .map_err(|e| e.to_string())?;
+                tx.prepare_cached("DELETE FROM blob WHERE url = ?1")
+                    .map_err(|e| e.to_string())?
+                    .execute(params![victim])
+                    .map_err(|e| e.to_string())?;
+                removed_n += 1;
+                remaining = remaining.saturating_sub(vsize.max(0) as u64);
+            }
             (log)(&format!(
-                "[缓存] 淘汰 shelf={shelf} 前={total}B 目标≤{floor}B 删除={removed_n}个/{}B 后={}",
-                total - after.max(0) as u64,
-                after.max(0) as u64
+                "[缓存] 淘汰 shelf={shelf} 前={total}B 目标≤{floor}B 删除={removed_n}个/{}B 后={remaining}",
+                total.saturating_sub(remaining)
             ));
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    maybe_incremental_vacuum(conn);
     Ok(())
 }
 
@@ -553,7 +523,6 @@ fn do_delete(conn: &mut Connection, url: &str) -> Result<(), String> {
         .execute(params![url])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    maybe_incremental_vacuum(conn);
     Ok(())
 }
 
@@ -576,21 +545,7 @@ fn do_sweep_keep(conn: &mut Connection, cutoff_ms: u64) -> Result<u64, String> {
         .execute(params![cutoff_ms as i64])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    if n > 0 {
-        maybe_incremental_vacuum(conn);
-    }
     Ok(n as u64)
-}
-
-fn maybe_incremental_vacuum(conn: &Connection) {
-    if let Ok(free) = conn
-        .prepare_cached("PRAGMA freelist_count")
-        .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
-    {
-        if free >= VACUUM_FREELIST_THRESHOLD {
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(256);");
-        }
-    }
 }
 
 #[cfg(test)]
