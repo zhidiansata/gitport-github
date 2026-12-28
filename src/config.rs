@@ -1,4 +1,4 @@
-//! 配置常量：端口、拨号/隧道/黑洞超时、通道与并发上限、首包分片参数。
+//! 配置常量：端口、拨号/隧道超时、通道与并发上限、首包分片参数。
 
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -41,8 +41,6 @@ pub const TUNNEL_FIRST_BYTE_TIMEOUT_SECS: u64 = 8;
 pub const TUNNEL_MAX_LIFETIME_SECS: u64 = 3600;
 /// 代理并发连接上限：防狂开 CONNECT 拖垮常驻托盘进程。
 pub const PROXY_MAX_CONNS: usize = 256;
-/// 响应头后 30s 无数据判黑洞。
-pub const BLACKHOLE_FIRST_BYTE_MS: u64 = 30_000;
 
 /// 真实流量拨号总并发闸：防开页面并发打爆自己。
 pub const DIAL_GATE_SIZE: usize = 48;

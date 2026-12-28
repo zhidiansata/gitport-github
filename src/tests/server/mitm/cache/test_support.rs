@@ -9,8 +9,7 @@ pub(crate) enum TestCmd {
     },
     Set {
         url: String,
-        accessed_at: Option<u64>,
-        created_at: Option<u64>,
+        ts: u64,
         done: SyncSender<Result<(), String>>,
     },
     Exec {
@@ -19,26 +18,12 @@ pub(crate) enum TestCmd {
     },
 }
 
-fn do_test_set(
-    conn: &mut Connection,
-    url: &str,
-    accessed_at: Option<u64>,
-    created_at: Option<u64>,
-) -> Result<(), String> {
-    if let Some(v) = accessed_at {
-        conn.execute(
-            "UPDATE meta SET accessed_at = ?1 WHERE url = ?2",
-            params![v as i64, url],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(v) = created_at {
-        conn.execute(
-            "UPDATE meta SET created_at = ?1 WHERE url = ?2",
-            params![v as i64, url],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+fn do_test_set(conn: &mut Connection, url: &str, ts: u64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE meta SET ts = ?1 WHERE url = ?2",
+        params![ts as i64, url],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -50,13 +35,8 @@ pub(crate) fn handle(conn: &mut Connection, cmd: TestCmd) {
                 let _ = d.send(res);
             }
         }
-        TestCmd::Set {
-            url,
-            accessed_at,
-            created_at,
-            done,
-        } => {
-            let _ = done.send(do_test_set(conn, &url, accessed_at, created_at));
+        TestCmd::Set { url, ts, done } => {
+            let _ = done.send(do_test_set(conn, &url, ts));
         }
         TestCmd::Exec { sql, done } => {
             let _ = done.send(conn.execute_batch(&sql).map_err(|e| e.to_string()));
@@ -77,20 +57,10 @@ fn test_cmd<T>(build: impl FnOnce(SyncSender<Result<T, String>>) -> Cmd) -> Resu
     wait_reply(drx)
 }
 
-pub(crate) fn test_set_accessed(url: &str, ts: u64) {
+pub(crate) fn test_set_ts(url: &str, ts: u64) {
     let _ = test_cmd(|done| Cmd::Test(TestCmd::Set {
         url: url.to_string(),
-        accessed_at: Some(ts),
-        created_at: None,
-        done,
-    }));
-}
-
-pub(crate) fn test_set_created(url: &str, ts: u64) {
-    let _ = test_cmd(|done| Cmd::Test(TestCmd::Set {
-        url: url.to_string(),
-        accessed_at: None,
-        created_at: Some(ts),
+        ts,
         done,
     }));
 }
@@ -106,26 +76,11 @@ pub(crate) fn flush_touch_now() {
     let _ = test_cmd(|done| Cmd::Test(TestCmd::FlushTouch { done: Some(done) }));
 }
 
-pub(crate) fn test_accessed_at(url: &str) -> Option<u64> {
+pub(crate) fn test_ts(url: &str) -> Option<u64> {
     let reader = { lock(&RUNTIME).as_ref().map(|r| r.reader.clone())? };
     let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
     conn.query_row(
-        "SELECT accessed_at FROM meta WHERE url = ?1",
-        params![url],
-        |r| r.get::<_, i64>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .map(|v| v.max(0) as u64)
-}
-
-/// 读取某条 meta 的 created_at；测试校验重新入库不改入库时间。
-pub(crate) fn test_created_at(url: &str) -> Option<u64> {
-    let reader = { lock(&RUNTIME).as_ref().map(|r| r.reader.clone())? };
-    let conn = reader.lock().unwrap_or_else(|p| p.into_inner());
-    conn.query_row(
-        "SELECT created_at FROM meta WHERE url = ?1",
+        "SELECT ts FROM meta WHERE url = ?1",
         params![url],
         |r| r.get::<_, i64>(0),
     )

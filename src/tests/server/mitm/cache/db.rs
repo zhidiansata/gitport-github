@@ -11,7 +11,7 @@ use std::sync::MutexGuard;
 
 fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
     let row = get(url)?;
-    let ts = test_accessed_at(url).unwrap_or(0);
+    let ts = row.ts;
     Some((
         Cached {
             status: 200,
@@ -169,7 +169,7 @@ fn eviction_is_isolated_per_shelf() {
     for (i, u) in urls.iter().enumerate() {
         let _ = store::put(u, "github.githubassets.com", 200, &js_hdrs(), &[b'a' + i as u8; 1_000]);
         if i == 0 {
-            test_set_accessed(u, crate::util::now_ms().saturating_sub(60_000));
+            test_set_ts(u, crate::util::now_ms().saturating_sub(60_000));
         }
     }
     let v = "https://viewscreen.githubusercontent.com/static/a.js";
@@ -183,15 +183,18 @@ fn eviction_is_isolated_per_shelf() {
     cleanup(&dir);
 }
 
-/// 坏条目自愈：meta/blob 的响应头损坏时按 miss 并把两表对应行一起删掉。
+/// 坏条目不自愈删除：meta/blob 响应头损坏时按 miss，行原样保留；后续正常入库覆盖恢复。
 #[test]
-fn corrupt_headers_row_self_heals() {
+fn corrupt_headers_row_is_miss_without_delete() {
     let (dir, _g) = own("corrupt-row");
     let url = "https://github.githubassets.com/assets/h.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"h");
     test_exec("UPDATE blob SET headers = X'00FF';");
     assert!(take(url, true).is_none(), "坏响应头按 miss");
-    assert_eq!(test_table_counts(), (0, 0), "坏条目两张表一起清");
+    assert_eq!(test_table_counts(), (1, 1), "坏行不得被读路径删除");
+    let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"h2");
+    let (hit, _) = take(url, true).expect("重新入库后应恢复命中");
+    assert_eq!(hit.body, &b"h2"[..]);
     cleanup(&dir);
 }
 
@@ -202,36 +205,32 @@ fn idle_touch_flushes_after_quiet_period() {
     let url = "https://github.githubassets.com/assets/idle.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"i");
     let past = crate::util::now_ms().saturating_sub(3600 * 1000);
-    test_set_accessed(url, past);
+    test_set_ts(url, past);
     assert!(get(url).is_some(), "应命中");
     mark_touch(url);
     std::thread::sleep(std::time::Duration::from_millis(700));
-    let after = test_accessed_at(url).expect("meta 行应存在");
+    let after = test_ts(url).expect("meta 行应存在");
     assert!(
         after > past,
-        "安静 500ms 后应自动把 accessed_at 刷到现在: past={past} after={after}"
+        "安静 500ms 后应自动把 meta.ts 刷到现在: past={past} after={after}"
     );
     cleanup(&dir);
 }
 
-/// 同 URL 二次入库：就地覆盖 blob 正文与 size，保留 created_at（入库时间不因重拉漂移），行数不翻倍。
+/// 同 URL 二次入库：就地覆盖 blob 正文与 size，刷新唯一时间戳 ts，行数不翻倍。
 #[test]
-fn upsert_same_url_replaces_body_and_preserves_created_at() {
+fn upsert_same_url_replaces_body_and_refreshes_ts() {
     let (dir, _g) = own("upsert");
     let url = "https://github.githubassets.com/assets/u.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"v1").unwrap();
-    let created0 = test_created_at(url).expect("meta 行应存在");
-    let fixed_created = created0.saturating_sub(10_000);
-    test_set_created(url, fixed_created);
-    let old_accessed = fixed_created.saturating_sub(5_000);
-    test_set_accessed(url, old_accessed);
+    let old_ts = crate::util::now_ms().saturating_sub(10_000);
+    test_set_ts(url, old_ts);
 
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"version-2").unwrap();
     assert_eq!(test_table_counts(), (1, 1), "同 URL 只能保留一行");
-    assert_eq!(test_created_at(url), Some(fixed_created), "重拉不应改 created_at");
     assert!(
-        test_accessed_at(url).unwrap() > old_accessed,
-        "重拉应刷新 accessed_at"
+        test_ts(url).unwrap() > old_ts,
+        "重拉应刷新 meta.ts"
     );
     let (hit, _) = take(url, true).expect("覆盖后应命中");
     assert_eq!(hit.body, &b"version-2"[..]);
@@ -245,7 +244,7 @@ fn shutdown_flushes_pending_touch_and_truncates_wal() {
     let url = "https://github.githubassets.com/assets/s.js";
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"s");
     let past = crate::util::now_ms().saturating_sub(3600 * 1000);
-    test_set_accessed(url, past);
+    test_set_ts(url, past);
     assert!(get(url).is_some(), "命中");
     mark_touch(url);
     // 不等去抖 500ms，直接正常退出：Shutdown 分支必须先 drain TOUCH 再截断 WAL。
@@ -256,7 +255,7 @@ fn shutdown_flushes_pending_touch_and_truncates_wal() {
     assert_eq!(wal_len, 0, "正常退出后 WAL 应被 TRUNCATE 为 0 字节");
 
     init_test(&dir);
-    let after = test_accessed_at(url).expect("重开后 meta 行应存在");
+    let after = test_ts(url).expect("重开后 meta 行应存在");
     assert!(after > past, "退出前应已把待刷 TOUCH 落库: past={past} after={after}");
     let (hit, _) = take(url, true).expect("重开后仍应命中");
     assert_eq!(hit.body, &b"s"[..]);
@@ -309,5 +308,30 @@ fn legacy_artifacts_left_untouched_on_init() {
     let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"q");
     let (hit, _) = take(url, true).expect("新旧并存时应命中新库");
     assert_eq!(hit.body, &b"q"[..]);
+    cleanup(&dir);
+}
+
+/// 旧 meta 双时间列结构不对应：启动直接删除重建，不迁移旧条目。
+#[test]
+fn old_meta_schema_is_deleted_and_rebuilt() {
+    let _guard = tmpdir::dir_guard();
+    let dir = tmpdir::fresh_dir("gitport_db_", "old-schema");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(dir.join("cache.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE blob (url TEXT PRIMARY KEY, headers BLOB NOT NULL, body BLOB NOT NULL);
+             CREATE TABLE meta (url TEXT PRIMARY KEY, shelf TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL, accessed_at INTEGER NOT NULL);
+             CREATE INDEX idx_meta_shelf_acc ON meta(shelf, accessed_at);
+             INSERT INTO meta VALUES ('https://github.githubassets.com/assets/old.js', 'assets/githubassets', 1, 1, 1);",
+        )
+        .unwrap();
+    }
+    init_test(&dir);
+    assert_eq!(test_table_counts(), (0, 0), "旧结构库应直接清空重建");
+    let url = "https://github.githubassets.com/assets/new.js";
+    let _ = store::put(url, "github.githubassets.com", 200, &js_hdrs(), b"new");
+    assert!(take(url, true).is_some(), "重建后应可正常入库命中");
+    assert!(test_ts(url).is_some(), "重建后唯一时间戳列应可读写");
     cleanup(&dir);
 }

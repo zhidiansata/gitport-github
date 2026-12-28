@@ -5,7 +5,6 @@ use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）；route_of 与测试共用这一判据，杜绝门控漂移。
@@ -208,7 +207,7 @@ pub(super) async fn get_direct(
                 } else {
                     quiet::note_reuse(log, host, &ip, ms);
                 }
-                return Ok(meter_body(log, host, &ip, resp));
+                return Ok(resp);
             }
             Err(e) => {
                 // 通道失败：统一三清（摘通道 + 清游标 + 延迟沉底），复用/新拨一致。
@@ -234,81 +233,6 @@ pub(super) async fn get_direct(
             }
         }
     }
-}
-
-/// 纯头响应判定：204/304/Content-Length: 0 没有数据阶段，不参与首字节等待与黑洞判定。
-fn no_body_expected(resp: &hyper::Response<BoxBody>) -> bool {
-    matches!(
-        resp.status(),
-        http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
-    ) || resp
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        == Some("0")
-}
-
-/// 响应体计量 + 黑洞看门狗：头后 30s 无数据即记日志判黑；只标记不杀在途请求。
-fn meter_body(
-    log: &LogFn,
-    host: &str,
-    ip: &str,
-    resp: hyper::Response<BoxBody>,
-) -> hyper::Response<BoxBody> {
-    struct WatchInner {
-        log: LogFn,
-        host: String,
-        ip: String,
-        /// 数据窗起点 = 第一个数据字节到达时刻。
-        first_frame: std::sync::Mutex<Option<std::time::Instant>>,
-    }
-    impl WatchInner {
-        fn on_frame(&self) {
-            let mut g = self.first_frame.lock().unwrap();
-            if g.is_none() {
-                *g = Some(std::time::Instant::now());
-            }
-        }
-    }
-    let no_body = no_body_expected(&resp);
-    let (parts, body) = resp.into_parts();
-    let inner = Arc::new(WatchInner {
-        log: log.clone(),
-        host: host.to_string(),
-        ip: ip.to_string(),
-        first_frame: std::sync::Mutex::new(None),
-    });
-    // 持 Weak，体结束静默退出。
-    if !no_body {
-        let w = Arc::downgrade(&inner);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                crate::config::BLACKHOLE_FIRST_BYTE_MS,
-            ))
-            .await;
-            // Weak 升级失败 = body 已正常结束。
-            let Some(w) = w.upgrade() else {
-                return;
-            };
-            if w.first_frame.lock().unwrap().is_some() {
-                return; // 数据来了，非黑洞。
-            }
-            (w.log)(&format!(
-                "[黑洞] {} {} 响应头后 {}ms 零数据",
-                w.host,
-                w.ip,
-                crate::config::BLACKHOLE_FIRST_BYTE_MS
-            ));
-        });
-    }
-    // 闭包持有 inner，生命周期跟 body 走。
-    let body = http_body_util::BodyExt::map_frame(body, move |frame| {
-        if frame.data_ref().is_some() {
-            inner.on_frame();
-        }
-        frame
-    });
-    hyper::Response::from_parts(parts, BoxBody::new(body))
 }
 
 #[cfg(test)]

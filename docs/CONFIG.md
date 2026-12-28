@@ -1,10 +1,10 @@
 # 配置文件格式（settings.json / routes.json）
 
-两个文件都放 exe 同目录，都可以手改，解析一律**严格校验**：写坏就报错并写明哪一处什么错，本次以空路由表/默认设置运行，原文件一个字节不动、不写盘，改好重启即恢复。字段与解析逻辑的代码出处：settings 在 `src/settings.rs`，routes 在 `src/robot/route_store.rs` 与 `src/robot/route.rs`。
+两个文件都放 exe 同目录，都可以手改，解析一律**严格校验**：写坏就报错并写明哪一处什么错，本次以空路由表/空分区运行，原文件一个字节不动、不写盘，改好重启即恢复。顶层区块之间用一行空行隔开，方便手改。字段与解析逻辑的代码出处：settings 在 `src/settings.rs`，routes 在 `src/robot/route_store.rs` 与 `src/robot/route.rs`。
 
 **校验总则**：
 
-- `settings.json`：JSON 语法与字段类型严格按 schema 校验，镜像地址逐条校验；任何一处不合法整份拒绝，日志写明具体字段与原因。本次用默认设置运行并拒绝任何写盘，也不去动系统代理和 git；不生成 `.bak`、不自动清洗、不从坏文件里捞字段。漏键取默认值。
+- `settings.json`：JSON 语法与字段类型严格按 schema 校验，镜像地址逐条校验；四个分区按需独立反序列化，某个分区不合法只清空该分区并记日志，其余分区照常；不生成 `.bak`、不自动清洗、不从坏分区里捞字段。漏键取默认值。
 - `routes.json`：整份严格校验（根对象、`ips` 非空数组、每个节点的 IP/hosts/ech、`routes.content`、`intentTable`）；任何一处不合规整份拒绝，报错带位置（如 `ips[3] hosts[1]`）。本次空表直连，不写盘（含测速落盘）、不生成 `.bak`、不自动清洗或改写原文件。
 - 两份文件里**不认识的键一律忽略**（如 `routes` 里 `content` 以外的键、节点里多余字段、顶层多余键），不报错也不打日志。
 
@@ -75,7 +75,7 @@
 
 ### 手改须知
 
-- 三段都可直接手改，改完重启生效；写法必须全小写、无多余空白/尾点/重复项。
+- 三段都可直接手改，改完重启生效；写法必须全小写、无多余空白/尾点/重复项；写回时三个顶层块之间各留一行空行。
 - 任何一处不合规（JSON 语法错、`ips` 缺失或为空、节点字段写坏、`content`/`intentTable` 不合法）都会在日志里写明位置与原因，本次空表直连（全部请求直连），原文件一个字节不动、不备份、不改写；修正后重启即恢复。
 - 程序只在文件合法时写回：测速结果（latency）、运行期延迟回流。写回保持上面示例的排版（ip/hosts 各占一行、hosts 单行、测速 0 不写、空名单/intentTable 空表不写键）。装载无效的本次会话中，测速等落盘一律拒绝写。
 
@@ -83,66 +83,75 @@
 
 ## settings.json —— 开关、镜像表、游标与还原备份
 
-键名一律 **camelCase**（这是落盘格式，别改）；容器级 `default` 管漏键（缺键取默认），字段类型严格按 schema 校验，任何字段写错类型整份报错。
+发布包根目录自带一份 `settings.json` 模板（和 `routes.json` 同层，与 exe 一起打包），初始镜像表、压缩记忆和界面初值都只写在文件里，代码不再内置默认镜像表，也不会在缺文件时自动生成。文件分四个顶层分区：`config`（开关/界面/镜像）、`state`（系统接管备份与 `githubPAC` 开关）、`lastIp`（串发游标）、`encodingTable`（压缩记忆），四个分区之间用一行空行隔开；运行中只按需加载用到的分区。
 
 ```json
 {
-  "closeToTray": false,
-  "mitm": false,
-  "winRect": [523, 388, 1784, 1271],
-  "githubPAC": false,
-  "downloadPath": "D:\\下载",
-  "downloadDoneHideWindow": false,
-  "downloadOpenPage": true,
-  "proxyBackup": "",
-  "gitProxyBackup": "",
-  "lastPac": "http://127.0.0.1:7811/proxy.pac",
+  "config": {
+    "closeToTray": false,
+    "mitm": false,
+    "winRect": [0, 0, 0, 0],
+    "downloadPath": "",
+    "downloadDoneHideWindow": false,
+    "downloadOpenPage": true,
+    "workerMirrors": [
+      { "url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false }
+    ]
+  },
+
+  "state": {
+    "githubPAC": false,
+    "proxyBackup": "",
+    "gitProxyBackup": "",
+    "lastPac": ""
+  },
+
   "lastIp": { "github.com": "140.82.114.6" },
-  "workerMirrors": [
-    { "url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false }
-  ],
+
   "encodingTable": { "raw.githubusercontent.com": "br" }
 }
 ```
 
-| 键 | 类型 / 默认 | 干什么 |
+| 分区 / 键 | 类型 / 缺省 | 干什么 |
 | --- | --- | --- |
-| `closeToTray` | bool / false | 关窗不退出，缩回托盘 |
-| `mitm` | bool / false | MITM 解密纠错开关（需先装 CA） |
-| `winRect` | [i32;4] / [0,0,0,0] | 主窗口位置与大小，退出时记下次恢复 |
-| `githubPAC` | bool / false | 分流接管：开 = 写 WinINET PAC + 接管 git 全局代理与 6 个 GitHub 域的 sslCAInfo |
-| `downloadPath` | 字符串 / "" | 下载保存目录；下载页手填或目录选择框写入 |
-| `downloadDoneHideWindow` | bool / false | 仅浏览器点下载地址**转交**的下载成功完成时自动缩回托盘；手输 URL 不触发 |
-| `downloadOpenPage` | bool / **true** | 浏览器转交的下载开始时自动弹出窗口并切到下载页（旧文件缺此键视为开） |
-| `proxyBackup` | 字符串 / "" | 我们接管前系统代理的原值备份（`http<1>https` 两段），撤管时还原、还原后清空 |
-| `gitProxyBackup` | 字符串 / "" | git 全局 `http.proxy`/`https.proxy` 原值备份，同上 |
-| `lastPac` | 字符串 / "" | 最后写入的 PAC URL，用于识别"系统里这条 PAC 是不是我们写的"——别家的不动 |
-| `lastIp` | 对象（路由键 → IP） | 串发游标：每个路由键下一个优先尝试的 IP，成功驻留、失败作废。读侧只认对象，写侧恒按路由表全量键位、规范序输出（表外旧键自动丢弃） |
-| `workerMirrors` | 数组 | 镜像注册表，语法见下 |
-| `encodingTable` | 对象（域名 → 编码） | 压缩能力实测记忆：`"br"/"zstd"/"gzip"/"deflate"/"none"`；查不到 = 不知道 = 全发 br,zstd,gzip,deflate 后观察记下（去重、不覆盖手填） |
+| `config.closeToTray` | bool / false | 关窗不退出，缩回托盘 |
+| `config.mitm` | bool / false | MITM 解密纠错开关（需先装 CA） |
+| `config.winRect` | [i32;4] / [0,0,0,0] | 主窗口位置与大小，退出时记下次恢复 |
+| `config.downloadPath` | 字符串 / "" | 下载保存目录；下载页手填或目录选择框写入 |
+| `config.downloadDoneHideWindow` | bool / false | 仅浏览器点下载地址**转交**的下载成功完成时自动缩回托盘；手输 URL 不触发 |
+| `config.downloadOpenPage` | bool / 模板 true，缺键 false | 浏览器转交的下载开始时自动弹出窗口并切到下载页 |
+| `config.workerMirrors` | 数组 / 模板预填，缺键空表 | 镜像注册表，语法见下 |
+| `state.githubPAC` | bool / false | 分流接管：开 = 写 WinINET PAC + 接管 git 全局代理与 6 个 GitHub 域的 sslCAInfo |
+| `state.proxyBackup` | 字符串 / "" | 我们接管前系统代理的原值备份（`http<1>https` 两段），撤管时还原、还原后清空 |
+| `state.gitProxyBackup` | 字符串 / "" | git 全局 `http.proxy`/`https.proxy` 原值备份，同上 |
+| `state.lastPac` | 字符串 / "" | 最后写入的 PAC URL，用于识别"系统里这条 PAC 是不是我们写的"——别家的不动 |
+| `lastIp` | 对象（路由键 → IP） | 串发游标：每个路由键下一个优先尝试的 IP，成功驻留、失败作废。模板留空；运行期写侧恒按路由表全量键位、规范序输出（表外旧键自动丢弃） |
+| `encodingTable` | 对象（域名 → 编码） | 压缩能力实测记忆：`"br"/"zstd"/"gzip"/"deflate"/"none"`；模板预填已有域名，查不到 = 不知道 = 全发 br,zstd,gzip,deflate 后观察记下（去重、不覆盖手填） |
 
-### `workerMirrors` 元素
+### `config.workerMirrors` 元素
 
-| 字段 | 类型 / 默认 | 干什么 |
+| 字段 | 类型 / 缺省 | 干什么 |
 | --- | --- | --- |
 | `url` | 字符串 | 镜像反代地址，须 `https://` 开头、无任何空白、无尾斜杠（读盘严格校验，界面写入时会自动 trim、去尾斜杠、去重） |
-| `on` | bool / **true** | 是否进镜像链（不写此键视为启用） |
+| `on` | bool / false，模板显式写 true | 是否进镜像链；模板里把初始镜像都写成 `"on": true`，代码不再把缺键视为启用 |
 | `template` | 字符串 / "" | 用法模板：`{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}` 占位符；空 = 前缀拼接 `{mirror}/{url}`。新加镜像自动做用法试探，命中哪个模板就存哪个 |
 | `invalid` | bool / false | 试探失败标红：不进链、不删条目，界面可改可删 |
 
-数组元素必须是上述对象，纯字符串形态不再接受（如 `"https://gh-proxy.org"` 会整份报错）。
+数组元素必须是上述对象，纯字符串形态不再接受（如 `"https://gh-proxy.org"` 会使 `config` 分区校验失败）。
 
 ### 手改须知
 
-- 全部键可直接手改；任何字段类型写错/JSON 语法错都会整份报错，本次用默认设置运行且拒绝写盘，原文件一个字节不动、不生成 `.bak`，也不去动系统代理与 git；改好重启即恢复。漏键取默认值。
+- 四个分区都可直接手改；整个 JSON 不合法或根不是对象时按空配置运行并记日志；四个分区之间用一行空行隔开。
+- 启动时按需读取：哪个分区被用到才解析哪个分区。某个分区反序列化失败时只清空该分区，其它分区照常生效；`config` 整块校验，`workerMirrors` 有一条不合规就整个 `config` 分区按空处理。
+- `settings.json` 由发布包携带；缺失或读取失败时不再自动补写模板，本次按空配置运行并留痕。
 - `downloadPath` 手填时直接写 Windows 形态（经界面或目录选择框写入时会自动清洗成统一形态；手改的值按原样使用）。
-- 涉及系统接管（`githubPAC`、代理备份、`lastPac`）的三兄弟建议别手改——程序靠它们认领"哪些是我写的"，改乱可能导致撤管时清不掉或误清别家的。
-- 写盘是全字段按固定键序整份输出（原子写，不留半份文件）；每次落盘后还会重新收紧文件 ACL 到当前用户。
+- 涉及系统接管（`state.githubPAC`、`state` 三兄弟）建议别手改——程序靠它们认领"哪些是我写的"，改乱可能导致撤管时清不掉或误清别家的。
+- 写盘是四分区全量按固定键序整份输出（原子写，不留半份文件）；每次落盘后还会重新收紧文件 ACL 到当前用户。
 
 ---
 
 ## 一句话分工
 
 - **routes.json** 管"**怎么连得快**"：IP 节点 + 实测延迟 + ECH + 内容域名单 + 分诊表。
-- **settings.json** 管"**开什么、记住什么**"：开关、镜像表、串发游标、压缩能力记忆、系统接管备份。
-- 两份文件都严格校验：写坏就明确报错、本次降级运行（空路由表直连 / 默认设置）、不写盘、不改原文件，改好重启即恢复。
+- **settings.json** 管"**开什么、记住什么**"：`config` 开关与镜像表、`state` 系统接管备份与 `githubPAC` 开关、`lastIp` 串发游标、`encodingTable` 压缩能力记忆。
+- 两份文件都由发布包携带并严格校验：写坏就明确报错、本次降级运行（空路由表直连 / 空配置运行）、不写盘、不改原文件，改好重启即恢复。

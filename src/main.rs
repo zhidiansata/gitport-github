@@ -29,6 +29,7 @@ fn main() {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     if crashed.is_err() {
         let _ = settings::remove_system_proxy();
+        settings::flush();
     }
 }
 
@@ -162,6 +163,7 @@ fn run() {
         // 路由表不整表回写：磁盘为准，手改才不会被冲掉；只有 IP 测速(latency)变化时按需落盘，见 probe.rs / route_store.rs。
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let _ = settings::remove_system_proxy();
+        settings::flush();
         // 缓存库正常退出：排空写队列、刷访问时间并做 WAL checkpoint（崩杀时由 WAL 自行恢复）。
         server::mitm::cache::shutdown();
         let rt = rt.clone();

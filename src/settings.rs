@@ -2,7 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
 };
@@ -13,10 +14,6 @@ use winreg::RegKey;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "gitport-github";
 const INTERNET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-/// WinINET 连接级代理配置存于此二进制值；AutoConfigURL 只是镜像。
-const CONNECTIONS_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
-const CONN_SETTINGS_VALUE: &str = "DefaultConnectionSettings";
 
 /// 域名压缩能力：查表四档取值 + 未知(Any)。Any 不落盘，表示"没测过，全发 br,zstd,gzip,deflate 后观察"。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,60 +61,37 @@ impl Encoding {
 }
 
 /// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（空=前缀拼接）。
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// 初始镜像表只写在发布包 settings.json 的 config.workerMirrors 里，代码不留种子表。
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct WorkerMirror {
     pub url: String,
-    /// 不写 on 视为启用。
-    #[serde(default = "on_by_default")]
     pub on: bool,
     pub template: String,
     /// 探测失败：标红、不进镜像链，不删条目。
     pub invalid: bool,
 }
 
-fn on_by_default() -> bool {
-    true
-}
-
-/// 首启内置镜像默认表：失败顺延，用户删后不再出现。
-fn default_worker_mirrors() -> Vec<WorkerMirror> {
-    [
-        ("https://gh-proxy.org", ""),
-        ("https://gh-proxy.com", ""),
-        ("https://ghgo.de5.net", ""),
-        ("https://gh.meali.top", "{mirror}/{url_noscheme}"),
-        ("https://gh.dpik.top", ""),
-        ("https://ghproxy.icu", ""),
-        ("https://v4.gh-proxy.org", "{mirror}/{url}"),
-        ("https://v6.gh-proxy.org", "{mirror}/{url}"),
-        ("https://cdn.gh-proxy.org", "{mirror}/{url}"),
-        ("https://axisnow.gh-proxy.org", "{mirror}/{url}"),
-    ]
-    .iter()
-    .map(|(u, tpl)| WorkerMirror {
-        url: u.to_string(),
-        on: true,
-        template: tpl.to_string(),
-        invalid: false,
-    })
-    .collect()
-}
-
-/// 进程内设置真源，单锁整包；持 state() 守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
-static SETTINGS: OnceLock<Mutex<SettingsFile>> = OnceLock::new();
+/// 进程内设置真源，按四分区惰性加载；持守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
+static SETTINGS: OnceLock<Mutex<LazySettings>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
-    // load 前的兜底初值：镜像表铺内置默认。
+/// 保存互斥：写盘、延迟计时与退出补写共用，防旧快照覆写。
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+struct SaveWait {
+    pending: bool,
+    deadline: Option<Instant>,
+}
+static SAVE_WAIT: Mutex<SaveWait> = Mutex::new(SaveWait {
+    pending: false,
+    deadline: None,
+});
+static SAVE_CV: Condvar = Condvar::new();
+static SAVE_WORKER: Once = Once::new();
+
+fn settings() -> std::sync::MutexGuard<'static, LazySettings> {
     SETTINGS
-        .get_or_init(|| {
-            Mutex::new(SettingsFile {
-                worker_mirrors: default_worker_mirrors(),
-                download_open_page: true,
-                ..SettingsFile::default()
-            })
-        })
+        .get_or_init(|| Mutex::new(LazySettings::default()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
@@ -140,22 +114,22 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn github_pac() -> bool {
-    state().github_pac
+    settings().state().github_pac
 }
 
 pub fn set_github_pac(on: bool) -> Result<(), String> {
-    save_with_rollback(|| state().github_pac, |v| state().github_pac = v, on)
+    update_state(|s| s.github_pac, |s, v| s.github_pac = v, on)
 }
 
 pub fn download_path() -> String {
-    state().download_path.clone()
+    settings().config().download_path.clone()
 }
 
 /// 保存下载目录（设置页手填后调用），入口先经 normalize_dir 清洗。
 pub fn set_download_path(p: String) -> Result<(), String> {
-    save_with_rollback(
-        || state().download_path.clone(),
-        |v| state().download_path = v,
+    update_config(
+        |c| c.download_path.clone(),
+        |c, v| c.download_path = v,
         normalize_dir(&p),
     )
 }
@@ -184,26 +158,26 @@ fn normalize_dir(p: &str) -> String {
 
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 pub fn download_done_hide_window() -> bool {
-    state().download_done_hide_window
+    settings().config().download_done_hide_window
 }
 
 pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
-    save_with_rollback(
-        || state().download_done_hide_window,
-        |v| state().download_done_hide_window = v,
+    update_config(
+        |c| c.download_done_hide_window,
+        |c, v| c.download_done_hide_window = v,
         on,
     )
 }
 
 /// 浏览器转交的下载开始时自动弹出窗口并切到下载页。
 pub fn download_open_page() -> bool {
-    state().download_open_page
+    settings().config().download_open_page
 }
 
 pub fn set_download_open_page(on: bool) -> Result<(), String> {
-    save_with_rollback(
-        || state().download_open_page,
-        |v| state().download_open_page = v,
+    update_config(
+        |c| c.download_open_page,
+        |c, v| c.download_open_page = v,
         on,
     )
 }
@@ -331,57 +305,36 @@ fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
     }
 }
 
-/// 兜底：PAC URL 已存但标志位未置时补位；只改 flags 4 字节，不碰 blob 字符串。
-fn force_pac_flag() -> Result<(), String> {
-    // 现值已是 直连+PAC 就不写（force_conn_flags 会无条件覆盖）。
-    let conn = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(CONNECTIONS_KEY, KEY_READ)
-        .map_err(|e| format!("打开 Connections 失败: {e}"))?;
-    let raw: winreg::RegValue = conn
-        .get_raw_value(CONN_SETTINGS_VALUE)
-        .map_err(|e| format!("读 {CONN_SETTINGS_VALUE} 失败: {e}"))?;
-    if raw.bytes.len() < 12 {
-        return Err(format!("{CONN_SETTINGS_VALUE} 长度异常"));
-    }
-    let flags = u32::from_le_bytes([raw.bytes[8], raw.bytes[9], raw.bytes[10], raw.bytes[11]]);
-    if flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
-        == (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
-    {
-        return Ok(());
-    }
-    force_conn_flags(flags | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
-}
-
 /// 按开关接管/还原系统代理（幂等），只备份用户配置。
 pub fn ensure_system_proxy() -> Result<String, String> {
     let key = internet_settings_key()?;
     let cur = get_auto_config_url(&key);
     let pac = pac_url();
     if github_pac() {
+        let before_state = settings().state().clone();
         // 备份判定以 last_pac 认自己的残留，不用 is_our_pac。
-        let last = state().last_pac.clone();
+        let last = before_state.last_pac.clone();
         if should_backup_foreign(&cur, &pac, &last) {
-            state().proxy_backup = cur.clone();
+            settings().state().proxy_backup = cur.clone();
         }
         // 不走 cur == pac 早退：重复设置无副作用。
-        let note =
-            match apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac)) {
-                Ok(()) => "已接管".to_string(),
-                Err(code) => {
-                    force_pac_flag().map_err(|e| {
-                        format!("InternetSetOption 失败(Win32 {code})，补 PAC 位也失败: {e}")
-                    })?;
-                    format!("已接管(InternetSetOption 返回 Win32 {code}，用注册表补的 PAC 位)")
-                }
-            };
+        apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac))
+            .map_err(|code| format!("InternetSetOption 失败(Win32 {code})"))?;
+        let note = "已接管".to_string();
         // 顺带留镜像值供自愈与归属判断。
         mirror_auto_config_url(Some(&pac));
         // 回读确认镜像值写入；未写入时连接级仍生效，需在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
-        state().last_pac = pac.clone();
+        settings().state().last_pac = pac.clone();
         refresh_wininet();
         let git_note = ensure_git_proxy();
-        save_logged();
+        let changed = {
+            let mut g = settings();
+            *g.state() != before_state
+        };
+        if changed {
+            schedule_save();
+        }
         let note = if mirrored {
             note
         } else {
@@ -409,45 +362,18 @@ pub fn remove_system_proxy() -> String {
     }
 }
 
-/// 还原兜底：WinINET 失败时改注册表 flags 4 字节（不碰 blob URL）；与接管方向 force_pac_flag 分开。
-fn force_conn_flags(want: u32) -> Result<(), String> {
-    let conn = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(CONNECTIONS_KEY, KEY_READ | KEY_SET_VALUE)
-        .map_err(|e| format!("打开 Connections 失败: {e}"))?;
-    let raw: winreg::RegValue = conn
-        .get_raw_value(CONN_SETTINGS_VALUE)
-        .map_err(|e| format!("读 {CONN_SETTINGS_VALUE} 失败: {e}"))?;
-    if raw.bytes.len() < 12 {
-        return Err(format!("{CONN_SETTINGS_VALUE} 长度异常"));
-    }
-    let mut bytes = raw.bytes.to_vec();
-    bytes[8..12].copy_from_slice(&want.to_le_bytes());
-    conn.set_raw_value(
-        CONN_SETTINGS_VALUE,
-        &winreg::RegValue {
-            bytes: bytes.into(),
-            vtype: raw.vtype,
-        },
-    )
-    .map_err(|e| format!("写 {CONN_SETTINGS_VALUE} 失败: {e}"))?;
-    Ok(())
-}
-
-/// 还原只动 last_pac 精确匹配的 PAC；失败保留备份并报错，WinINET 失败时补注册表兜底。
+/// 还原只动 last_pac 精确匹配的 PAC；失败保留备份并报错。
 fn restore_or_clear(key: &RegKey) -> Result<(), String> {
-    let (backup, last) = {
-        let st = state();
-        (st.proxy_backup.clone(), st.last_pac.clone())
-    };
+    let before = settings().state().clone();
+    let backup = before.proxy_backup.clone();
+    let last = before.last_pac.clone();
     let keep_manual = manual_proxy_active(key);
     // 只排除 last_pac，其余备份一律还原。
     if !backup.is_empty() && !pac_is_ours(&backup, &last) {
         // 原用自动配置脚本时连标志位一起还原。
         let want = PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL;
-        if let Err(code) = apply_conn_options(want, Some(&backup)) {
-            force_conn_flags(want)
-                .map_err(|e| format!("还原 PAC 失败(Win32 {code})，注册表补 flags 也失败: {e}"))?;
-        }
+        apply_conn_options(want, Some(&backup))
+            .map_err(|code| format!("还原 PAC 失败(Win32 {code})"))?;
         mirror_auto_config_url(Some(&backup));
         // 回读校验：未真还原则保留备份报错，避免丢原配置。
         let now = get_auto_config_url(key);
@@ -463,10 +389,8 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
         } else {
             PROXY_TYPE_DIRECT
         };
-        if let Err(code) = apply_conn_options(flags, None) {
-            force_conn_flags(flags)
-                .map_err(|e| format!("关闭自动配置失败(Win32 {code})，注册表补 flags 也失败: {e}"))?;
-        }
+        apply_conn_options(flags, None)
+            .map_err(|code| format!("关闭自动配置失败(Win32 {code})"))?;
         // 删值后须回读确认，否则残留会被当成用户配置备份。
         mirror_auto_config_url(None);
         let left = get_auto_config_url(key);
@@ -476,13 +400,17 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
             ));
         }
     }
-    {
-        let mut st = state();
+    let changed = {
+        let mut g = settings();
+        let st = g.state();
         st.proxy_backup = String::new();
         st.last_pac = String::new();
-    }
+        *st != before
+    };
     refresh_wininet();
-    save_logged();
+    if changed {
+        schedule_save();
+    }
     Ok(())
 }
 
@@ -497,7 +425,7 @@ fn manual_proxy_active(key: &RegKey) -> bool {
 
 /// 仅还原上次写入的 PAC，别家不碰。
 fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
-    let last = state().last_pac.clone();
+    let last = settings().state().last_pac.clone();
     // last_pac 非空即曾接管，镜像被拦也要还原，否则留死 PAC。
     if !pac_is_ours(cur, &last) && !is_our_pac(&last) {
         return Ok(());
@@ -506,15 +434,15 @@ fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
 }
 
 pub fn close_to_tray() -> bool {
-    state().close_to_tray
+    settings().config().close_to_tray
 }
 
 pub fn mitm() -> bool {
-    state().mitm
+    settings().config().mitm
 }
 
 pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
-    let v = state().win_rect;
+    let v = settings().config().win_rect;
     if v[2] < 400 || v[3] < 300 {
         return None;
     }
@@ -522,68 +450,90 @@ pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
 }
 
 pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
-    state().win_rect = [l, t, w, h];
-    save()
+    update_config(|c| c.win_rect, |c, v| c.win_rect = v, [l, t, w, h])
 }
 
-/// 开关统一写法：存内存+落盘；落盘失败回滚内存（SAVE_LOCK 全程持锁，prev 即真前值）。
-fn save_with_rollback<T>(get: impl Fn() -> T, set: impl Fn(T), val: T) -> Result<(), String> {
-    let _guard = lock(&SAVE_LOCK);
-    let prev = get();
-    set(val);
-    if let Err(e) = save_locked() {
-        set(prev);
-        return Err(e);
+/// 分区字段更新：值确实变化时请求延迟落盘。
+fn update_block<T: PartialEq, B>(
+    block: impl for<'a> Fn(&'a mut LazySettings) -> &'a mut B,
+    get: impl Fn(&B) -> T,
+    set: impl Fn(&mut B, T),
+    val: T,
+) -> Result<(), String> {
+    {
+        let mut g = settings();
+        let b = block(&mut g);
+        if get(b) == val {
+            return Ok(());
+        }
+        set(b, val);
     }
+    schedule_save();
     Ok(())
 }
 
+fn update_config<T: PartialEq>(
+    get: impl Fn(&ConfigBlock) -> T,
+    set: impl Fn(&mut ConfigBlock, T),
+    val: T,
+) -> Result<(), String> {
+    update_block(|g| g.config(), get, set, val)
+}
+
+fn update_state<T: PartialEq>(
+    get: impl Fn(&StateBlock) -> T,
+    set: impl Fn(&mut StateBlock, T),
+    val: T,
+) -> Result<(), String> {
+    update_block(|g| g.state(), get, set, val)
+}
+
 pub fn set_close_to_tray(on: bool) -> Result<(), String> {
-    save_with_rollback(|| state().close_to_tray, |v| state().close_to_tray = v, on)
+    update_config(|c| c.close_to_tray, |c, v| c.close_to_tray = v, on)
 }
 
 pub fn set_mitm(on: bool) -> Result<(), String> {
-    save_with_rollback(|| state().mitm, |v| state().mitm = v, on)
+    update_config(|c| c.mitm, |c, v| c.mitm = v, on)
 }
 
-/// 串发游标表：键位顺序为路由表全量，读只认对象，写恒为对象。
+/// 串发游标表：只保留非空游标；路由表已装载时按路由键序排列并丢弃表外旧键。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
 
 impl LastIpTable {
-    /// 按规范键序成表；路由表未装载时原样保留，表外旧键（_vice/~2）丢弃。
     fn from_marks(marks: impl IntoIterator<Item = (String, String)>) -> Self {
+        let marks: Vec<(String, String)> = marks
+            .into_iter()
+            .filter(|(_, ip)| !ip.is_empty())
+            .collect();
         let keys = crate::robot::route::cursor_keys();
         if keys.is_empty() {
-            return LastIpTable(marks.into_iter().collect());
+            return LastIpTable(marks);
         }
         let mut pending: HashMap<String, String> = marks.into_iter().collect();
         let rows = keys
             .into_iter()
-            .map(|key| {
-                let ip = pending.remove(&key).unwrap_or_default();
-                (key, ip)
-            })
+            .filter_map(|key| pending.remove(&key).map(|ip| (key, ip)))
             .collect();
         LastIpTable(rows)
     }
-
 }
 
-// 全新安装也铺满键位，落盘为空串而非空对象。
 impl Default for LastIpTable {
     fn default() -> Self {
-        Self::from_marks(std::iter::empty::<(String, String)>())
+        LastIpTable(Vec::new())
     }
 }
 
 impl Serialize for LastIpTable {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        // 按现有顺序写，不经 Map 中转（未开 preserve_order 会重排）。
-        let mut map = s.serialize_map(Some(self.0.len()))?;
+        let len = self.0.iter().filter(|(_, ip)| !ip.is_empty()).count();
+        let mut map = s.serialize_map(Some(len))?;
         for (key, ip) in &self.0 {
-            map.serialize_entry(key, ip)?;
+            if !ip.is_empty() {
+                map.serialize_entry(key, ip)?;
+            }
         }
         map.end()
     }
@@ -609,169 +559,193 @@ fn valid_mirror_url(url: &str) -> bool {
         && !url.chars().any(char::is_whitespace)
 }
 
-#[derive(Serialize, Default, Clone)]
-// 字段名(camelCase)即落盘格式不可改；逐字段严格校验，漏键取默认。
-#[serde(rename_all = "camelCase")]
-struct SettingsFile {
+/// 界面开关与镜像注册表分区；发布模板里现成提供初值，代码不内置默认模板。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ConfigBlock {
     close_to_tray: bool,
     mitm: bool,
     win_rect: [i32; 4],
-    #[serde(rename = "githubPAC")]
-    github_pac: bool,
     /// 上次使用的下载保存目录。
     download_path: String,
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
     download_done_hide_window: bool,
-    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页；缺键按开。
+    /// 浏览器转交的下载开始时自动弹出窗口并切到下载页。
     download_open_page: bool,
+    /// 镜像注册表：settings.json 永久记录。
+    worker_mirrors: Vec<WorkerMirror>,
+}
+
+/// 系统接管状态分区。
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+struct StateBlock {
+    #[serde(rename = "githubPAC")]
+    github_pac: bool,
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
     git_proxy_backup: String,
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
-    last_ip: LastIpTable, // 串发游标，恒全量键位、规范序
-    /// 镜像注册表：settings.json 永久记录。
-    worker_mirrors: Vec<WorkerMirror>,
-    /// 域名压缩能力实测记忆："br"/"zstd"/"gzip"/"deflate"/"none"；查不到即"不知道"=全发后观察记下。
-    encoding_table: HashMap<String, String>,
+}
+
+type EncodingTable = HashMap<String, String>;
+
+trait Block: serde::de::DeserializeOwned + Default {
+    fn validate(self) -> Result<Self, String> {
+        Ok(self)
+    }
+}
+
+impl Block for ConfigBlock {
+    fn validate(self) -> Result<Self, String> {
+        for (i, m) in self.worker_mirrors.iter().enumerate() {
+            if !valid_mirror_url(&m.url) {
+                return Err(format!(
+                    "workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
+                    m.url
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl Block for StateBlock {}
+impl Block for LastIpTable {}
+impl Block for EncodingTable {}
+
+/// 四分区惰性缓存：未访问的区块保留 JSON 原值，直到对应读取函数首次用到才反序列化。
+#[derive(Default)]
+struct LazySettings {
+    raw: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 上次读入或写入的配置值，用于判断内存值是否真的变了（不计键序与空白）。
+    saved_value: Option<serde_json::Value>,
+    config: Option<ConfigBlock>,
+    state: Option<StateBlock>,
+    last_ip: Option<LastIpTable>,
+    encoding_table: Option<EncodingTable>,
+}
+
+macro_rules! lazy_block {
+    ($name:ident, $field:ident, $key:literal, $ty:ty) => {
+        fn $name(&mut self) -> &mut $ty {
+            if self.$field.is_none() {
+                let raw = self.raw_root().remove($key);
+                let val = match raw {
+                    Some(v) => match serde_json::from_value::<$ty>(v)
+                        .map_err(|e| format!("区块 {} 不合法: {e}", $key))
+                        .and_then(|v| Block::validate(v))
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            crate::logger::crash(&format!("[设置] {e}, 按空表运行"));
+                            Default::default()
+                        }
+                    },
+                    None => Default::default(),
+                };
+                self.$field = Some(val);
+            }
+            self.$field.as_mut().unwrap()
+        }
+    };
+}
+
+impl LazySettings {
+    fn raw_root(&mut self) -> &mut serde_json::Map<String, serde_json::Value> {
+        if self.raw.is_none() {
+            let map = match std::fs::read_to_string(settings_path()) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(serde_json::Value::Object(m)) => m,
+                    Ok(_) => {
+                        crate::logger::crash("[设置] settings.json 根必须是 JSON 对象，按空配置运行");
+                        Default::default()
+                    }
+                    Err(e) => {
+                        crate::logger::crash(&format!(
+                            "[设置] settings.json 不是合法 JSON({e}), 按空配置运行"
+                        ));
+                        Default::default()
+                    }
+                },
+                Err(e) => {
+                    crate::logger::crash(&format!(
+                        "[设置] settings.json 读取失败({e}), 按空配置运行"
+                    ));
+                    Default::default()
+                }
+            };
+            let doc = SettingsDoc {
+                config: map.get("config").cloned().unwrap_or_else(empty_obj),
+                state: map.get("state").cloned().unwrap_or_else(empty_obj),
+                last_ip: map.get("lastIp").cloned().unwrap_or_else(empty_obj),
+                encoding_table: map.get("encodingTable").cloned().unwrap_or_else(empty_obj),
+            };
+            self.saved_value = Some(
+                serde_json::to_value(&doc).expect("JSON 序列化不会失败"),
+            );
+            self.raw = Some(map);
+        }
+        self.raw.as_mut().unwrap()
+    }
+
+    lazy_block!(config, config, "config", ConfigBlock);
+    lazy_block!(state, state, "state", StateBlock);
+    lazy_block!(last_ip, last_ip, "lastIp", LastIpTable);
+    lazy_block!(encoding_table, encoding_table, "encodingTable", EncodingTable);
 }
 
 fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-struct SettingsParse {
-    settings: SettingsFile,
-    errors: Vec<String>,
+/// 落盘顶视图：四个区块按固定顺序输出，未加载的区块原样带回。
+#[derive(Serialize)]
+struct SettingsDoc {
+    config: serde_json::Value,
+    state: serde_json::Value,
+    #[serde(rename = "lastIp")]
+    last_ip: serde_json::Value,
+    #[serde(rename = "encodingTable")]
+    encoding_table: serde_json::Value,
 }
 
-fn put_field<T: serde::de::DeserializeOwned>(
-    slot: &mut T,
-    name: &str,
-    value: serde_json::Value,
-    errors: &mut Vec<String>,
-) {
-    match serde_json::from_value::<T>(value) {
-        Ok(v) => *slot = v,
-        Err(e) => errors.push(format!("字段 {name} 不合法: {e}")),
-    }
+fn empty_obj() -> serde_json::Value {
+    serde_json::Value::Object(Default::default())
 }
 
-/// 解析 settings.json：按字段字典匹配，坏字段只回退该字段默认值，其余字段照常生效。
-fn parse_settings(raw: &str) -> SettingsParse {
-    let root: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return SettingsParse {
-                settings: default_settings(),
-                errors: vec![format!("不是合法 JSON: {e}")],
-            };
-        }
+fn build_doc(g: &mut LazySettings) -> Result<SettingsDoc, String> {
+    let raw = g.raw_root().clone();
+    let config = match &g.config {
+        Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+        None => raw.get("config").cloned().unwrap_or_else(empty_obj),
     };
-    let obj = match root {
-        serde_json::Value::Object(m) => m,
-        _ => {
-            return SettingsParse {
-                settings: default_settings(),
-                errors: vec!["根必须是 JSON 对象".to_string()],
-            };
-        }
+    let state = match &g.state {
+        Some(s) => serde_json::to_value(s).map_err(|e| e.to_string())?,
+        None => raw.get("state").cloned().unwrap_or_else(empty_obj),
     };
-    let mut v = SettingsFile {
-        download_open_page: true,
-        ..SettingsFile::default()
+    let last_ip = match &g.last_ip {
+        Some(t) => serde_json::to_value(t).map_err(|e| e.to_string())?,
+        None => raw.get("lastIp").cloned().unwrap_or_else(empty_obj),
     };
-    let mut errors = Vec::new();
-    for (key, value) in obj {
-        match key.as_str() {
-            "closeToTray" => put_field(&mut v.close_to_tray, "closeToTray", value, &mut errors),
-            "mitm" => put_field(&mut v.mitm, "mitm", value, &mut errors),
-            "winRect" => put_field(&mut v.win_rect, "winRect", value, &mut errors),
-            "githubPAC" => put_field(&mut v.github_pac, "githubPAC", value, &mut errors),
-            "downloadPath" => put_field(&mut v.download_path, "downloadPath", value, &mut errors),
-            "downloadDoneHideWindow" => put_field(
-                &mut v.download_done_hide_window,
-                "downloadDoneHideWindow",
-                value,
-                &mut errors,
-            ),
-            "downloadOpenPage" => put_field(
-                &mut v.download_open_page,
-                "downloadOpenPage",
-                value,
-                &mut errors,
-            ),
-            "proxyBackup" => put_field(&mut v.proxy_backup, "proxyBackup", value, &mut errors),
-            "gitProxyBackup" => put_field(
-                &mut v.git_proxy_backup,
-                "gitProxyBackup",
-                value,
-                &mut errors,
-            ),
-            "lastPac" => put_field(&mut v.last_pac, "lastPac", value, &mut errors),
-            "lastIp" => put_field(&mut v.last_ip, "lastIp", value, &mut errors),
-            "workerMirrors" => match serde_json::from_value::<Vec<WorkerMirror>>(value) {
-                Ok(list) => {
-                    let mut ok = true;
-                    for (i, m) in list.iter().enumerate() {
-                        if !valid_mirror_url(&m.url) {
-                            errors.push(format!(
-                                "字段 workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
-                                m.url
-                            ));
-                            ok = false;
-                        }
-                    }
-                    if ok {
-                        v.worker_mirrors = list;
-                    }
-                }
-                Err(e) => errors.push(format!("字段 workerMirrors 不合法: {e}")),
-            },
-            "encodingTable" => put_field(
-                &mut v.encoding_table,
-                "encodingTable",
-                value,
-                &mut errors,
-            ),
-            _ => {}
+    let encoding_table = match &g.encoding_table {
+        Some(t) => {
+            let sorted: std::collections::BTreeMap<&str, &str> =
+                t.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            serde_json::to_value(sorted).map_err(|e| e.to_string())?
         }
-    }
-    SettingsParse { settings: v, errors }
+        None => raw.get("encodingTable").cloned().unwrap_or_else(empty_obj),
+    };
+    Ok(SettingsDoc {
+        config,
+        state,
+        last_ip,
+        encoding_table,
+    })
 }
 
-/// 本次设置未成功装载时使用的默认值（与全新安装一致：内置镜像表、自动打开下载页开）。
-fn default_settings() -> SettingsFile {
-    SettingsFile {
-        worker_mirrors: default_worker_mirrors(),
-        download_open_page: true,
-        ..SettingsFile::default()
-    }
-}
-
+/// 启动钩子：只做系统代理/git 残留自愈，不预读整个 settings.json。
 pub fn load() {
-    let path = settings_path();
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => {
-            let parsed = parse_settings(&raw);
-            apply(parsed.settings);
-            if !parsed.errors.is_empty() {
-                crate::logger::crash(&format!(
-                    "[设置] settings.json 部分内容有误，已按可用字段运行：{}",
-                    parsed.errors.join("; ")
-                ));
-            }
-        }
-        // 全新安装首启落全键位空模板。
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            save_logged();
-        }
-        Err(e) => {
-            apply(default_settings());
-            crate::logger::crash(&format!(
-                "[设置] settings.json 读取失败({e}), 本次以默认设置运行"
-            ));
-        }
-    }
     heal_stale_proxy();
     // git 残留自愈：启动时清掉故障退出的代理/CA 键。
     if !github_pac() {
@@ -779,53 +753,192 @@ pub fn load() {
     }
 }
 
-/// 测试诊断用小解析器。
-#[cfg(test)]
-fn parse(raw: &str) -> SettingsFile {
-    let parsed = parse_settings(raw);
-    assert!(parsed.errors.is_empty(), "测试配置应全部合法: {:?}", parsed.errors);
-    parsed.settings
+/// 模板排版：四区块空行分隔；短数组与镜像对象单行；游标/压缩记忆每键一行。
+fn format_settings(doc: &SettingsDoc) -> String {
+    let root = serde_json::to_value(doc).expect("JSON 序列化不会失败");
+    let obj = root.as_object().expect("settings 根必须是对象");
+    let mut out = String::from("{\n");
+    for (i, (key, val)) in obj.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n\n");
+        }
+        out.push_str("  ");
+        out.push_str(&json_text(key));
+        out.push_str(": ");
+        match val {
+            serde_json::Value::Object(m) => format_section_object(m, 2, &mut out),
+            _ => out.push_str(&format_inline(val)),
+        }
+    }
+    out.push_str("\n}\n");
+    out
 }
 
-#[cfg(test)]
-fn parse_err(raw: &str) -> String {
-    let parsed = parse_settings(raw);
-    assert!(!parsed.errors.is_empty(), "测试配置应解析出错误");
-    parsed.errors.join("; ")
+fn json_text(s: &str) -> String {
+    serde_json::to_string(s).expect("JSON 序列化不会失败")
 }
 
-fn apply(v: SettingsFile) {
-    *state() = v;
-}
-
-/// 保存互斥：快照与写盘全程持锁，防旧快照覆写。
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
-
-/// 带留痕落盘：写盘失败记 crash.log。
-fn save_logged() {
-    if let Err(e) = save() {
-        crate::logger::crash(&format!("[设置] settings.json 落盘失败: {e}"));
+fn format_inline(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => serde_json::to_string(v).expect("JSON 序列化不会失败"),
+        serde_json::Value::Array(a) => {
+            let parts: Vec<String> = a.iter().map(format_inline).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        serde_json::Value::Object(m) => {
+            if m.is_empty() {
+                return "{}".to_string();
+            }
+            let parts: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("{}: {}", json_text(k), format_inline(v)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
     }
 }
 
-fn save() -> Result<(), String> {
-    let _guard = lock(&SAVE_LOCK);
-    save_locked()
+fn format_section_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    indent: usize,
+    out: &mut String,
+) {
+    if obj.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_str("{\n");
+    let pad = " ".repeat(indent + 2);
+    for (i, (k, v)) in obj.iter().enumerate() {
+        out.push_str(&pad);
+        out.push_str(&json_text(k));
+        out.push_str(": ");
+        format_field_value(v, indent + 2, out);
+        if i + 1 < obj.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(&" ".repeat(indent));
+    out.push('}');
 }
 
-/// 调用方已持 SAVE_LOCK 时用此函数，锁不可重入。
-fn save_locked() -> Result<(), String> {
-    let json = serde_json::to_string_pretty(&*state()).map_err(|e| e.to_string())?;
+fn format_field_value(v: &serde_json::Value, indent: usize, out: &mut String) {
+    match v {
+        serde_json::Value::Object(m) => format_section_object(m, indent, out),
+        serde_json::Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.is_object()) => {
+            out.push_str("[\n");
+            let pad = " ".repeat(indent + 2);
+            for (i, item) in a.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&format_inline(item));
+                if i + 1 < a.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
+        _ => out.push_str(&format_inline(v)),
+    }
+}
+
+/// 请求保存：每次改动重置 1 秒等待，静置后再按模板落盘。
+fn schedule_save() {
+    SAVE_WORKER.call_once(|| {
+        std::thread::Builder::new()
+            .name("settings-save".to_string())
+            .spawn(save_worker_loop)
+            .expect("设置保存线程创建失败");
+    });
+    let _guard = lock(&SAVE_LOCK);
+    let mut st = lock(&SAVE_WAIT);
+    st.pending = true;
+    st.deadline = Some(Instant::now() + Duration::from_secs(1));
+    SAVE_CV.notify_one();
+}
+
+fn save_worker_loop() {
+    let mut st = lock(&SAVE_WAIT);
+    loop {
+        while !st.pending {
+            st = SAVE_CV.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        let Some(deadline) = st.deadline else {
+            st.pending = false;
+            continue;
+        };
+        let now = Instant::now();
+        if now < deadline {
+            let (g, _) = SAVE_CV
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            st = g;
+            continue;
+        }
+        drop(st);
+        let guard = lock(&SAVE_LOCK);
+        let mut state = lock(&SAVE_WAIT);
+        let ready = state.pending && state.deadline.is_some_and(|d| Instant::now() >= d);
+        if !ready {
+            drop(state);
+            drop(guard);
+            st = lock(&SAVE_WAIT);
+            continue;
+        }
+        state.pending = false;
+        state.deadline = None;
+        drop(state);
+        if let Err(e) = save_if_changed_locked() {
+            crate::logger::crash(&format!("[设置] settings.json 落盘失败: {e}"));
+        }
+        drop(guard);
+        st = lock(&SAVE_WAIT);
+    }
+}
+
+/// 退出前把尚未落盘的真实改动立即补写一次。
+pub fn flush() {
+    let _guard = lock(&SAVE_LOCK);
+    {
+        let mut st = lock(&SAVE_WAIT);
+        st.pending = false;
+        st.deadline = None;
+    }
+    if let Err(e) = save_if_changed_locked() {
+        crate::logger::crash(&format!("[设置] settings.json 退出落盘失败: {e}"));
+    }
+}
+
+/// 调用方已持 SAVE_LOCK；内存配置值与上次读/写一致时不落盘。
+fn save_if_changed_locked() -> Result<(), String> {
+    // 持设置锁到写完：避免写盘途中又改内存，造成新值提前落盘。
+    let mut g = settings();
+    let doc = build_doc(&mut g)?;
+    let current = serde_json::to_value(&doc).expect("JSON 序列化不会失败");
+    if g.saved_value.as_ref() == Some(&current) {
+        return Ok(());
+    }
+    let json = format_settings(&doc);
     let p = settings_path();
     crate::fsx::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
     // 每次重收紧：rename 后新文件继承目录 ACL，非旧 DACL。
     let _ = crate::winsec::restrict_to_current_user(&p.to_string_lossy());
+    g.saved_value = Some(current);
     Ok(())
 }
 
 fn heal_stale_proxy() {
     // 自愈门：开关开着或有备份才碰注册表——关 + 无备份 = 从没摸过系统 PAC。
-    let touched = github_pac() || !state().proxy_backup.trim().is_empty();
+    let (touched, last) = {
+        let mut g = settings();
+        let st = g.state();
+        (st.github_pac || !st.proxy_backup.trim().is_empty(), st.last_pac.clone())
+    };
     if !touched {
         return;
     }
@@ -833,7 +946,6 @@ fn heal_stale_proxy() {
         return;
     };
     let cur = get_auto_config_url(&key);
-    let last = state().last_pac.clone();
     if cur.is_empty() || !pac_is_ours(&cur, &last) {
         // 干净或别家的 PAC 不碰，留给 ensure_system_proxy。
         return;
@@ -1276,7 +1388,7 @@ fn ensure_git_proxy() -> String {
     }
     let had_backup = backups.iter().any(|b| !b.is_empty());
     if had_backup {
-        state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
+        settings().state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
         if let Err(e) = git_edit_key(key, GitEdit::Set(ours.to_string())) {
@@ -1313,7 +1425,8 @@ fn remove_git_proxy() -> String {
         Err(_) => return "git 不可用, 跳过清理".to_string(),
     };
     let ours = git_proxy_url();
-    let backups: Vec<String> = state()
+    let backups: Vec<String> = settings()
+        .state()
         .git_proxy_backup
         .split(GIT_BACKUP_SEP)
         .map(|s| s.to_string())
@@ -1340,8 +1453,11 @@ fn remove_git_proxy() -> String {
             touched = true;
         }
     }
-    state().git_proxy_backup = String::new();
-    save_logged();
+    let had_backup = !settings().state().git_proxy_backup.is_empty();
+    if had_backup {
+        settings().state().git_proxy_backup = String::new();
+        schedule_save();
+    }
     if touched {
         "git 代理已还原".to_string()
     } else {
@@ -1350,20 +1466,21 @@ fn remove_git_proxy() -> String {
 }
 
 pub fn last_ips() -> Vec<(String, String)> {
-    state().last_ip.0.clone()
+    settings().last_ip().0.clone()
 }
 
 /// 记录驻留 IP 并同步落盘。
 pub fn set_last_ips(marks: Vec<(String, String)>) {
     let next = LastIpTable::from_marks(marks);
     {
-        let mut st = state();
-        if st.last_ip == next {
+        let mut g = settings();
+        let st = g.last_ip();
+        if st == &next {
             return;
         }
-        st.last_ip = next;
+        *st = next;
     }
-    save_logged();
+    schedule_save();
 }
 
 pub fn autostart_enabled() -> bool {
@@ -1414,22 +1531,22 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 }
 
 pub fn worker_mirrors() -> Vec<WorkerMirror> {
-    state().worker_mirrors.clone()
+    settings().config().worker_mirrors.clone()
 }
 
-/// 测试专用整表覆盖（隔离用）：生产走 set_worker_mirrors（校验+差集+探测）。
+/// 测试专用整表覆盖（隔离用，只改内存）：生产走 set_worker_mirrors。
 #[cfg(test)]
 pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
-    state().worker_mirrors = list;
-    save_logged();
+    let mut g = settings();
+    g.config().worker_mirrors = list;
 }
 
-/// 整表保存：校验并落盘，返回新增地址（调用方触发用法探测）。
+/// 整表更新：校验并请求落盘，返回新增地址（调用方触发用法探测）。
 pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String> {
-    // 读旧表/写新表须同一把锁；写完先放锁再 save()，避免自锁。
     let mut norm: Vec<WorkerMirror> = Vec::new();
-    let (result, old_snapshot) = {
-        let mut guard = state();
+    let (added, changed) = {
+        let mut g = settings();
+        let guard = g.config();
         let old_snapshot = guard.worker_mirrors.clone();
         for w in list {
             if w.url.trim().is_empty() {
@@ -1460,15 +1577,14 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
             .map(|w| w.url.clone())
             .filter(|u| !old_snapshot.iter().any(|o| o.url == *u))
             .collect();
+        let changed = guard.worker_mirrors != norm;
         guard.worker_mirrors = norm;
-        (added, old_snapshot)
+        (added, changed)
     };
-    if let Err(e) = save() {
-        // 落盘失败回滚内存，与开关写法同语义。
-        state().worker_mirrors = old_snapshot;
-        return Err(e);
+    if changed {
+        schedule_save();
     }
-    Ok(result)
+    Ok(added)
 }
 
 /// 写入单条镜像的用法模板（探测命中时调用）并落盘。
@@ -1486,15 +1602,19 @@ pub fn set_mirror_invalid(url: &str, bad: bool) {
 
 fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
     let u = url.trim().trim_end_matches('/');
-    {
-        let mut g = state();
+    let changed = {
+        let mut g = settings();
         // 全程持锁原地改，避免并发保存的条目被整表回退。
-        let Some(w) = g.worker_mirrors.iter_mut().find(|w| w.url == u) else {
+        let Some(w) = g.config().worker_mirrors.iter_mut().find(|w| w.url == u) else {
             return;
         };
+        let before = w.clone();
         f(w);
+        *w != before
+    };
+    if changed {
+        schedule_save();
     }
-    save_logged();
 }
 
 /// Encoding ↔ settings.json 存储串的单份对照表（读/写两侧共用；Any 无码不落盘）。
@@ -1508,7 +1628,7 @@ const ENCODING_CODES: &[(Encoding, &str)] = &[
 /// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate" 四态；查不到（含旧档遗留 "none"）即"不知道"（Any）。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
-    match state().encoding_table.get(&h).map(|s| s.as_str()) {
+    match settings().encoding_table().get(&h).map(|s| s.as_str()) {
         Some(code) => ENCODING_CODES
             .iter()
             .find(|(_, s)| *s == code)
@@ -1518,49 +1638,55 @@ pub fn encoding_of(host: &str) -> Encoding {
     }
 }
 
-/// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
-fn record_encoding(host: &str, enc: Encoding) -> bool {
+fn record_in(table: &mut EncodingTable, host: &str, enc: Encoding) -> bool {
     // Any 无对照码（"不知道"不落盘），写侧不记。
     let Some((_, value)) = ENCODING_CODES.iter().find(|(e, _)| *e == enc) else {
         return false;
     };
     let h = host.to_ascii_lowercase();
-    let mut g = state();
     // 已有结论（含用户手填）不覆盖——既去重又防覆盖。
-    if g.encoding_table.contains_key(&h) {
+    if table.contains_key(&h) {
         return false;
     }
-    g.encoding_table.insert(h, value.to_string());
+    table.insert(h, value.to_string());
     true
 }
 
-/// 观察记表：内存写入后原子落盘。返回是否真的记了新值（供日志）。
+/// 仅改内存表、不落盘：仅在"不知道"时写，去重、不覆盖已有值。返回是否新记。
+fn record_encoding(host: &str, enc: Encoding) -> bool {
+    let mut g = settings();
+    record_in(g.encoding_table(), host, enc)
+}
+
+/// 观察记表：内存写入后请求延迟落盘。返回是否真的记了新值（供日志）。
 pub fn note_encoding(host: &str, enc: Encoding) -> bool {
     if !record_encoding(host, enc) {
         return false;
     }
-    save_logged();
+    schedule_save();
     true
 }
 
 /// 测试专用：只改内存不落盘（避免测试写真实 settings.json）。
 #[cfg(test)]
 pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
-    record_encoding(host, enc)
+    let mut g = settings();
+    let table = g.encoding_table.get_or_insert_with(Default::default);
+    record_in(table, host, enc)
 }
 
 /// 测试专用：清空压缩能力表（隔离用，不落盘）。
 #[cfg(test)]
 pub fn clear_encoding_table() {
-    state().encoding_table.clear();
+    settings().encoding_table = Some(EncodingTable::default());
 }
 
 /// 测试专用：写一条压缩能力（隔离用，不落盘）。
 #[cfg(test)]
 pub fn set_encoding_for_test(host: &str, value: &str) {
-    state()
-        .encoding_table
-        .insert(host.to_ascii_lowercase(), value.to_string());
+    let mut g = settings();
+    let table = g.encoding_table.get_or_insert_with(Default::default);
+    table.insert(host.to_ascii_lowercase(), value.to_string());
 }
 
 #[cfg(test)]

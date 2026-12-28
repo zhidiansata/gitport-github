@@ -1,8 +1,9 @@
 //! 存储策略：域名/路径分类、夹层与容量、入库资格（状态码/类型门/首页闸门页检查）、首页 7 天过期。
-//! 容量只在入库时检查，超限按访问时间从旧到新淘汰；正常命中与刷新时间戳不增加容量，不做常驻后台清扫。
+//! 容量只在入库时检查，超限按时间戳从旧到新淘汰；正常命中与刷新时间戳不增加容量，不做常驻后台清扫。
 //! 数据库读写全部通过 cache_db 工具包完成。
 
 use super::cache_db;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 各资产夹层的独立逻辑容量上限（按 SUM(meta.size) 统计，互不挤占）：githubassets 15MiB、viewscreen 1.5MiB、主站 worker 100KiB。
@@ -84,45 +85,12 @@ pub(crate) fn kind(host: &str, path: &str) -> Option<Kind> {
     classify(host, path).map(|(k, _)| k)
 }
 
-/// 首页快照保鲜期（毫秒）：7 天；以入库时间 created_at 判定，避免常访问页面永不更新。
+/// 首页快照保鲜期（毫秒）：7 天；以 meta.ts 判定，避免常访问页面永不更新。
 const HOME_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-/// 入库时顺带清理过期 keep 条目的最小间隔：1 小时。
-const KEEP_SWEEP_INTERVAL_MS: u64 = 60 * 60 * 1000;
-
-static LAST_KEEP_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 过期判定（纯函数供钉子）：时间戳超保鲜期 = 过期；ts=0 保守按不过期。
 pub(crate) fn is_expired(ts_ms: u64, now_ms: u64) -> bool {
     ts_ms != 0 && now_ms.saturating_sub(ts_ms) > HOME_TTL_MS
-}
-
-/// 顺带清扫节流判定（纯函数供钉子）：从未清扫，或距上次已满一小时。
-fn keep_sweep_due(last_ms: u64, now_ms: u64) -> bool {
-    last_ms == 0 || now_ms.saturating_sub(last_ms) >= KEEP_SWEEP_INTERVAL_MS
-}
-
-/// 入库时顺带触发一轮 keep 过期清理（最多一小时一次，不做常驻后台清扫）。
-fn maybe_sweep_keep() {
-    let now = crate::util::now_ms();
-    let last = LAST_KEEP_SWEEP_MS.load(Ordering::Relaxed);
-    if !keep_sweep_due(last, now) {
-        return;
-    }
-    if LAST_KEEP_SWEEP_MS
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    sweep_keep();
-}
-
-/// 入库时顺带清扫过期超过一小时的 keep 条目，最多一小时扫一次。
-pub(crate) fn sweep_keep() {
-    let cutoff = crate::util::now_ms()
-        .saturating_sub(HOME_TTL_MS)
-        .saturating_sub(KEEP_SWEEP_INTERVAL_MS);
-    let _ = cache_db::sweep_keep(cutoff);
 }
 
 /// 取响应头里的某个值（按名字大小写不敏感，返回第一个）。
@@ -237,14 +205,9 @@ pub(crate) fn put(
     }
     let headers_json = serde_json::to_vec(&stored).map_err(|e| e.to_string())?;
     cache_db::store(url, shelf, headers_json, body.to_vec(), shelf_cap(shelf))?;
-    maybe_sweep_keep();
     Ok(true)
 }
 
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/cache/store.rs"]
 mod store_tests;
-
-#[cfg(test)]
-#[path = "../../../tests/server/mitm/cache/manage.rs"]
-mod manage_tests;

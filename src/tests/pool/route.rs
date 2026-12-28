@@ -224,6 +224,22 @@ fn cursor_keys_follow_routes() {
     assert!(!keys.contains(&"githubassets.com".to_string()));
 }
 
+#[test]
+fn serial_install_keeps_only_non_empty_known_cursors() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
+    let key = cursor_keys()[0].clone();
+    crate::robot::hands::serial_install(&[(key.clone(), String::new())]);
+    assert_eq!(crate::robot::hands::cursor_of(&key), None);
+    crate::robot::hands::serial_install(&[(key.clone(), "1.1.1.1".to_string())]);
+    assert_eq!(
+        crate::robot::hands::cursor_of(&key).as_deref(),
+        Some("1.1.1.1")
+    );
+}
+
 /// 坏键在校验期就拒绝：空、缺域名、通配不在开头、带协议/路径。
 #[test]
 fn invalid_rows_are_rejected() {

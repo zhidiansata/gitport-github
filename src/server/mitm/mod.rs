@@ -1,4 +1,4 @@
-//! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发与黑洞看门狗；分诊见 switchboard 总机。
+//! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发；分诊见 switchboard 总机。
 use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::config;

@@ -427,12 +427,12 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
         "前提: 游标驻留 head"
     );
 
-    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选（统一记账 note_failure）。
+    // 失败:游标直接删键+该 IP 延迟清 0 沉底，而不是填下一个候选（统一记账 note_failure）。
     crate::pool::note_failure("github.com", &head, None).await;
     assert_eq!(
-        crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(""),
-        "失败后游标应清空(空串), 下次按延迟重选"
+        crate::robot::hands::cursor_of(&key),
+        None,
+        "失败后游标应删除, 下次按延迟重选"
     );
     let latency = route::dial_targets("github.com")
         .unwrap()

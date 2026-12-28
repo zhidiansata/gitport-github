@@ -32,7 +32,7 @@ bytes = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 # 镜像模板 {url_enc} 的百分号编码。
 percent-encoding = "2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

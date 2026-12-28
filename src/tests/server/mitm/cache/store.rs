@@ -1,4 +1,4 @@
-//! 库存层钉子：roundtrip 与收录门 / 夹层分流 / LRU 淘汰保新 / 在途合并 / 命中刷新访问时间 / TTL；每个用例独立临时缓存库，全局状态用例共用一把锁串行。
+//! 库存层钉子：roundtrip 与收录门 / 夹层分流 / LRU 淘汰保新 / 在途合并 / 命中刷新统一时间戳 / TTL；每个用例独立临时缓存库，全局状态用例共用一把锁串行。
 
 use super::*;
 use super::super::{begin, finish, mark_touch, serve_via, wait, Cached, PENDING};
@@ -11,7 +11,7 @@ use std::sync::MutexGuard;
 /// 直接把库里的行包装成响应快照，供存储层钉子使用（命中登记时间戳由 mod.rs 负责，这里按需显式调 mark_touch）。
 fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
     let row = cache_db::get(url)?;
-    let ts = cache_db::test_support::test_accessed_at(url).unwrap_or(0);
+    let ts = row.ts;
     Some((
         Cached {
             status: 200,
@@ -22,10 +22,10 @@ fn take(url: &str, _touch: bool) -> Option<(Cached, u64)> {
     ))
 }
 
-/// 把某条 meta.accessed_at 拨回一小时前，构造“旧条目”供 LRU 用例使用。
+/// 把某条 meta.ts 拨回一小时前，构造“旧条目”供 LRU 用例使用。
 fn backdate(url: &str) {
     let past = crate::util::now_ms().saturating_sub(3600 * 1000);
-    cache_db::test_support::test_set_accessed(url, past);
+    cache_db::test_support::test_set_ts(url, past);
 }
 
 fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
@@ -190,7 +190,7 @@ async fn pending_merge_and_finish() {
     cleanup(&dir);
 }
 
-/// 命中登记：读路径成功读到条目后记 URL，写线程批量刷新时同一批统一写最新时间戳；首页命中同样刷新 accessed_at，但过期按 created_at 判。
+/// 命中登记：资产读路径成功读到条目后记 URL，写线程批量刷新时同一批统一写最新时间戳。
 #[test]
 fn hit_marks_touch_and_batch_flush_uses_same_latest_timestamp() {
     let (dir, _g) = own_dir("touch");
@@ -200,32 +200,34 @@ fn hit_marks_touch_and_batch_flush_uses_same_latest_timestamp() {
     let _ = put(b, "github.githubassets.com", 200, &js_hdrs(), b"b");
     backdate(a);
     backdate(b);
-    let before = cache_db::test_support::test_accessed_at(a).unwrap();
+    let before = cache_db::test_support::test_ts(a).unwrap();
     assert!(cache_db::get(a).is_some(), "a 应命中");
     mark_touch(a);
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert!(cache_db::get(b).is_some(), "b 应命中");
     mark_touch(b);
     cache_db::test_support::flush_touch_now();
-    let after_a = cache_db::test_support::test_accessed_at(a).unwrap();
-    let after_b = cache_db::test_support::test_accessed_at(b).unwrap();
-    assert!(after_a > before, "命中后批量刷新应把 accessed_at 刷到现在");
+    let after_a = cache_db::test_support::test_ts(a).unwrap();
+    let after_b = cache_db::test_support::test_ts(b).unwrap();
+    assert!(after_a > before, "命中后批量刷新应把 meta.ts 刷到现在");
     assert_eq!(after_a, after_b, "同一批任务落库统一写同一个最新时间戳");
+    cleanup(&dir);
+}
 
-    // 首页命中同样登记更新时间戳；保鲜期按 created_at 判，不受命中刷新影响。
-    let home = "https://github.com/";
-    let _ = put(home, "github.com", 200, &html_hdrs(), b"<html></html>");
-    let stale = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
-    cache_db::test_support::test_set_accessed(home, stale);
-    cache_db::test_support::test_set_created(home, stale);
-    let row = cache_db::get(home).expect("首页应命中");
-    mark_touch(home);
-    cache_db::test_support::flush_touch_now();
-    assert!(
-        cache_db::test_support::test_accessed_at(home).unwrap() > stale,
-        "首页命中应刷新 accessed_at"
-    );
-    assert!(is_expired(row.created_at, crate::util::now_ms()), "保鲜期仍按入库时间判");
+/// 首页覆盖入库刷新 ts（后台更新后重新计时）；资产覆盖入库同样刷新 ts。
+#[test]
+fn keep_upsert_refreshes_ts() {
+    let (dir, _g) = own_dir("keep-refresh");
+    let url = "https://github.com/";
+    let _ = put(url, "github.com", 200, &html_hdrs(), b"<html>old</html>");
+    let old = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
+    cache_db::test_support::test_set_ts(url, old);
+    let _ = put(url, "github.com", 200, &html_hdrs(), b"<html>new</html>");
+    let ts = cache_db::test_support::test_ts(url).unwrap();
+    assert!(ts > old, "首页重新入库应刷新 meta.ts: old={old} now={ts}");
+    assert!(!is_expired(ts, crate::util::now_ms()), "刷新后不应仍被判定过期");
+    let (hit, _) = take(url, true).expect("更新后应命中");
+    assert_eq!(hit.body, &b"<html>new</html>"[..]);
     cleanup(&dir);
 }
 
@@ -245,14 +247,13 @@ fn take_returns_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");
     let url = "https://github.com/";
     let _ = put(url, "github.com", 200, &html_hdrs(), b"<html></html>");
-    // 入库时间拨旧 8 天（首页保鲜期 7 天，已过期）。
+    // 时间戳拨旧 8 天（首页保鲜期 7 天，已过期）。
     let stale_ms = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
-    cache_db::test_support::test_set_accessed(url, stale_ms);
-    cache_db::test_support::test_set_created(url, stale_ms);
+    cache_db::test_support::test_set_ts(url, stale_ms);
     let row = cache_db::get(url).expect("过期条目照样交旧（先顶上）");
     assert_eq!(row.body, b"<html></html>");
-    assert!((row.created_at as i64 - stale_ms as i64).abs() < 5000, "返回的入库时间应等于 meta.created_at");
-    assert!(is_expired(row.created_at, crate::util::now_ms()), "8 天前应判过期");
+    assert!((row.ts as i64 - stale_ms as i64).abs() < 5000, "返回的时间戳应等于 meta.ts");
+    assert!(is_expired(row.ts, crate::util::now_ms()), "8 天前应判过期");
     cleanup(&dir);
 }
 

@@ -71,7 +71,7 @@ pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
     cache_db::init(&root, log);
 }
 
-/// 正常退出：排空写队列、刷完访问时间、WAL checkpoint 并关闭缓存库。
+/// 正常退出：排空写队列、刷完时间戳、WAL checkpoint 并关闭缓存库。
 pub(crate) fn shutdown() {
     cache_db::shutdown();
 }
@@ -96,26 +96,22 @@ pub(in crate::server::mitm) async fn get(
     let switchboard::Ctx { log, req, host, path, .. } = *ctx;
     let kind = store::kind(host, path)?;
     let url = format!("https://{host}{path}");
-    // 读取优先查数据库；只有读到才算命中，命中后把 URL 记入时间戳更新任务表（不写库）。
+    // 读取优先查数据库；只有读到才算命中，命中后先把缓存响应交回浏览器。
     if let Some(row) = cache_db::get(&url) {
-        mark_touch(&url);
-        if matches!(&kind, store::Kind::Home)
-            && store::is_expired(row.created_at, crate::util::now_ms())
-        {
-            if let Err(e) = cache_db::delete(&url) {
-                (log)(&format!("[缓存] 过期条目删除失败: {e}"));
-            }
-            (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
-        }
+        let ts = row.ts;
         let cached = Cached {
             status: 200,
             hdrs: row.headers,
             body: Bytes::from(row.body),
         };
-        return Some(Ok((
-            response_from_strings(cached.status, &cached.hdrs, cached.body),
-            "store",
-        )));
+        let resp = response_from_strings(cached.status, &cached.hdrs, cached.body);
+        if matches!(&kind, store::Kind::Home) {
+            // 首页命中不登记时间戳更新任务；交旧响应后在后台核对条目时间并按需更新。
+            spawn_home_recheck(ctx, url, ts);
+        } else {
+            mark_touch(&url);
+        }
+        return Some(Ok((resp, "store")));
     }
     Some(match kind {
         store::Kind::Home => serve_home(ctx, &url, host, log).await,
@@ -125,6 +121,66 @@ pub(in crate::server::mitm) async fn get(
 }
 
 // 首页随请求行：直连腿（direct_full）拉取 → 收成一份响应数据 → 交 store.rs 一份、浏览器一份
+
+/// 首页缓存命中后后台核对条目时间：过期才用本次请求头重拉首页并入库，失败只记日志。
+fn spawn_home_recheck(ctx: &switchboard::Ctx<'_>, url: String, ts: u64) {
+    let log = ctx.log.clone();
+    let host = ctx.host.to_string();
+    let method = ctx.out.method().clone();
+    let uri = ctx.out.uri().clone();
+    let headers = ctx.out.headers().clone();
+    let replay = ctx.replay.clone();
+    let info = ctx.info.clone();
+    tokio::spawn(async move {
+        if !store::is_expired(ts, crate::util::now_ms()) {
+            return;
+        }
+        (log)("[缓存] 首页快照过期, 后台更新中");
+        let mut out = match hyper::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(crate::server::upstream::empty_body())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                (log)(&format!("[缓存] 首页后台更新请求构造失败({e})"));
+                return;
+            }
+        };
+        *out.headers_mut() = headers;
+        let resp = match switchboard::get_direct(&log, &out, &host, &info, &replay).await {
+            Ok(r) => r,
+            Err(e) => {
+                (log)(&format!("[缓存] 首页后台更新失败({e})"));
+                return;
+            }
+        };
+        let (parts, body) = resp.into_parts();
+        let collected = match super::fetch::collect_stall_bounded(
+            body,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                (log)(&format!("[缓存] 首页后台收体失败({e})"));
+                return;
+            }
+        };
+        let status = parts.status.as_u16();
+        if status != 200 {
+            (log)(&format!("[缓存] 首页后台更新放弃(状态 {status})"));
+            return;
+        }
+        let hdrs = header_pairs(&parts.headers);
+        match store::put(&url, &host, status, &hdrs, &collected) {
+            Ok(true) => (log)("[缓存] 首页快照后台更新完成"),
+            Ok(false) => (log)("[缓存] 首页后台更新未入库(非缓存域)"),
+            Err(e) => (log)(&format!("[缓存] 首页后台更新未落盘({e})")),
+        }
+    });
+}
 
 async fn serve_home(
     ctx: &switchboard::Ctx<'_>,
@@ -213,7 +269,7 @@ async fn serve_assets(
                 .await
                 .map_err(|e| format!("要通道失败: {e}"))?;
             let (st, hdrs, body) =
-                super::fetch::fetch_retried(&up, &h, &u, referer.as_deref(), &[], &lg).await?;
+                super::fetch::fetch_once(&up, &h, &u, referer.as_deref(), &[], &lg).await?;
             Ok(Cached { status: st, hdrs, body })
         }
     })

@@ -8,28 +8,69 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
-/// 旧档 parse 往返不得丢 workerMirrors 与其余字段。
+fn parse_root(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
+    match root {
+        serde_json::Value::Object(m) => Ok(m),
+        _ => Err("根必须是 JSON 对象".to_string()),
+    }
+}
+
+fn parse_block<T: Block>(raw: &str, key: &str) -> Result<T, String> {
+    match parse_root(raw)?.get(key) {
+        Some(v) => serde_json::from_value::<T>(v.clone())
+            .map_err(|e| format!("区块 {key} 不合法: {e}"))
+            .and_then(|v| Block::validate(v)),
+        None => Ok(T::default()),
+    }
+}
+
+fn parse_config(raw: &str) -> ConfigBlock {
+    parse_block(raw, "config").unwrap()
+}
+
+fn parse_state(raw: &str) -> StateBlock {
+    parse_block(raw, "state").unwrap()
+}
+
+fn parse_last_ip(raw: &str) -> LastIpTable {
+    parse_block(raw, "lastIp").unwrap()
+}
+
+/// 四分区模板解析往返不得丢 workerMirrors 与其他分区。
 #[test]
 fn parse_keeps_mirrors() {
     let raw = r#"{
-  "closeToTray": true,
-  "mitm": true,
-  "winRect": [523, 388, 1784, 1271],
-  "githubPAC": true,
-  "downloadPath": "D:\\下载\\Programs",
-  "downloadDoneHideWindow": true,
-  "proxyBackup": "",
-  "gitProxyBackup": "",
-  "lastPac": "http://127.0.0.1:7811/proxy.pac",
+  "config": {
+    "closeToTray": true,
+    "mitm": true,
+    "winRect": [523, 388, 1784, 1271],
+    "downloadPath": "D:\\下载\\Programs",
+    "downloadDoneHideWindow": true,
+    "downloadOpenPage": true,
+    "workerMirrors": [
+      {"url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false},
+      {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": false}
+    ]
+  },
+  "state": {
+    "githubPAC": true,
+    "proxyBackup": "",
+    "gitProxyBackup": "",
+    "lastPac": "http://127.0.0.1:7811/proxy.pac"
+  },
   "lastIp": {"github.com": "20.205.243.166"},
-  "workerMirrors": [
-    {"url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false},
-    {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": false}
-  ]
+  "encodingTable": {"github.com": "gzip"}
 }"#;
-    let f = parse(raw);
-    assert_eq!(f.worker_mirrors.len(), 2, "镜像条目不得丢失");
-    assert!(f.worker_mirrors.iter().any(|m| m.url.contains("187920")));
+    let cfg = parse_config(raw);
+    assert_eq!(cfg.worker_mirrors.len(), 2, "镜像条目不得丢失");
+    assert!(cfg.worker_mirrors.iter().any(|m| m.url.contains("187920")));
+    let st = parse_state(raw);
+    assert!(st.github_pac, "githubPAC 应住在 state 分区");
+    assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
+    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
 /// 备份判定：别家同形态 PAC 要备份，last_pac 与正要写的不算。
@@ -148,13 +189,17 @@ fn last_ip_preserved_before_routes_load() {
         .unwrap_or_else(|p| p.into_inner());
     // 装空表 = 路由还没装载。
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    let v = parse(
-        r#"{"closeToTray":true,"mitm":true,"winRect":[0,0,800,600],"githubPAC":true,
-                "lastIp":{"edge/content":"185.199.110.133","core/all":"20.27.177.114"}}"#,
-    );
-    assert!(v.close_to_tray && v.mitm && v.github_pac, "其他字段被连坐");
-    // 对象形态顺序不保证，只验内容原样保留。
-    let mut marks = v.last_ip.0.to_vec();
+    let raw = r#"{
+            "config": {"closeToTray":true,"mitm":true,"winRect":[0,0,800,600]},
+            "state": {"githubPAC":true},
+            "lastIp": {"edge/content":"185.199.110.133","core/all":"20.27.177.114","empty/key":""}
+        }"#;
+    let cfg = parse_config(raw);
+    assert!(cfg.close_to_tray && cfg.mitm, "其他字段被连坐");
+    assert!(parse_state(raw).github_pac);
+    let v = parse_last_ip(raw);
+    // 对象形态顺序不保证，只验非空内容原样保留、空串丢弃。
+    let mut marks = v.0.to_vec();
     marks.sort();
     assert_eq!(
         marks,
@@ -162,37 +207,29 @@ fn last_ip_preserved_before_routes_load() {
             ("core/all".to_string(), "20.27.177.114".to_string()),
             ("edge/content".to_string(), "185.199.110.133".to_string()),
         ],
-        "路由表未装载时应原样保留"
+        "路由表未装载时应保留非空游标并丢弃空串"
     );
 
     // 整段缺失 = 空表。
-    let none = parse(r#"{"mitm":true}"#);
-    assert!(none.mitm);
-    assert!(none.last_ip.0.is_empty());
+    let cfg = parse_config(r#"{"config":{"mitm":true}}"#);
+    assert!(cfg.mitm);
+    assert!(parse_last_ip("{}").0.is_empty());
 }
 
-/// 路由表装好之后：按路由表顺序规范化，缺位补空串，表外旧键丢弃。
+/// 路由表装好之后：只保留真实命中过的非空游标，不补齐空键，表外旧键丢弃。
 #[test]
 fn last_ip_canonicalizes_once_routes_are_loaded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    let v = parse(r#"{"lastIp":{"core/all":"1.1.1.1","stale/key":"9.9.9.9"}}"#);
-    let marks = v.last_ip.0.to_vec();
-    let expect = crate::robot::route::cursor_keys();
-    assert_eq!(marks.len(), expect.len(), "应铺满路由键位");
-    assert_eq!(marks[0].0, expect[0]);
-    assert!(
-        marks.iter().all(|(k, _)| k != "stale/key"),
-        "路由表外的旧键应丢: {marks:?}"
+    let keys = crate::robot::route::cursor_keys();
+    let first = keys[0].clone();
+    let raw = format!(
+        r#"{{"lastIp":{{"{first}":"140.82.114.6","core/all":"1.1.1.1","stale/key":"9.9.9.9","empty":" "}}}}"#
     );
-    assert!(
-        marks
-            .iter()
-            .all(|(_, ip)| ip != "1.1.1.1" && ip != "9.9.9.9"),
-        "旧键的值不再沿用"
-    );
+    let v = parse_last_ip(&raw);
+    assert_eq!(v.0, vec![(first, "140.82.114.6".to_string())]);
 }
 
 #[test]
@@ -203,70 +240,176 @@ fn save_emits_full_schema_in_canonical_order() {
     crate::robot::route_store::install_seed_routes();
     let keys = crate::robot::route::cursor_keys();
     let first = keys[0].clone();
-    let f = SettingsFile {
+    let cfg = ConfigBlock {
         close_to_tray: true,
         mitm: false,
         win_rect: [1, 2, 3, 4],
-        github_pac: false,
         download_path: String::new(),
         download_done_hide_window: false,
         download_open_page: true,
-        proxy_backup: String::new(),
-        git_proxy_backup: String::new(),
-        last_pac: String::new(),
-        last_ip: LastIpTable::from_marks(vec![(first.clone(), "140.82.114.6".to_string())]),
         worker_mirrors: vec![WorkerMirror {
             url: "https://my.worker".to_string(),
             on: true,
             template: String::new(),
             invalid: false,
         }],
-        encoding_table: std::collections::HashMap::new(),
     };
-    let json = serde_json::to_string_pretty(&f).unwrap();
+    let st = StateBlock {
+        github_pac: false,
+        ..Default::default()
+    };
+    let last_ip = LastIpTable::from_marks(vec![(first.clone(), "140.82.114.6".to_string())]);
+    let mut g = LazySettings {
+        raw: Some(Default::default()),
+        saved_value: None,
+        config: Some(cfg),
+        state: Some(st),
+        last_ip: Some(last_ip.clone()),
+        encoding_table: Some(Default::default()),
+    };
+    let doc = build_doc(&mut g).unwrap();
+    let json = format_settings(&doc);
+    assert_eq!(
+        json,
+        format!(
+            r#"{{
+  "config": {{
+    "closeToTray": true,
+    "mitm": false,
+    "winRect": [1, 2, 3, 4],
+    "downloadPath": "",
+    "downloadDoneHideWindow": false,
+    "downloadOpenPage": true,
+    "workerMirrors": [
+      {{ "url": "https://my.worker", "on": true, "template": "", "invalid": false }}
+    ]
+  }},
+
+  "state": {{
+    "githubPAC": false,
+    "proxyBackup": "",
+    "gitProxyBackup": "",
+    "lastPac": ""
+  }},
+
+  "lastIp": {{
+    "{first}": "140.82.114.6"
+  }},
+
+  "encodingTable": {{}}
+}}
+"#
+        ),
+        "落盘应按模板排版并只写非空游标"
+    );
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(saved.get("githubPAC").is_some(), "落盘键名必须是 githubPAC: {json}");
-    assert!(saved.get("githubPac").is_none(), "不得写成 githubPac: {json}");
-    assert_eq!(
-        saved["lastIp"][&first], "140.82.114.6",
-        "落盘应按路由键序且保留值:\n{json}"
-    );
-    assert_eq!(
-        f.last_ip.0.len(),
-        keys.len(),
-        "落盘 schema 应覆盖全部路由键"
-    );
+    assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
     // 落盘 → 再读必须回同值（写读闭环）
-    let back = parse(&json);
-    assert_eq!(back.last_ip.0, f.last_ip.0);
-    assert_eq!(back.win_rect, [1, 2, 3, 4]);
+    let back_cfg: ConfigBlock = parse_block(&json, "config").unwrap();
+    let back_st: StateBlock = parse_block(&json, "state").unwrap();
+    let back_ip: LastIpTable = parse_block(&json, "lastIp").unwrap();
+    assert_eq!(back_ip.0, last_ip.0);
+    assert_eq!(back_cfg.win_rect, [1, 2, 3, 4]);
+    assert_eq!(back_cfg.worker_mirrors.len(), 1);
+    assert!(!back_st.github_pac);
+    assert_eq!(saved["lastIp"][&first], "140.82.114.6");
 }
 
 #[test]
-fn bad_field_defaults_only_itself() {
+fn unloaded_sections_preserved_without_parsing() {
+    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+        r#"{
+            "config": {"mitm": true, "winRect": [1, 2, 3, 4]},
+            "state": {"githubPAC": true},
+            "lastIp": {"github.com": "1.2.3.4"},
+            "encodingTable": {"a.example": "br"}
+        }"#,
+    )
+    .unwrap();
+    let mut g = LazySettings {
+        raw: Some(raw),
+        saved_value: None,
+        config: None,
+        state: Some(StateBlock {
+            github_pac: false,
+            ..Default::default()
+        }),
+        last_ip: None,
+        encoding_table: None,
+    };
+    let doc = build_doc(&mut g).unwrap();
+    let json = format_settings(&doc);
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved["config"]["mitm"], true, "未加载的 config 应原样带回");
+    assert_eq!(saved["state"]["githubPAC"], false, "已加载的 state 应输出新值");
+    assert_eq!(saved["lastIp"]["github.com"], "1.2.3.4");
+    assert_eq!(saved["encodingTable"]["a.example"], "br");
+    assert!(g.config.is_none(), "保存不应顺带加载 config");
+    assert!(g.last_ip.is_none(), "保存不应顺带加载 lastIp");
+    assert!(g.encoding_table.is_none(), "保存不应顺带加载 encodingTable");
+}
+
+/// 加载只是解析不同排版/键序，不应被当成内存值变化。
+#[test]
+fn compact_layout_with_same_values_is_unchanged_after_load() {
+    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+        r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"lastIp":{},"encodingTable":{}}"#,
+    )
+    .unwrap();
+    let doc = SettingsDoc {
+        config: raw.get("config").unwrap().clone(),
+        state: raw.get("state").unwrap().clone(),
+        last_ip: raw.get("lastIp").unwrap().clone(),
+        encoding_table: raw.get("encodingTable").unwrap().clone(),
+    };
+    let saved = serde_json::to_value(&doc).unwrap();
+    let mut g = LazySettings {
+        raw: Some(raw),
+        saved_value: Some(saved.clone()),
+        config: None,
+        state: None,
+        last_ip: None,
+        encoding_table: None,
+    };
+    let _ = g.config();
+    let current = serde_json::to_value(build_doc(&mut g).unwrap()).unwrap();
+    assert_eq!(current, saved, "同值加载不得判成改动");
+}
+
+#[test]
+fn empty_last_ip_serializes_as_empty_object() {
+    let doc = SettingsDoc {
+        config: empty_obj(),
+        state: empty_obj(),
+        last_ip: serde_json::to_value(LastIpTable::from_marks(vec![(
+            "github.com".to_string(),
+            String::new(),
+        )]))
+        .unwrap(),
+        encoding_table: empty_obj(),
+    };
+    let json = format_settings(&doc);
+    assert!(json.contains("  \"lastIp\": {},\n"), "{json}");
+}
+
+#[test]
+fn bad_section_is_rejected_whole_and_other_sections_survive() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // 一个字段类型写错：只记该字段错误并回退默认，其他字段照常生效。
-    let parsed = parse_settings(
-        r#"{"closeToTray":true,"mitm":true,"winRect":"oops","lastIp":{"edge/io":"1.1.1.1"}}"#,
-    );
-    assert!(
-        parsed.errors.iter().any(|e| e.contains("winRect")),
-        "错误信息应指明字段: {:?}",
-        parsed.errors
-    );
-    assert!(parsed.settings.close_to_tray && parsed.settings.mitm, "好字段不得被连坐");
-    assert_eq!(parsed.settings.win_rect, [0; 4], "坏字段回默认");
-    assert!(!parsed.settings.last_ip.0.is_empty(), "另一个好分区应保留");
-    let err = parse_err("not json");
+    // 分区内任一字段类型写错：整个 config 分区反序列化失败，其他分区照常解析。
+    let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"},"lastIp":{"edge/io":"1.1.1.1"}}"#;
+    let err = parse_block::<ConfigBlock>(raw, "config").err().unwrap();
+    assert!(err.contains("区块 config 不合法"), "应指明坏分区: {err}");
+    assert!(!parse_last_ip(raw).0.is_empty(), "另一个好分区应保留");
+    let err = parse_root("not json").unwrap_err();
     assert!(err.contains("expected"), "非 JSON 应报语法错误: {err}");
-    // 漏键是合法默认值。
-    let v = parse(r#"{"closeToTray":true,"mitm":true}"#);
-    assert!(v.close_to_tray && v.mitm);
-    assert_eq!(v.win_rect, [0; 4]);
-    assert!(v.last_ip.0.is_empty());
+    // 漏键是合法零值。
+    let cfg = parse_config(r#"{"config":{"closeToTray":true,"mitm":true}}"#);
+    assert!(cfg.close_to_tray && cfg.mitm);
+    assert_eq!(cfg.win_rect, [0; 4]);
+    assert!(parse_last_ip("{}").0.is_empty());
 }
 
 #[test]
@@ -276,86 +419,86 @@ fn settings_sections_isolated() {
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
     // 游标分区坏了，压缩记忆与镜像注册表分区照常生效。
-    let parsed = parse_settings(
-        r#"{
-            "mitm": true,
+    let raw = r#"{
+            "config": {
+                "mitm": true,
+                "workerMirrors": [{"url": "https://mirror.example", "on": true}]
+            },
             "lastIp": "oops",
-            "encodingTable": {"a.example": "br"},
-            "workerMirrors": [{"url": "https://mirror.example", "on": true}]
-        }"#,
-    );
-    assert!(parsed.errors.iter().any(|e| e.contains("lastIp")));
-    assert!(parsed.settings.mitm);
-    assert!(parsed.settings.last_ip.0.is_empty());
-    assert_eq!(
-        parsed.settings.encoding_table.get("a.example").map(String::as_str),
-        Some("br")
-    );
-    assert_eq!(parsed.settings.worker_mirrors.len(), 1);
-    // 镜像注册表分区坏了，其他字段照常生效。
-    let parsed = parse_settings(
-        r#"{"mitm":true,"downloadPath":"D:\\x","workerMirrors":[{"url":"http://bad.example"}]}"#,
-    );
-    assert!(parsed.errors.iter().any(|e| e.contains("workerMirrors")));
-    assert!(parsed.settings.mitm);
-    assert_eq!(parsed.settings.download_path, "D:\\x");
-    assert!(parsed.settings.worker_mirrors.is_empty());
+            "encodingTable": {"a.example": "br"}
+        }"#;
+    assert!(parse_block::<LastIpTable>(raw, "lastIp").is_err());
+    let cfg = parse_config(raw);
+    assert!(cfg.mitm);
+    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
+    assert_eq!(cfg.worker_mirrors.len(), 1);
+    // 镜像注册表地址不合法：整个 config 分区报错，其他分区不受影响。
+    let raw = r#"{"config":{"mitm":true,"downloadPath":"D:\\x","workerMirrors":[{"url":"http://bad.example"}]},"encodingTable":{"a.example":"br"}}"#;
+    let err = parse_block::<ConfigBlock>(raw, "config").err().unwrap();
+    assert!(err.contains("workerMirrors"), "{err}");
+    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
+    // 整个分区类型写错：只影响该分区，根级其它分区照常生效。
+    let raw = r#"{"config":"oops","lastIp":{"a.example":"1.1.1.1"},"encodingTable":{"a.example":"br"}}"#;
+    assert!(parse_block::<ConfigBlock>(raw, "config").is_err());
+    assert!(parse_last_ip(raw).0.iter().any(|(k, _)| k == "a.example"));
+    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
 }
 
 #[test]
 fn worker_mirrors_roundtrip() {
     // 正常清单：url + 启停状态原样回读
-    let v = parse(
-        r#"{"workerMirrors":[{"url":"https://my.worker","on":true},{"url":"https://b.worker","on":false}]}"#,
+    let v = parse_config(
+        r#"{"config":{"workerMirrors":[{"url":"https://my.worker","on":true},{"url":"https://b.worker","on":false}]}}"#,
     );
     assert_eq!(v.worker_mirrors.len(), 2);
     assert_eq!(v.worker_mirrors[0].url, "https://my.worker");
     assert!(v.worker_mirrors[0].on);
     assert!(!v.worker_mirrors[1].on);
     // 缺键 = 空注册表
-    let v2 = parse("{}");
+    let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());
-    // 整段类型写坏：记录 workerMirrors 字段错误并回退空表，其他好字段保留。
-    let parsed = parse_settings(r#"{"workerMirrors":"oops","mitm":true}"#);
-    assert!(parsed.errors.iter().any(|e| e.contains("workerMirrors")));
-    assert!(parsed.settings.mitm);
-    assert!(parsed.settings.worker_mirrors.is_empty());
+    // 整段类型写坏：整个 config 分区报错。
+    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config").is_err());
 }
 
-/// 下载时自动打开下载页：缺键按开，显式 false 尊重。
+/// 初始开关只由发布模板提供；缺键归零，显式 true 尊重。
 #[test]
-fn download_open_page_defaults_on() {
-    assert!(parse("{}").download_open_page);
-    assert!(!parse(r#"{"downloadOpenPage":false}"#).download_open_page);
-    assert!(parse(r#"{"downloadOpenPage":true}"#).download_open_page);
-    let parsed = parse_settings(r#"{"downloadOpenPage":"yes"}"#);
-    assert!(parsed.errors.iter().any(|e| e.contains("downloadOpenPage")));
-    assert!(parsed.settings.download_open_page, "坏字段回默认开");
+fn download_open_page_missing_is_off() {
+    assert!(!parse_config("{}").download_open_page);
+    assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
+    assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
+    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config").err().unwrap();
+    assert!(err.contains("invalid type"), "{err}");
 }
 
-/// 严格镜像校验：纯字符串旧格式、裸值、非 https、尾斜杠、带空白均报错；省略 on 仍默认启用。
+/// 严格镜像校验：纯字符串旧格式、裸值、非 https、尾斜杠、带空白均报错；省略 on 归零不启用。
 #[test]
 fn worker_mirrors_strict_schema() {
     for raw in [
-        r#"{"workerMirrors":["https://only-url.example"]}"#,
-        r#"{"workerMirrors":"https://one.example"}"#,
-        r#"{"workerMirrors":123,"mitm":true}"#,
-        r#"{"workerMirrors":[{"url":"http://plain.example"}]}"#,
-        r#"{"workerMirrors":[{"url":"https://trail.example/"}]}"#,
-        r#"{"workerMirrors":[{"url":"https://space.example/a b"}]}"#,
-        r#"{"workerMirrors":[{"url":" https://pad.example"}]}"#,
+        r#"{"config":{"workerMirrors":["https://only-url.example"]}}"#,
+        r#"{"config":{"workerMirrors":"https://one.example"}}"#,
+        r#"{"config":{"workerMirrors":123,"mitm":true}}"#,
+        r#"{"config":{"workerMirrors":[{"url":"http://plain.example"}]}}"#,
+        r#"{"config":{"workerMirrors":[{"url":"https://trail.example/"}]}}"#,
+        r#"{"config":{"workerMirrors":[{"url":"https://space.example/a b"}]}}"#,
+        r#"{"config":{"workerMirrors":[{"url":" https://pad.example"}]}}"#,
     ] {
-        let parsed = parse_settings(raw);
-        assert!(!parsed.errors.is_empty(), "应报错: {raw}");
+        assert!(
+            parse_block::<ConfigBlock>(raw, "config").is_err(),
+            "应报错: {raw}"
+        );
     }
-    let v = parse(r#"{"workerMirrors":[{"url":"https://no-on.example"}]}"#);
-    assert!(v.worker_mirrors[0].on, "省略 on 应默认启用");
+    let v = parse_config(r#"{"config":{"workerMirrors":[{"url":"https://no-on.example"}]}}"#);
+    assert!(!v.worker_mirrors[0].on, "省略 on 归零");
 }
 
 /// UTF-8 BOM 不再容忍：严格按 JSON 解析报错。
 #[test]
 fn bom_is_rejected_strictly() {
-    let err = parse_err("\u{feff}{}");
+    let err = parse_root("\u{feff}{}").unwrap_err();
     assert!(err.contains("expected value"), "实际: {err}");
 }
 
@@ -647,6 +790,55 @@ fn encoding_accept_intersects_client_ability() {
         Some("zstd".to_string())
     );
     assert_eq!(Encoding::Any.accept_value(false, false, false, false), None);
+}
+
+#[test]
+fn save_waits_one_second_and_flushes_on_exit() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_settings_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let compact = r#"{"config":{"closeToTray":false,"mitm":false,"winRect":[0,0,0,0],"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":false,"proxyBackup":"","gitProxyBackup":"","lastPac":""},"lastIp":{},"encodingTable":{}}"#;
+    let path = dir.join("settings.json");
+    std::fs::write(&path, compact).unwrap();
+    init_exe_dir(&dir);
+    *settings() = LazySettings::default();
+
+    set_mitm(true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        compact,
+        "改动后未静置满 1 秒不得写盘"
+    );
+    set_mitm(false).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        compact,
+        "值恢复原样后不应写盘"
+    );
+
+    set_mitm(true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        compact,
+        "1 秒内不得提前写盘"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("    \"mitm\": true,"), "{saved}");
+    assert!(saved.contains("    \"winRect\": [0, 0, 0, 0],"), "{saved}");
+    assert!(saved.starts_with("{\n  \"config\": {\n"), "盘上必须是模板排版: {saved}");
+
+    set_mitm(false).unwrap();
+    flush();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("    \"mitm\": false,"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -532,9 +532,9 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
     // 复用腿的失败也必须作废——这是本次改动的核心。
     crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
-        crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(""),
-        "失败后游标应清空（空串），下次按延迟重选"
+        crate::robot::hands::cursor_of(&key),
+        None,
+        "失败后游标应删除，下次按延迟重选"
     );
     let latency = crate::robot::route::dial_targets("github.com")
         .unwrap()

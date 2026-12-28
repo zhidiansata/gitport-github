@@ -280,7 +280,7 @@ pub(crate) fn encode_routes() -> String {
         parts.push(format!("  \"intentTable\": {{\n{}\n  }}", rows.join(",\n")));
     }
 
-    format!("{{\n{}\n}}\n", parts.join(",\n"))
+    format!("{{\n{}\n}}\n", parts.join(",\n\n"))
 }
 
 fn json_of<T: Serialize>(v: &T) -> String {

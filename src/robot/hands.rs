@@ -253,20 +253,17 @@ static SERIAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 /// 串发表安装（启动 bootstrap；池子 serial_load 装完路由表后调用）。
 pub(crate) fn serial_install(last_ip: &[(String, String)]) {
+    let keys: HashSet<String> = route::cursor_keys().into_iter().collect();
     let mut tab = HashMap::new();
-    // 游标圈预写空记号，settings.last_ip 非空值覆盖（表外键丢弃）。
-    for key in route::cursor_keys() {
-        tab.insert(key, String::new());
-    }
     for (key, ip) in last_ip {
-        if !ip.is_empty() && tab.contains_key(key) {
+        if !ip.is_empty() && keys.contains(key) {
             tab.insert(key.clone(), ip.clone());
         }
     }
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 成功回写游标：驻留，零写盘；内容域不记游标。失败记账走 pool::note_failure（清游标 + 延迟沉底）。
+/// 成功回写游标：驻留，零写盘；内容域不记游标；空值即删键。
 pub fn cursor_note(host: &str, ip: &str) {
     let Some(row) = route::route_for(host) else {
         return;
@@ -276,11 +273,15 @@ pub fn cursor_note(host: &str, ip: &str) {
     }
     let key = row.key.clone();
     if let Some(t) = lock(&SERIAL).as_mut() {
-        t.insert(key, ip.to_string());
+        if ip.is_empty() {
+            t.remove(&key);
+        } else {
+            t.insert(key, ip.to_string());
+        }
     }
 }
 
-/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记不碰延迟。
+/// 三清的"清游标"分支：直接删键；内容域不记不碰延迟。
 pub fn cursor_clear(host: &str) {
     cursor_note(host, "");
 }

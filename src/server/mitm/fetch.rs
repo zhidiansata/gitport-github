@@ -42,7 +42,7 @@ pub(in crate::server::mitm) async fn deliver(
         .collect();
     let pulled = async {
         let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
-        fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
+        fetch_once(&up, host, &url, referer.as_deref(), &conds, log).await
     }
     .await;
     match pulled {
@@ -58,65 +58,32 @@ pub(in crate::server::mitm) async fn deliver(
 }
 
 /// 整包直答拉取（viewscreen 资产存用）：不带 Range 的普通 GET。
-/// 该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管；连接装死（30s 不发响应头）三清旧连接、换新连接重试一次——不让浏览器吃 502。
+/// 该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
     host: &str,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    match pull_whole_on(&up, url, host, log).await {
-        Err(e) if e.contains("不发响应头") => {
-            // 连接装死：三清（摘通道 + 清游标 + 延迟沉底），换新连接再来一次。
-            (log)(&format!("[库存] {host} 连接装死, 摘除换新连接重试"));
-            crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
-            let (up2, fresh) = crate::pool::get_or_build(host, log).await?;
-            if fresh {
-                (log)(&format!("[库存] {host} 重拨完成, 重试整包拉取"));
-            }
-            pull_whole_on(&up2, url, host, log).await
-        }
-        r => r,
-    }
-}
-
-/// 单连接上的整包拉取（pull_whole_plain 的主体）。
-async fn pull_whole_on(
-    up: &crate::pool::ledger::H2Upstream,
-    url: &str,
-    host: &str,
-    log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let path = path_of_url(url);
     // 本次申请的编码：请求头与响应观察共用一份。
     let accept = background_accept(host);
-    // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
-    let resp = retry_on_refused(
-        || async {
-            // 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力，有值才写头）。
-            let mut b = hyper::Request::builder()
-                .uri(url)
-                .header("accept", "*/*")
-                .header("user-agent", upstream::BROWSER_UA);
-            if let Some(enc) = accept.as_deref() {
-                b = b.header("accept-encoding", enc);
-            }
-            let req = b
-                .body(upstream::empty_body())
-                .map_err(|e| format!("请求构造失败({e})"))?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(HEAD_STALL_SECS),
-                upstream::h2_send(up, &req, &None::<Bytes>),
-            )
-            .await
-            .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))?
-        },
-        "库存",
-        host,
-        path,
-        log,
+    // 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力，有值才写头）。
+    let mut b = hyper::Request::builder()
+        .uri(url)
+        .header("accept", "*/*")
+        .header("user-agent", upstream::BROWSER_UA);
+    if let Some(enc) = accept.as_deref() {
+        b = b.header("accept-encoding", enc);
+    }
+    let req = b
+        .body(upstream::empty_body())
+        .map_err(|e| format!("请求构造失败({e})"))?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(HEAD_STALL_SECS),
+        upstream::h2_send(&up, &req, &None::<Bytes>),
     )
-    .await?;
+    .await
+    .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
     upstream::observe(host, accept.as_deref(), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
@@ -131,40 +98,8 @@ fn background_accept(host: &str) -> Option<String> {
     crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
-/// 剥 query（入参本就是 path，不含 host）；供本层分流用。
-fn path_of_url(url: &str) -> &str {
-    url.split('?').next().unwrap_or(url)
-}
-
-/// 拒流重试壳：拒流时通道压着在途流在排空、等 500ms 即有空位——原通道复用重试至多 3 次，不拆通道（拆了断开整条连接的全部在途流）。
-async fn retry_on_refused<T, F, Fut>(
-    mut op: F,
-    tag: &str,
-    host: &str,
-    path: &str,
-    log: &LogFn,
-) -> Result<T, String>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
-{
-    let mut n = 0;
-    loop {
-        match op().await {
-            Err(e) if e.contains("refused stream") && n < 3 => {
-                n += 1;
-                (log)(&format!(
-                    "[{tag}] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
-                ));
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            other => return other,
-        }
-    }
-}
-
-/// H2 整单拉取 + 拒流重试（重试协议见 retry_on_refused）；资产任务拉取（存在途任务用）也走此。
-pub(in crate::server::mitm) async fn fetch_retried(
+/// H2 整单拉取；资产任务拉取（存在途任务用）也走此。
+pub(in crate::server::mitm) async fn fetch_once(
     up: &crate::pool::ledger::H2Upstream,
     host: &str,
     url: &str,
@@ -172,14 +107,7 @@ pub(in crate::server::mitm) async fn fetch_retried(
     conds: &[(&'static str, String)],
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    retry_on_refused(
-        || fetch_bytes(up, host, log, url, referer, conds),
-        "分片",
-        host,
-        &path_of_url(url),
-        log,
-    )
-    .await
+    fetch_bytes(up, host, log, url, referer, conds).await
 }
 
 /// 拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
@@ -268,7 +196,6 @@ async fn fetch_bytes(
                 total,
                 enc.as_deref(),
                 referer,
-                log,
             ));
         }
         // 两拨都收完才拼；任何一段败整单败。
@@ -373,7 +300,7 @@ fn range_request(
         .map_err(|e| format!("请求构造失败({e})"))
 }
 
-/// 单段拉取失败重试一次（h1 重试即重拨新连接），两败则整批放弃。
+/// 单段拉取：只发一次，失败整批放弃。
 async fn pull_range(
     up: &crate::pool::ledger::H2Upstream,
     url: &str,
@@ -382,69 +309,65 @@ async fn pull_range(
     total: u64,
     anchor_enc: Option<&str>,
     referer: Option<&str>,
-    log: &LogFn,
 ) -> Result<(u64, Vec<u8>), String> {
-    let mut why = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            (log)(&format!("[分片] 段{a}-{b} 首拨失败({why}), 重试一次"));
-        }
-        let seg: Result<Vec<u8>, String> = async {
-            // 用初片实际编码申请段，保证全程同编码；初片没压（None）则段也不申请。
-            let req = range_request(url, a, b, anchor_enc, referer, &[])?;
-            let resp = tokio::time::timeout(
-                std::time::Duration::from_secs(HEAD_STALL_SECS),
-                upstream::h2_send(up, &req, &None::<Bytes>),
-            )
-            .await
-            .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
-            let (parts, body) = resp.into_parts();
-            // 段响应校验：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
-            if parts.status != StatusCode::PARTIAL_CONTENT {
-                return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
-            }
-            let cr = parts
-                .headers
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let Some((got_a, got_b, got_total)) = upstream::parse_content_range(cr) else {
-                return Err(format!("content-range 总长不可读: {cr:?}"));
-            };
-            if got_a != a || got_b != b {
-                return Err(format!("段定位漂移: 期望 bytes {a}-{b}/, 实得 {cr:?}"));
-            }
-            if got_total != Some(total) {
-                return Err(format!(
-                    "总长漂移: 初片 {total}, 本段 {}",
-                    got_total
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "*".into())
-                ));
-            }
-            let enc = parts
-                .headers
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            if enc.as_deref() != anchor_enc {
-                return Err(format!("压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"));
-            }
-            let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
-                .await
-                .map_err(|e| format!("段收体失败({e})"))?;
-            if data.len() as u64 != b - a + 1 {
-                return Err(format!("段长不符: 期望 {}, 实得 {}", b - a + 1, data.len()));
-            }
-            Ok(data.to_vec())
-        }
-        .await;
-        match seg {
-            Ok(data) => return Ok((a, data)),
-            Err(e) => why = e,
-        }
+    // 用初片实际编码申请段，保证全程同编码；初片没压（None）则段也不申请。
+    let req = range_request(url, a, b, anchor_enc, referer, &[])?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(HEAD_STALL_SECS),
+        upstream::h2_send(up, &req, &None::<Bytes>),
+    )
+    .await
+    .map_err(|_| format!("段{a}-{b}: {HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
+    let (parts, body) = resp.into_parts();
+    // 段响应校验：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
+    if parts.status != StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "段{a}-{b}: 上游 {}, 未按分段交付",
+            parts.status.as_u16()
+        ));
     }
-    Err(format!("段{a}-{b} 两拨皆败: {why}"))
+    let cr = parts
+        .headers
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some((got_a, got_b, got_total)) = upstream::parse_content_range(cr) else {
+        return Err(format!("段{a}-{b}: content-range 总长不可读: {cr:?}"));
+    };
+    if got_a != a || got_b != b {
+        return Err(format!(
+            "段{a}-{b}: 段定位漂移: 期望 bytes {a}-{b}/, 实得 {cr:?}"
+        ));
+    }
+    if got_total != Some(total) {
+        return Err(format!(
+            "段{a}-{b}: 总长漂移: 初片 {total}, 本段 {}",
+            got_total
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "*".into())
+        ));
+    }
+    let enc = parts
+        .headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if enc.as_deref() != anchor_enc {
+        return Err(format!(
+            "段{a}-{b}: 压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"
+        ));
+    }
+    let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+        .await
+        .map_err(|e| format!("段{a}-{b}: 段收体失败({e})"))?;
+    if data.len() as u64 != b - a + 1 {
+        return Err(format!(
+            "段{a}-{b}: 段长不符: 期望 {}, 实得 {}",
+            b - a + 1,
+            data.len()
+        ));
+    }
+    Ok((a, data.to_vec()))
 }
 
 /// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err（起点必须等于期望位置）。
