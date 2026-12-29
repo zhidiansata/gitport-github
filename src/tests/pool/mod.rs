@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 use super::*;
 use crate::robot::route_store::{
-    build_node, encode_routes, parse_routes, save_routes_now, seed_db, serial_load,
+    build_node, encode_routes, parse_routes, seed_db, serial_load,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,43 +39,30 @@ fn target_ips(host: &str) -> Vec<String> {
 }
 
 #[test]
-fn invalid_route_row_rejects_whole_table() {
-    // 写坏整表拒绝且不改动原文件。
+fn bad_ip_value_loads_verbatim() {
+    // 语义坏值照常装载，不改动原文件。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    let bad = r#"{
+    crate::robot::route::install_test(Vec::new(), Vec::new());
+    let raw = r#"{
   "ips": [
     {"ip": "1.2.3.4", "hosts": ["github.com"]},
     {"ip": "999.9.9.9", "hosts": ["github.com"]}
   ]
 }"#;
-    std::fs::write(dir.join("routes.json"), bad).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = seen.clone();
-    let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    serial_load(&dir, Vec::new(), Some(log));
-
-    assert!(target_ips("github.com").is_empty(), "坏 ips 段应空表");
-    {
-        let got = seen.lock().unwrap();
-        assert!(
-            got.iter().any(|l| l.contains("ips[1]") && l.contains("单个点分地址")),
-            "日志应指明位置与原因: {got:?}"
-        );
-    }
-    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), bad);
-    assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
-    save_routes_now();
-    assert_ne!(
-        std::fs::read_to_string(dir.join("routes.json")).unwrap(),
-        bad,
-        "主动保存应覆盖为内存表"
+    std::fs::write(dir.join("routes.json"), raw).unwrap();
+    serial_load(&dir, Vec::new(), None).unwrap();
+    assert_eq!(
+        target_ips("github.com"),
+        vec!["1.2.3.4".to_string(), "999.9.9.9".to_string()]
     );
+    assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), raw);
+    assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
 
-    // 清场并复位禁止写标志。
+    // 清场。
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
 }
 
 /// 旧数组格式 routes 整表拒绝。
@@ -84,23 +71,16 @@ fn old_format_routes_rejected_not_rebuilt() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
+    crate::robot::route::install_test(Vec::new(), Vec::new());
     let old = r#"{
   "routes": [
     {"match": "(.*\\.)?github\\.com", "pac": "github.com", "plans": [{"ip": "9.9.9.1", "sni": "baidu.com"}]}
   ]
 }"#;
     std::fs::write(dir.join("routes.json"), old).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = seen.clone();
-    let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    serial_load(&dir, Vec::new(), Some(log));
-
+    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    assert!(!err.is_empty(), "旧格式结构不匹配应报错: {err}");
     assert!(route::route_for("github.com").is_none(), "不得按种子重建");
-    assert!(
-        seen.lock().unwrap().iter().any(|l| l.contains("缺少 ips")),
-        "日志应说明旧格式具体缺什么: {:?}",
-        seen.lock().unwrap()
-    );
     assert_eq!(std::fs::read_to_string(dir.join("routes.json")).unwrap(), old);
     assert!(!dir.join("routes.json.bak").exists());
 }
@@ -137,7 +117,7 @@ fn healthy_start_reads_disk_only() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    serial_load(&dir, Vec::new(), Some(log));
+    serial_load(&dir, Vec::new(), Some(log)).unwrap();
     assert_eq!(
         target_ips("raw.githubusercontent.com"),
         vec!["9.9.9.9".to_string()],
@@ -157,30 +137,20 @@ fn healthy_start_reads_disk_only() {
 }
 
 #[test]
-fn invalid_routes_start_empty_and_leave_file_untouched() {
-    // 文件缺失或损坏时按空表直连且不写盘。
+fn invalid_routes_rejected_and_leave_file_untouched() {
+    // 文件缺失或损坏时直接报错拒绝，不装载也不写盘。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    serial_load(&dir, Vec::new(), None);
-    assert!(target_ips("github.com").is_empty(), "缺文件应空表");
-    save_routes_now();
-    assert!(
-        dir.join("routes.json").exists(),
-        "主动保存应写出文件"
-    );
+    crate::robot::route::install_test(Vec::new(), Vec::new());
+    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    assert!(err.contains("文件不存在"), "{err}");
+    assert!(target_ips("github.com").is_empty(), "缺文件不得装载");
 
     std::fs::write(dir.join("routes.json"), "{ 这不是 JSON").unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = seen.clone();
-    let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    serial_load(&dir, Vec::new(), Some(log));
-    assert!(target_ips("github.com").is_empty(), "坏 JSON 应空表直连");
-    assert!(
-        seen.lock().unwrap().iter().any(|l| l.contains("不是合法 JSON")),
-        "日志应说明解析错误: {:?}",
-        seen.lock().unwrap()
-    );
+    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    assert!(err.contains("不是合法 JSON"), "错误应说明解析错误: {err}");
+    assert!(target_ips("github.com").is_empty(), "坏 JSON 不得装载");
     assert_eq!(
         std::fs::read_to_string(dir.join("routes.json")).unwrap(),
         "{ 这不是 JSON",
@@ -189,7 +159,7 @@ fn invalid_routes_start_empty_and_leave_file_untouched() {
     assert!(!dir.join("routes.json.bak").exists(), "不得生成备份");
 
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
 }
 
 /// 分诊表真源在 routes.json，非法行整表拒绝。
@@ -200,7 +170,7 @@ fn intent_table_lives_in_routes_json() {
     assert_eq!(seed.intent_table.len(), 4, "种子应带四键分诊表");
     assert_eq!(seed.intent_table[0].intent, "intercept");
 
-    // 非法分诊行直接报错。
+    // 未知去向名忽略，已知去向原样保留。
     let raw = r#"{
       "ips": [{"ip": "1.1.1.1", "hosts": ["github.com"]}],
       "intentTable": {
@@ -210,11 +180,15 @@ fn intent_table_lives_in_routes_json() {
       }
     }"#;
     let parsed = parse_routes(raw);
-    assert!(
-        parsed.errors.iter().any(|e| e.contains("去向名")),
-        "非法分诊表应记错误: {:?}",
-        parsed.errors
-    );
+    assert!(parsed.errors.is_empty(), "未知去向名不阻止解析: {:?}", parsed.errors);
+    let intents: Vec<&str> = parsed
+        .doc
+        .intent_table
+        .iter()
+        .map(|r| r.intent.as_str())
+        .collect();
+    assert_eq!(intents, vec!["intercept", "cache"]);
+    assert!(parsed.doc.intent_table[1].patterns.is_empty());
 
     // 回写应保留 intentTable 四行。
     crate::robot::route_store::install_seed_routes();
@@ -237,7 +211,7 @@ fn encode_routes_roundtrip() {
     .iter()
     .map(|j| {
         let spec: route::IpSpec = serde_json::from_str(j).unwrap();
-        build_node(spec).unwrap()
+        build_node(spec)
     })
     .collect();
     route::install(nodes, seed_db().content);
@@ -324,18 +298,16 @@ fn encode_routes_roundtrip() {
 }
 
 #[test]
-fn legacy_routes_array_ignored_but_ips_still_loaded() {
-    // 旧数组格式 routes 段按空处理。
+fn legacy_routes_array_rejects_whole_file() {
+    // 旧数组格式 routes 段不合法，整份拒绝。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
+    crate::robot::route::install_test(Vec::new(), Vec::new());
     let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
-    serial_load(&dir, Vec::new(), None);
-    assert_eq!(
-        target_ips("github.com"),
-        vec!["9.9.9.9".to_string()],
-        "坏 routes 段不应连坐 ips 段"
-    );
+    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    assert!(err.contains("字段类型不合法"), "{err}");
+    assert!(target_ips("github.com").is_empty(), "坏表不得装载");
     assert_eq!(
         std::fs::read_to_string(dir.join("routes.json")).unwrap(),
         raw,
@@ -343,7 +315,7 @@ fn legacy_routes_array_ignored_but_ips_still_loaded() {
     );
     assert!(!dir.join("routes.json.bak").exists());
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
 }
 
 #[test]
@@ -358,7 +330,7 @@ fn grouped_routes_format_readable_and_content_classed() {
   }
 }"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
     assert_eq!(
         target_ips("github.com"),
         vec!["9.9.9.9".to_string()],
@@ -380,7 +352,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
     let row = route::route_for("github.com").expect("github.com 应有路由");
     let key = row.key.clone();
     let base = target_ips("github.com");
@@ -410,7 +382,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
     let row = route::route_for("github.com").expect("github.com 应有路由");
     let key = row.key.clone();
     let base = target_ips("github.com");
@@ -459,7 +431,7 @@ fn content_host_success_never_parks_cursor() {
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
     let host = "raw.githubusercontent.com";
     let ip = target_ips(host)[0].clone();
     let key = route::route_for(host)
@@ -499,7 +471,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
 }"#,
     )
     .unwrap();
-    serial_load(&dir, Vec::new(), None);
+    serial_load(&dir, Vec::new(), None).unwrap();
 
     let (conn, ip) = crate::robot::serial_dial_skip(
         crate::robot::DialSkip {
@@ -590,7 +562,7 @@ fn codeload_route_isolated_to_verified_ips() {
         dirs.push(d);
     }
     for dir in &dirs {
-        serial_load(dir, Vec::new(), None);
+        serial_load(dir, Vec::new(), None).unwrap();
         let hit = route::route_for("codeload.github.com").expect("codeload 应在表内");
         assert_eq!(
             hit.key, "codeload.github.com",

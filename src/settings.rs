@@ -69,8 +69,8 @@ pub struct WorkerMirror {
     pub template: String,
 }
 
-/// 进程内设置真源，四分区惰性加载；持锁时勿重入读取。
-static SETTINGS: OnceLock<Mutex<LazySettings>> = OnceLock::new();
+/// 进程内设置真源，启动时整份解析装载，四分区常驻内存；持锁时勿重入读取。
+static SETTINGS: OnceLock<Mutex<SettingsState>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// 保存互斥锁，防旧快照覆写。
@@ -86,9 +86,9 @@ static SAVE_WAIT: Mutex<SaveWait> = Mutex::new(SaveWait {
 static SAVE_CV: Condvar = Condvar::new();
 static SAVE_WORKER: Once = Once::new();
 
-fn settings() -> std::sync::MutexGuard<'static, LazySettings> {
+fn settings() -> std::sync::MutexGuard<'static, SettingsState> {
     SETTINGS
-        .get_or_init(|| Mutex::new(LazySettings::default()))
+        .get_or_init(|| Mutex::new(SettingsState::default()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
@@ -452,7 +452,7 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
 
 /// 更新分区字段，变化时延迟落盘。
 fn update_block<T: PartialEq, B>(
-    block: impl for<'a> Fn(&'a mut LazySettings) -> &'a mut B,
+    block: impl for<'a> Fn(&'a mut SettingsState) -> &'a mut B,
     get: impl Fn(&B) -> T,
     set: impl Fn(&mut B, T),
     val: T,
@@ -542,14 +542,6 @@ fn sanitize_mirror_url(raw: &str) -> Option<String> {
     (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
 }
 
-/// 严格校验镜像地址，读盘不清洗。
-fn valid_mirror_url(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() > "https://".len()
-        && !url.ends_with('/')
-        && !url.chars().any(char::is_whitespace)
-}
-
 /// 界面开关与镜像注册表。
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -581,103 +573,61 @@ struct StateBlock {
 
 type EncodingTable = HashMap<String, String>;
 
-/// 无需校验的区块恒等校验。
-fn plain<T>(v: T) -> Result<T, String> {
-    Ok(v)
-}
-
-/// 校验 config 区块的镜像 URL。
-fn validate_config(c: ConfigBlock) -> Result<ConfigBlock, String> {
-    for (i, m) in c.worker_mirrors.iter().enumerate() {
-        if !valid_mirror_url(&m.url) {
-            return Err(format!(
-                "workerMirrors[{i}].url {:?} 不合法（须 https:// 开头、无空白、无尾斜杠）",
-                m.url
-            ));
-        }
-    }
-    Ok(c)
-}
-
-/// 四分区惰性缓存，首次读取时反序列化。
+/// 四分区常驻内存，启动时由 parse_settings 反序列化后装载。
 #[derive(Default)]
-struct LazySettings {
-    raw: Option<serde_json::Map<String, serde_json::Value>>,
-    /// 上次读写快照，用于判断配置是否变化。
+struct SettingsState {
     saved_value: Option<serde_json::Value>,
-    config: Option<ConfigBlock>,
-    state: Option<StateBlock>,
-    last_ip: Option<LastIpTable>,
-    encoding_table: Option<EncodingTable>,
+    config: ConfigBlock,
+    state: StateBlock,
+    last_ip: LastIpTable,
+    encoding_table: EncodingTable,
 }
 
-macro_rules! lazy_block {
-    ($name:ident, $field:ident, $key:literal, $ty:ty, $validate:expr) => {
-        fn $name(&mut self) -> &mut $ty {
-            if self.$field.is_none() {
-                let raw = self.raw_root().remove($key);
-                let val = match raw {
-                    Some(v) => match serde_json::from_value::<$ty>(v)
-                        .map_err(|e| format!("区块 {} 不合法: {e}", $key))
-                        .and_then($validate)
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            crate::logger::crash(&format!("[设置] {e}, 按空表运行"));
-                            Default::default()
-                        }
-                    },
-                    None => Default::default(),
-                };
-                self.$field = Some(val);
-            }
-            self.$field.as_mut().unwrap()
-        }
-    };
-}
-
-impl LazySettings {
-    fn raw_root(&mut self) -> &mut serde_json::Map<String, serde_json::Value> {
-        if self.raw.is_none() {
-            let map = match std::fs::read_to_string(settings_path()) {
-                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(serde_json::Value::Object(m)) => m,
-                    Ok(_) => {
-                        crate::logger::crash("[设置] settings.json 根必须是 JSON 对象，按空配置运行");
-                        Default::default()
-                    }
-                    Err(e) => {
-                        crate::logger::crash(&format!(
-                            "[设置] settings.json 不是合法 JSON({e}), 按空配置运行"
-                        ));
-                        Default::default()
-                    }
-                },
-                Err(e) => {
-                    crate::logger::crash(&format!(
-                        "[设置] settings.json 读取失败({e}), 按空配置运行"
-                    ));
-                    Default::default()
-                }
-            };
-            let doc = SettingsDoc {
-                config: map.get("config").cloned().unwrap_or_else(empty_obj),
-                state: map.get("state").cloned().unwrap_or_else(empty_obj),
-                last_ip: map.get("lastIp").cloned().unwrap_or_else(empty_obj),
-                encoding_table: map.get("encodingTable").cloned().unwrap_or_else(empty_obj),
-            };
-            self.saved_value = Some(
-                serde_json::to_value(&doc).expect("JSON 序列化不会失败"),
-            );
-            self.raw = Some(map);
-        }
-        self.raw.as_mut().unwrap()
+impl SettingsState {
+    fn config(&mut self) -> &mut ConfigBlock {
+        &mut self.config
     }
+    fn state(&mut self) -> &mut StateBlock {
+        &mut self.state
+    }
+    fn last_ip(&mut self) -> &mut LastIpTable {
+        &mut self.last_ip
+    }
+    fn encoding_table(&mut self) -> &mut EncodingTable {
+        &mut self.encoding_table
+    }
+}
 
-    lazy_block!(config, config, "config", ConfigBlock, validate_config);
-    lazy_block!(state, state, "state", StateBlock, plain);
-    lazy_block!(last_ip, last_ip, "lastIp", LastIpTable, plain);
-    lazy_block!(encoding_table, encoding_table, "encodingTable", EncodingTable, plain);
+/// 解析一个顶层分区：缺省取默认值，JSON 类型不匹配直接报错。
+fn parse_settings_block<T: serde::de::DeserializeOwned + Default>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<T, String> {
+    let Some(v) = map.remove(key) else {
+        return Ok(T::default());
+    };
+    serde_json::from_value(v).map_err(|e| format!("区块 {key} 不合法: {e}"))
+}
+
+/// 解析整份 settings.json：四分区反序列化成功才返回。
+fn parse_settings(raw: &str) -> Result<SettingsState, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
+    let mut map = match root {
+        serde_json::Value::Object(m) => m,
+        _ => return Err("根必须是 JSON 对象".to_string()),
+    };
+    let config = parse_settings_block(&mut map, "config")?;
+    let state = parse_settings_block(&mut map, "state")?;
+    let last_ip = parse_settings_block(&mut map, "lastIp")?;
+    let encoding_table = parse_settings_block(&mut map, "encodingTable")?;
+    Ok(SettingsState {
+        saved_value: None,
+        config,
+        state,
+        last_ip,
+        encoding_table,
+    })
 }
 
 fn settings_path() -> PathBuf {
@@ -695,42 +645,38 @@ struct SettingsDoc {
     encoding_table: serde_json::Value,
 }
 
+#[cfg(test)]
 fn empty_obj() -> serde_json::Value {
     serde_json::Value::Object(Default::default())
 }
 
-fn build_doc(g: &mut LazySettings) -> Result<SettingsDoc, String> {
-    let raw = g.raw_root().clone();
-    let config = match &g.config {
-        Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
-        None => raw.get("config").cloned().unwrap_or_else(empty_obj),
-    };
-    let state = match &g.state {
-        Some(s) => serde_json::to_value(s).map_err(|e| e.to_string())?,
-        None => raw.get("state").cloned().unwrap_or_else(empty_obj),
-    };
-    let last_ip = match &g.last_ip {
-        Some(t) => serde_json::to_value(t).map_err(|e| e.to_string())?,
-        None => raw.get("lastIp").cloned().unwrap_or_else(empty_obj),
-    };
-    let encoding_table = match &g.encoding_table {
-        Some(t) => {
-            let sorted: std::collections::BTreeMap<&str, &str> =
-                t.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            serde_json::to_value(sorted).map_err(|e| e.to_string())?
-        }
-        None => raw.get("encodingTable").cloned().unwrap_or_else(empty_obj),
-    };
-    Ok(SettingsDoc {
-        config,
-        state,
-        last_ip,
-        encoding_table,
-    })
+fn build_doc(g: &SettingsState) -> SettingsDoc {
+    let sorted: std::collections::BTreeMap<&str, &str> = g
+        .encoding_table
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    SettingsDoc {
+        config: serde_json::to_value(&g.config).expect("JSON 序列化不会失败"),
+        state: serde_json::to_value(&g.state).expect("JSON 序列化不会失败"),
+        last_ip: serde_json::to_value(&g.last_ip).expect("JSON 序列化不会失败"),
+        encoding_table: serde_json::to_value(sorted).expect("JSON 序列化不会失败"),
+    }
 }
 
-/// 启动钩子：只自愈系统代理与 git 残留。
-pub fn load() {
+/// 启动读取：整份解析四分区，JSON 语法或字段类型错误返回错误且不装载。
+pub fn load() -> Result<(), String> {
+    let raw = std::fs::read_to_string(settings_path()).map_err(|e| format!("读取失败: {e}"))?;
+    let mut parsed = parse_settings(&raw)?;
+    parsed.saved_value = Some(
+        serde_json::to_value(build_doc(&parsed)).expect("JSON 序列化不会失败"),
+    );
+    *settings() = parsed;
+    Ok(())
+}
+
+/// 启动钩子：配置校验通过后自愈系统代理与 git 残留。
+pub fn heal_on_start() {
     heal_stale_proxy();
     // 清理故障退出残留的 git 代理与 CA 键。
     if !github_pac() {
@@ -903,7 +849,7 @@ pub fn flush() {
 fn save_if_changed_locked() -> Result<(), String> {
     // 持设置锁直到写完，避免旧快照覆盖新值。
     let mut g = settings();
-    let doc = build_doc(&mut g)?;
+    let doc = build_doc(&g);
     let current = serde_json::to_value(&doc).expect("JSON 序列化不会失败");
     if g.saved_value.as_ref() == Some(&current) {
         return Ok(());
@@ -1622,22 +1568,21 @@ pub fn note_encoding(host: &str, enc: Encoding) -> bool {
 #[cfg(test)]
 pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
     let mut g = settings();
-    let table = g.encoding_table.get_or_insert_with(Default::default);
-    record_in(table, host, enc)
+    record_in(&mut g.encoding_table, host, enc)
 }
 
 /// 测试专用：清空压缩能力表。
 #[cfg(test)]
 pub fn clear_encoding_table() {
-    settings().encoding_table = Some(EncodingTable::default());
+    settings().encoding_table = EncodingTable::default();
 }
 
 /// 测试专用：写入一条压缩能力。
 #[cfg(test)]
 pub fn set_encoding_for_test(host: &str, value: &str) {
     let mut g = settings();
-    let table = g.encoding_table.get_or_insert_with(Default::default);
-    table.insert(host.to_ascii_lowercase(), value.to_string());
+    g.encoding_table
+        .insert(host.to_ascii_lowercase(), value.to_string());
 }
 
 #[cfg(test)]

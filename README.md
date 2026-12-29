@@ -60,7 +60,7 @@ gitport-github.exe [-port 7810] [-webui 7811] [-tray] [-headless]
 
 与 exe 同目录，键语法与手改须知见 [docs/CONFIG.md](docs/CONFIG.md)。
 
-- `settings.json`：开关、镜像注册表（含用法模板）、压缩能力表、串发游标、还原备份。严格校验：类型或 JSON 错会报错并用默认设置运行，不写盘、不改原文件，改好重启恢复。
+- `settings.json`：开关、镜像注册表（含用法模板）、压缩能力表、串发游标、还原备份。严格校验：类型或 JSON 错会报错并拒绝启动，不改原文件，改好再启动。
 - `routes.json`：`ips`（IP、实测延迟、ECH 钥匙铺域名、服务域名）、`content` 名单（通配+括号排除）与 `intentTable`（拦截/下载/缓存/分片四键分诊表），可直接手改。content 内走竞速（每 IP 一腿并发，首胜即收），其余走串发（游标起步，失败作废重选，成功驻留）。
 - 镜像在 `settings.json` 中配置，可按条停用；新增镜像显式写入前缀模板，特殊镜像可手改 `template`。
 

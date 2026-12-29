@@ -76,12 +76,6 @@ pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     (base, excludes)
 }
 
-/// 校验路由键语法，不改写原文。
-pub(crate) fn validate_key(raw: &str) -> Result<(), String> {
-    let (key, excludes) = split_rule(raw);
-    RouteRow::build(key, false, excludes)?;
-    Ok(())
-}
 
 /// 判断 host 紧邻子域是否命中排除列表。
 fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {

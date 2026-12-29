@@ -467,6 +467,27 @@ pub fn notify_already_running() {
     }
 }
 
+/// 启动配置校验失败：弹出原生错误框，内容为文件与错误原文。
+pub fn notify_startup_error(msg: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
+    let text: Vec<u16> = format!("{msg}\n\n详情见 .cache/crash.log")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = "GitPort GitHub 启动失败"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            windows::core::PCWSTR(text.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE(0x10),
+        );
+    }
+}
+
 pub fn signal_show(port: u16) -> bool {
     use std::io::{Read, Write};
     let addr = match format!("127.0.0.1:{port}").parse() {

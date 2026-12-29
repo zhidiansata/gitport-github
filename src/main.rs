@@ -31,6 +31,18 @@ fn main() {
     }
 }
 
+/// 配置校验失败：留痕并弹窗/写 stderr，进程直接退出，不进入运行。
+fn fail_startup(headless: bool, file: &str, err: &str) -> ! {
+    let msg = format!("{file}: {err}");
+    logger::crash(&format!("[启动] {msg}，拒绝启动"));
+    if headless {
+        eprintln!("GitPort GitHub 启动失败: {msg}");
+    } else {
+        desktop::notify_startup_error(&msg);
+    }
+    std::process::exit(1);
+}
+
 fn run() {
     let t0 = std::time::Instant::now();
     // 先解析参数，唤醒旧实例时用本次 -webui 端口。
@@ -71,14 +83,21 @@ fn run() {
     let _ = std::fs::create_dir_all(&cache_dir);
     logger::set_crash_path(&cache_dir);
     settings::init_exe_dir(&exe_dir);
-    settings::load();
+    if let Err(e) = settings::load() {
+        fail_startup(headless, "settings.json", &e);
+    }
     let t_settings = t0.elapsed();
 
     let web_url = format!("http://127.0.0.1:{}", base::webui_port());
 
     let logs = Arc::new(logger::Logger::new(headless));
     let log_fn: base::LogFn = logs.log_fn();
-    crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
+    if let Err(e) =
+        crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()))
+    {
+        fail_startup(headless, "routes.json", &e);
+    }
+    settings::heal_on_start();
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
         Ok(c) => Some(c),

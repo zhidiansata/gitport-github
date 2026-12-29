@@ -6,7 +6,7 @@ fn install_nodes(jsons: &[&str]) {
         .iter()
         .map(|j| {
             let spec: IpSpec = serde_json::from_str(j).expect("节点应可解析");
-            crate::robot::route_store::build_node(spec).expect("节点应可编译")
+            crate::robot::route_store::build_node(spec)
         })
         .collect();
     install(nodes, crate::robot::route_store::seed_db().content);
@@ -263,8 +263,7 @@ fn latency_note_and_sink_semantics() {
             r#"{"ip":"9.9.9.9","hosts":["github.com"]}"#,
         )
         .unwrap(),
-    )
-    .unwrap()], crate::robot::route_store::seed_db().content);
+    )], crate::robot::route_store::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     let lat = |ip: &str| {
@@ -280,14 +279,13 @@ fn latency_note_and_sink_semantics() {
     install(vec![], Vec::new()); // 清场
 }
 
-/// build_node 拒绝非法节点写法。
+/// build_node 原样保留非标准 IP 字符串。
 #[test]
-fn build_node_rejects_non_single_ip() {
+fn build_node_keeps_non_single_ip_verbatim() {
     let spec = |ip: &str| serde_json::from_str::<IpSpec>(&format!(r#"{{"ip":"{ip}","hosts":["github.com"]}}"#)).unwrap();
-    assert!(crate::robot::route_store::build_node(spec("1.2.3.4")).is_ok(), "单点分地址应通过");
-    assert!(crate::robot::route_store::build_node(spec("1.2.3.9-7")).is_err(), "范围段拒绝");
-    assert!(crate::robot::route_store::build_node(spec("1.2.3.0-999")).is_err(), "超 255 拒绝");
-    assert!(crate::robot::route_store::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
+    for ip in ["1.2.3.4", "1.2.3.9-7", "1.2.3.0-999", "999.1.1.1"] {
+        assert_eq!(crate::robot::route_store::build_node(spec(ip)).ip, ip);
+    }
 }
 
 /// dial_targets 按路由键汇总候选 IP。

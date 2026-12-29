@@ -20,26 +20,31 @@ fn parse_root(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, S
 fn parse_block<T: serde::de::DeserializeOwned + Default>(
     raw: &str,
     key: &str,
-    validate: fn(T) -> Result<T, String>,
 ) -> Result<T, String> {
     match parse_root(raw)?.get(key) {
         Some(v) => serde_json::from_value::<T>(v.clone())
-            .map_err(|e| format!("区块 {key} 不合法: {e}"))
-            .and_then(validate),
+            .map_err(|e| format!("区块 {key} 不合法: {e}")),
         None => Ok(T::default()),
     }
 }
 
 fn parse_config(raw: &str) -> ConfigBlock {
-    parse_block(raw, "config", validate_config).unwrap()
+    parse_block(raw, "config").unwrap()
 }
 
 fn parse_state(raw: &str) -> StateBlock {
-    parse_block(raw, "state", plain).unwrap()
+    parse_block(raw, "state").unwrap()
 }
 
 fn parse_last_ip(raw: &str) -> LastIpTable {
-    parse_block(raw, "lastIp", plain).unwrap()
+    parse_block(raw, "lastIp").unwrap()
+}
+
+fn parse_settings_err(raw: &str) -> String {
+    match parse_settings(raw) {
+        Ok(_) => panic!("应解析失败: {raw}"),
+        Err(e) => e,
+    }
 }
 
 /// 模板解析往返不丢各分区。
@@ -79,7 +84,7 @@ fn parse_keeps_mirrors() {
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
     assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
-    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
+    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
     assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
@@ -268,15 +273,14 @@ fn save_emits_full_schema_in_canonical_order() {
         ..Default::default()
     };
     let last_ip = LastIpTable::from_marks(vec![(first.clone(), "140.82.114.6".to_string())]);
-    let mut g = LazySettings {
-        raw: Some(Default::default()),
+    let g = SettingsState {
         saved_value: None,
-        config: Some(cfg),
-        state: Some(st),
-        last_ip: Some(last_ip.clone()),
-        encoding_table: Some(Default::default()),
+        config: cfg,
+        state: st,
+        last_ip: last_ip.clone(),
+        encoding_table: Default::default(),
     };
-    let doc = build_doc(&mut g).unwrap();
+    let doc = build_doc(&g);
     let json = format_settings(&doc);
     assert_eq!(
         json,
@@ -314,9 +318,9 @@ fn save_emits_full_schema_in_canonical_order() {
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
     // 写盘后回读须同值。
-    let back_cfg: ConfigBlock = parse_block(&json, "config", validate_config).unwrap();
-    let back_st: StateBlock = parse_block(&json, "state", plain).unwrap();
-    let back_ip: LastIpTable = parse_block(&json, "lastIp", plain).unwrap();
+    let back_cfg: ConfigBlock = parse_block(&json, "config").unwrap();
+    let back_st: StateBlock = parse_block(&json, "state").unwrap();
+    let back_ip: LastIpTable = parse_block(&json, "lastIp").unwrap();
     assert_eq!(back_ip.0, last_ip.0);
     assert_eq!(back_cfg.win_rect, [1, 2, 3, 4]);
     assert_eq!(back_cfg.worker_mirrors.len(), 1);
@@ -324,64 +328,14 @@ fn save_emits_full_schema_in_canonical_order() {
     assert_eq!(saved["lastIp"][&first], "140.82.114.6");
 }
 
-#[test]
-fn unloaded_sections_preserved_without_parsing() {
-    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
-        r#"{
-            "config": {"mitm": true, "winRect": [1, 2, 3, 4]},
-            "state": {"githubPAC": true},
-            "lastIp": {"github.com": "1.2.3.4"},
-            "encodingTable": {"a.example": "br"}
-        }"#,
-    )
-    .unwrap();
-    let mut g = LazySettings {
-        raw: Some(raw),
-        saved_value: None,
-        config: None,
-        state: Some(StateBlock {
-            github_pac: false,
-            ..Default::default()
-        }),
-        last_ip: None,
-        encoding_table: None,
-    };
-    let doc = build_doc(&mut g).unwrap();
-    let json = format_settings(&doc);
-    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(saved["config"]["mitm"], true, "未加载的 config 应原样带回");
-    assert_eq!(saved["state"]["githubPAC"], false, "已加载的 state 应输出新值");
-    assert_eq!(saved["lastIp"]["github.com"], "1.2.3.4");
-    assert_eq!(saved["encodingTable"]["a.example"], "br");
-    assert!(g.config.is_none(), "保存不应顺带加载 config");
-    assert!(g.last_ip.is_none(), "保存不应顺带加载 lastIp");
-    assert!(g.encoding_table.is_none(), "保存不应顺带加载 encodingTable");
-}
-
-/// 排版与键序变化不算内存值变化。
+/// 紧凑排版与模板排版同值加载不算改动。
 #[test]
 fn compact_layout_with_same_values_is_unchanged_after_load() {
-    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
-        r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"lastIp":{},"encodingTable":{}}"#,
-    )
-    .unwrap();
-    let doc = SettingsDoc {
-        config: raw.get("config").unwrap().clone(),
-        state: raw.get("state").unwrap().clone(),
-        last_ip: raw.get("lastIp").unwrap().clone(),
-        encoding_table: raw.get("encodingTable").unwrap().clone(),
-    };
-    let saved = serde_json::to_value(&doc).unwrap();
-    let mut g = LazySettings {
-        raw: Some(raw),
-        saved_value: Some(saved.clone()),
-        config: None,
-        state: None,
-        last_ip: None,
-        encoding_table: None,
-    };
-    let _ = g.config();
-    let current = serde_json::to_value(build_doc(&mut g).unwrap()).unwrap();
+    let raw = r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"lastIp":{},"encodingTable":{}}"#;
+    let mut g = parse_settings(raw).unwrap();
+    let saved = serde_json::to_value(build_doc(&g)).unwrap();
+    g.saved_value = Some(saved.clone());
+    let current = serde_json::to_value(build_doc(&g)).unwrap();
     assert_eq!(current, saved, "同值加载不得判成改动");
 }
 
@@ -402,58 +356,44 @@ fn empty_last_ip_serializes_as_empty_object() {
 }
 
 #[test]
-fn bad_section_is_rejected_whole_and_other_sections_survive() {
+fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // config 分区字段类型错误不影响其他分区。
+    // 任一区块不合法整份拒绝。
     let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"},"lastIp":{"edge/io":"1.1.1.1"}}"#;
-    let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
+    let err = parse_settings_err(raw);
     assert!(err.contains("区块 config 不合法"), "应指明坏分区: {err}");
-    assert!(!parse_last_ip(raw).0.is_empty(), "另一个好分区应保留");
-    let err = parse_root("not json").unwrap_err();
+    let err = parse_settings_err("not json");
     assert!(err.contains("expected"), "非 JSON 应报语法错误: {err}");
     // 缺键按零值处理。
-    let cfg = parse_config(r#"{"config":{"closeToTray":true,"mitm":true}}"#);
-    assert!(cfg.close_to_tray && cfg.mitm);
-    assert_eq!(cfg.win_rect, [0; 4]);
-    assert!(parse_last_ip("{}").0.is_empty());
+    let g = parse_settings(r#"{"config":{"closeToTray":true,"mitm":true}}"#).unwrap();
+    assert!(g.config.close_to_tray && g.config.mitm);
+    assert_eq!(g.config.win_rect, [0; 4]);
+    assert!(g.last_ip.0.is_empty());
 }
 
 #[test]
-fn settings_sections_isolated() {
+fn settings_invalid_section_rejects_whole_file() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route::install_test(Vec::new(), Vec::new());
-    // 游标分区损坏不影响其他分区。
     let raw = r#"{
-            "config": {
-                "mitm": true,
-                "workerMirrors": [{"url": "https://mirror.example", "on": true}]
-            },
+            "config": {"mitm": true},
             "lastIp": "oops",
             "encodingTable": {"a.example": "br"}
         }"#;
-    assert!(parse_block::<LastIpTable>(raw, "lastIp", plain).is_err());
-    let cfg = parse_config(raw);
-    assert!(cfg.mitm);
-    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
-    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
-    assert_eq!(cfg.worker_mirrors.len(), 1);
-    // 镜像地址非法只影响 config 分区。
-    let raw = r#"{"config":{"mitm":true,"downloadPath":"D:\\x","workerMirrors":[{"url":"http://bad.example"}]},"encodingTable":{"a.example":"br"}}"#;
-    let err = parse_block::<ConfigBlock>(raw, "config", validate_config).err().unwrap();
-    assert!(err.contains("workerMirrors"), "{err}");
-    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
-    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
-    // 分区类型错误互不影响。
-    let raw = r#"{"config":"oops","lastIp":{"a.example":"1.1.1.1"},"encodingTable":{"a.example":"br"}}"#;
-    assert!(parse_block::<ConfigBlock>(raw, "config", validate_config).is_err());
-    assert!(parse_last_ip(raw).0.iter().any(|(k, _)| k == "a.example"));
-    let enc: EncodingTable = parse_block(raw, "encodingTable", plain).unwrap();
-    assert_eq!(enc.get("a.example").map(String::as_str), Some("br"));
+    let err = parse_settings_err(raw);
+    assert!(err.contains("区块 lastIp 不合法"), "{err}");
+    // 镜像地址值不合法不阻止装载，留给使用方处理。
+    let raw = r#"{"config":{"mitm":true,"workerMirrors":[{"url":"http://bad.example"}]}}"#;
+    let g = parse_settings(raw).unwrap();
+    assert_eq!(g.config.worker_mirrors[0].url, "http://bad.example");
+    let raw = r#"{"config":"oops"}"#;
+    let err = parse_settings_err(raw);
+    assert!(err.contains("区块 config 不合法"), "{err}");
 }
 
 /// 镜像表清洗保留原模板，不兜底。
@@ -504,7 +444,7 @@ fn worker_mirrors_roundtrip() {
     let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());
     // 类型错误使 config 分区报错。
-    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config", validate_config).is_err());
+    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config").is_err());
 }
 
 /// 开关缺键归零，显式 true 保留。
@@ -513,26 +453,30 @@ fn download_open_page_missing_is_off() {
     assert!(!parse_config("{}").download_open_page);
     assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
     assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
-    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config", validate_config).err().unwrap();
+    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config").err().unwrap();
     assert!(err.contains("invalid type"), "{err}");
 }
 
-/// 严格校验镜像条目，省略 on 视为关闭。
+/// 镜像条目只验 JSON 类型，坏 URL 原样装载，省略 on 视为关闭。
 #[test]
-fn worker_mirrors_strict_schema() {
+fn worker_mirrors_schema_types_only() {
     for raw in [
         r#"{"config":{"workerMirrors":["https://only-url.example"]}}"#,
         r#"{"config":{"workerMirrors":"https://one.example"}}"#,
         r#"{"config":{"workerMirrors":123,"mitm":true}}"#,
+    ] {
+        assert!(
+            parse_block::<ConfigBlock>(raw, "config").is_err(),
+            "类型错应报错: {raw}"
+        );
+    }
+    for raw in [
         r#"{"config":{"workerMirrors":[{"url":"http://plain.example"}]}}"#,
         r#"{"config":{"workerMirrors":[{"url":"https://trail.example/"}]}}"#,
         r#"{"config":{"workerMirrors":[{"url":"https://space.example/a b"}]}}"#,
         r#"{"config":{"workerMirrors":[{"url":" https://pad.example"}]}}"#,
     ] {
-        assert!(
-            parse_block::<ConfigBlock>(raw, "config", validate_config).is_err(),
-            "应报错: {raw}"
-        );
+        assert_eq!(parse_config(raw).worker_mirrors.len(), 1, "坏 URL 应原样装载: {raw}");
     }
     let v = parse_config(r#"{"config":{"workerMirrors":[{"url":"https://no-on.example"}]}}"#);
     assert!(!v.worker_mirrors[0].on, "省略 on 归零");
@@ -847,7 +791,7 @@ fn save_waits_one_second_and_flushes_on_exit() {
     let path = dir.join("settings.json");
     std::fs::write(&path, compact).unwrap();
     init_exe_dir(&dir);
-    *settings() = LazySettings::default();
+    load().unwrap();
 
     set_mitm(true).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
