@@ -1,6 +1,6 @@
 //! 路由表装载与落盘：严格解析 routes.json 并读写实测延迟。
 
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -293,7 +293,7 @@ static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let data = encode_routes();
-    if let Err(e) = crate::fsx::write_atomic(path, data.as_bytes()) {
+    if let Err(e) = crate::base::write_atomic(path, data.as_bytes()) {
         // 写盘失败必须留日志。
         if let Some(l) = lock(&SERIAL_LOG).as_ref() {
             l(&format!("[串发] routes.json 写盘失败: {e}"));

@@ -1,6 +1,6 @@
 //! 分片拉取器：按 URL 拉取完整内容，纯拉取不查缓存、不落盘。
 use crate::server::upstream::{self, BoxBody, Incoming};
-use crate::util::LogFn;
+use crate::base::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
 
@@ -379,9 +379,5 @@ fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Ve
 }
 
 #[cfg(test)]
-#[path = "../../tests/server/mitm/cache/shard_fetch_tests.rs"]
-mod shard_fetch_tests;
-
-#[cfg(test)]
-#[path = "../../tests/server/mitm/cache/merge_tests.rs"]
-mod assemble_tests;
+#[path = "../../tests/server/mitm/fetch.rs"]
+mod tests;

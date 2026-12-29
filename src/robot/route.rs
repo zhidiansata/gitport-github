@@ -1,6 +1,6 @@
 //! 路由表：由 ips 节点与 content 名单派生出路由行。
 
-use crate::util::lock;
+use crate::base::lock;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

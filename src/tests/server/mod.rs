@@ -1,5 +1,15 @@
 use super::*;
 
+/// 随机端口启动代理，返回端口、取消句柄与服务任务。
+async fn start_proxy(log: LogFn) -> (u16, CancellationToken, tokio::task::JoinHandle<()>) {
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = ln.local_addr().unwrap().port();
+    let ctx = CancellationToken::new();
+    let srv = Arc::new(ProxyServer { log, authority: None });
+    let serve_task = tokio::spawn(serve(srv, ln, ctx.clone()));
+    (proxy_port, ctx, serve_task)
+}
+
 #[test]
 fn host_only_strips_port() {
     assert_eq!(host_only("github.com:443"), "github.com");
@@ -96,15 +106,8 @@ async fn plain_http_post_body_forwarded_intact() {
     });
 
     // 随机端口启动代理，复用 serve()。
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_port = ln.local_addr().unwrap().port();
     let log: LogFn = Arc::new(|_: &str| {});
-    let srv = Arc::new(ProxyServer {
-        log,
-        authority: None,
-    });
-    let ctx = CancellationToken::new();
-    let serve_task = tokio::spawn(serve(srv, ln, ctx.clone()));
+    let (proxy_port, ctx, serve_task) = start_proxy(log).await;
 
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await
@@ -149,18 +152,11 @@ async fn plain_http_post_body_forwarded_intact() {
 /// 非受管目标一律返回 502。
 #[tokio::test]
 async fn unmanaged_targets_are_rejected() {
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_port = ln.local_addr().unwrap().port();
     // 日志区分闸拦与拨号失败。
     let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = logs.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    let srv = Arc::new(ProxyServer {
-        log,
-        authority: None,
-    });
-    let ctx = CancellationToken::new();
-    let serve_task = tokio::spawn(serve(srv, ln, ctx.clone()));
+    let (proxy_port, ctx, serve_task) = start_proxy(log).await;
 
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await
@@ -289,19 +285,10 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
 /// 非受管域解析到本机时由地址保险拒绝。
 #[tokio::test]
 async fn unmanaged_443_reaches_dns_fallback_and_bogon() {
-    let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
-    let proxy_port = ln.local_addr().unwrap().port();
     let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = logs.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    let srv = Arc::new(ProxyServer {
-        log,
-        authority: None,
-    });
-    let ctx = CancellationToken::new();
-    let serve_task = tokio::spawn(serve(srv, ln, ctx.clone()));
+    let (proxy_port, ctx, serve_task) = start_proxy(log).await;
 
     let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
         .await

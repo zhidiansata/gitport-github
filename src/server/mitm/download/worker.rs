@@ -6,7 +6,7 @@ use super::channel::{
 use super::coverage::Span;
 use bytes::Bytes;
 use crate::server::upstream::parse_content_range;
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

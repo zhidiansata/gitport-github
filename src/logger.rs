@@ -1,6 +1,6 @@
 //! 环形日志：带自增序号供 WebUI 增量拉取。
 
-use crate::config::LOG_BUFFER_SIZE;
+use crate::base::LOG_BUFFER_SIZE;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -50,7 +50,7 @@ impl Logger {
     }
 
     /// 共享环形缓冲的日志闭包。
-    pub fn log_fn(&self) -> crate::util::LogFn {
+    pub fn log_fn(&self) -> crate::base::LogFn {
         let l = self.clone();
         Arc::new(move |msg: &str| l.log(msg))
     }

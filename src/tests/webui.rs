@@ -9,7 +9,7 @@ fn local_host_and_origin_gate() {
     assert!(is_local_host("LOCALHOST:7811"));
     assert!(!is_local_host("evil.com"));
     assert!(!is_local_host("127.0.0.2:7811"));
-    let port = config::webui_port();
+    let port = base::webui_port();
     assert!(local_origin(&format!("http://127.0.0.1:{port}")));
     assert!(local_origin(&format!("http://localhost:{port}/")));
     assert!(!local_origin(&format!("http://127.0.0.1:{port}@evil.com")));
@@ -53,7 +53,7 @@ fn same_site_write_rules() {
     h.insert("x-gitport-request", HeaderValue::from_static("1"));
     assert!(same_site_write(&h), "带意图头的本机脚本应放行");
     h.remove("x-gitport-request");
-    let base = format!("http://127.0.0.1:{}", config::webui_port());
+    let base = format!("http://127.0.0.1:{}", base::webui_port());
     h.insert("origin", HeaderValue::from_str(&base).unwrap());
     assert!(same_site_write(&h));
     h.insert("origin", HeaderValue::from_static("http://evil.com"));

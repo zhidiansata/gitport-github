@@ -1,7 +1,7 @@
 //! 桌面窗口、WebView2 与托盘框架，关闭时收托盘并释放 WebView2。
 
 use crate::settings;
-use crate::util::LogFn;
+use crate::base::LogFn;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

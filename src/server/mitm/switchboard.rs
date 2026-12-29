@@ -2,7 +2,7 @@
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
-use crate::util::LogFn;
+use crate::base::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use std::time::Duration;

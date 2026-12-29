@@ -1,5 +1,5 @@
 //! 管理界面：axum 服务与内嵌前端，本地防护见 localGuard。
-use crate::config;
+use crate::base;
 use crate::logger::Logger;
 use crate::settings;
 use axum::extract::{Query, State};
@@ -32,7 +32,7 @@ static DL_STATUS: std::sync::Mutex<Option<DlStatus>> = std::sync::Mutex::new(Non
 
 /// 新下载前清空旧进度状态。
 pub(crate) fn reset_download_status() {
-    *crate::util::lock(&DL_STATUS) = None;
+    *crate::base::lock(&DL_STATUS) = None;
 }
 
 /// 判断进度上报是否触发自动收窗。
@@ -61,7 +61,7 @@ fn local_origin_for(o: &str, port: u16) -> bool {
 }
 
 fn local_origin(o: &str) -> bool {
-    local_origin_for(o, config::webui_port())
+    local_origin_for(o, base::webui_port())
 }
 
 /// 写操作来源校验：浏览器同源或本机脚本带专用请求头。
@@ -157,7 +157,7 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         )
         .with_state(app.clone())
         .layer(axum::middleware::from_fn(local_guard));
-    let port = config::webui_port();
+    let port = base::webui_port();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("管理界面端口 {port} 绑定失败: {e}"))?;
@@ -230,7 +230,7 @@ fn pac_script() -> String {
     } else {
         Vec::new()
     };
-    let proxy = format!("PROXY 127.0.0.1:{}", config::proxy_port());
+    let proxy = format!("PROXY 127.0.0.1:{}", base::proxy_port());
     let list = domains
         .iter()
         .map(|d| format!("'{d}'"))
@@ -295,7 +295,7 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
     write_json(&StatusResp {
         version: st.version.to_string(),
         running: crate::server::running(),
-        port: config::proxy_port(),
+        port: base::proxy_port(),
         mitm: settings::mitm(),
         domain_count,
         pool_total,
@@ -570,12 +570,12 @@ async fn api_download_start(
 pub(crate) fn report_download_status(body: serde_json::Value) {
     let finished = body.get("finished").and_then(|v| v.as_bool()).unwrap_or(false);
     let hide = {
-        let mut g = crate::util::lock(&DL_STATUS);
+        let mut g = crate::base::lock(&DL_STATUS);
         let prev_finished = g.as_ref().is_some_and(|s| s.finished);
         let hide = should_hide_window(&body, prev_finished, settings::download_done_hide_window());
         *g = Some(DlStatus {
             snap: body,
-            ts: crate::util::now_ms(),
+            ts: crate::base::now_ms(),
             finished,
         });
         hide
@@ -587,14 +587,14 @@ pub(crate) fn report_download_status(body: serde_json::Value) {
 
 /// 读取总进度，终态超过 15s 视为空闲。
 async fn api_download_status() -> Response {
-    let snap = crate::util::lock(&DL_STATUS)
+    let snap = crate::base::lock(&DL_STATUS)
         .as_ref()
         .map(|s| (s.snap.clone(), s.ts, s.finished));
     let Some((mut v, ts, finished)) = snap else {
         return write_json(&serde_json::json!({"running": false}));
     };
     v["updated"] = serde_json::json!(ts);
-    if finished && crate::util::now_ms().saturating_sub(ts) > 15_000 {
+    if finished && crate::base::now_ms().saturating_sub(ts) > 15_000 {
         return write_json(&serde_json::json!({"running": false}));
     }
     write_json(&v)

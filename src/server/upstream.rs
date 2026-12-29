@@ -1,6 +1,6 @@
 ﻿//! 上游工具：h2 开流、头处理、压缩协商与共享类型。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use bytes::Bytes;
@@ -341,22 +341,13 @@ pub fn infer_encoding(
     }
 }
 
-/// 观察响应压缩编码并记表。
-pub fn observe_encoding(
-    host: &str,
-    sent_accept: Option<&str>,
-    got_encoding: Option<&str>,
-) -> bool {
-    let Some(mark) = infer_encoding(sent_accept, got_encoding) else {
-        return false;
-    };
-    crate::settings::note_encoding(host, mark)
-}
-
 /// 首次得出压缩结论时写回 settings.json。
 pub(crate) fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
     let got = headers.get("content-encoding").and_then(|v| v.to_str().ok());
-    if observe_encoding(host, sent, got) {
+    let Some(mark) = infer_encoding(sent, got) else {
+        return;
+    };
+    if crate::settings::note_encoding(host, mark) {
         (log)(&format!(
             "[压缩] {host} 实测 {}, 已记入 settings.json",
             got.unwrap_or("identity")

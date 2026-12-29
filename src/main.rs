@@ -1,16 +1,14 @@
 // 代理 7810 + WebUI 7811，支持 -tray/-headless/-port/-webui。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod base;
 mod certgen;
-mod config;
 mod desktop;
-mod fsx;
 mod logger;
 mod pool;
 mod robot;
 mod server;
 mod settings;
-mod util;
 mod webui;
 mod winsec;
 
@@ -42,13 +40,13 @@ fn run() {
     // -nopac 不接管系统代理，供测试实例使用。
     let no_pac = args.iter().any(|a| a == "-nopac");
     if let Some(p) = arg_value(&args, "-port") {
-        config::set_proxy_port(p);
+        base::set_proxy_port(p);
     }
     if let Some(p) = arg_value(&args, "-webui") {
-        config::set_webui_port(p);
+        base::set_webui_port(p);
     }
     if desktop::already_running() {
-        if desktop::signal_show(config::webui_port()) {
+        if desktop::signal_show(base::webui_port()) {
             return;
         }
         // ok:false 表示旧实例界面已死，等锁释放后接管。
@@ -76,10 +74,10 @@ fn run() {
     settings::load();
     let t_settings = t0.elapsed();
 
-    let web_url = format!("http://127.0.0.1:{}", config::webui_port());
+    let web_url = format!("http://127.0.0.1:{}", base::webui_port());
 
     let logs = Arc::new(logger::Logger::new(headless));
-    let log_fn: util::LogFn = logs.log_fn();
+    let log_fn: base::LogFn = logs.log_fn();
     crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
@@ -104,7 +102,7 @@ fn run() {
     });
     // 缓存：只建 .cache/cache 目录，无后台线程。
     server::mitm::cache::init(cache_dir.clone(), log_fn.clone());
-    if let Err(e) = server::start_proxy_with(&rt, srv, config::proxy_port()) {
+    if let Err(e) = server::start_proxy_with(&rt, srv, base::proxy_port()) {
         log_fn(&format!("代理启动失败: {e}"));
     } else if no_pac {
         log_fn(&format!("[启动] -nopac: 不接管系统代理"));
@@ -163,7 +161,6 @@ fn run() {
         // 系统代理还原失败必须留痕。
         let _ = settings::remove_system_proxy();
         settings::flush();
-        server::mitm::cache::shutdown();
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);

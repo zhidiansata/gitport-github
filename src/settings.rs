@@ -8,7 +8,7 @@ use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
-use crate::util::lock;
+use crate::base::lock;
 use winreg::RegKey;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -182,7 +182,7 @@ pub fn set_download_open_page(on: bool) -> Result<(), String> {
 // 只修改 WinINET 的 AutoConfigURL。
 
 fn pac_url() -> String {
-    format!("http://127.0.0.1:{}/proxy.pac", crate::config::webui_port())
+    format!("http://127.0.0.1:{}/proxy.pac", crate::base::webui_port())
 }
 
 fn internet_settings_key() -> Result<RegKey, String> {
@@ -910,7 +910,7 @@ fn save_if_changed_locked() -> Result<(), String> {
     }
     let json = format_settings(&doc);
     let p = settings_path();
-    crate::fsx::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
+    crate::base::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
     // rename 后重收紧文件 ACL。
     let _ = crate::winsec::restrict_to_current_user(&p.to_string_lossy());
     g.saved_value = Some(current);
@@ -942,7 +942,7 @@ fn heal_stale_proxy() {
 
 /// git 使用的本地代理地址。
 fn git_proxy_url() -> String {
-    format!("http://127.0.0.1:{}", crate::config::proxy_port())
+    format!("http://127.0.0.1:{}", crate::base::proxy_port())
 }
 
 /// CA 信任键仅对 GitHub 作用域生效，键名须小写。
@@ -1333,7 +1333,7 @@ fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
     };
     let (out, changed) = git_edit_bytes(&raw, &target, &edit);
     if changed {
-        crate::fsx::write_atomic(&path, &out)
+        crate::base::write_atomic(&path, &out)
             .map_err(|e| format!("写 .gitconfig 失败({e})"))?;
     }
     Ok(())

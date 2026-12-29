@@ -3,7 +3,7 @@ use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
 use crate::server::upstream::BoxBody;
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -134,7 +134,7 @@ pub(super) async fn gh_defuse(
             return Ok(resp);
         }
         // 仅处理受管 GitHub 域，归属为空说明内部异常，直接报错。
-        let (ip, id) = crate::util::lock(info).clone();
+        let (ip, id) = crate::base::lock(info).clone();
         if ip.is_empty() {
             return Err("内部状态异常: 上游归属未回填".to_string());
         }

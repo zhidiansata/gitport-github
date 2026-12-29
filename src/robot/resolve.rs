@@ -1,6 +1,6 @@
 //! DNS 解析：提供系统 DNS 与 DoH 的 ECH 钥匙查询。
 
-use crate::config::TCP_CONNECT_TIMEOUT_MS;
+use crate::base::TCP_CONNECT_TIMEOUT_MS;
 use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -196,7 +196,7 @@ static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<u8>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_cache() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Vec<u8>)>> {
-    crate::util::lock(&CACHE)
+    crate::base::lock(&CACHE)
 }
 
 fn cache_get(name: &str) -> Option<Vec<u8>> {

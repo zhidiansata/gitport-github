@@ -2,7 +2,7 @@
 
 use super::switchboard;
 use super::upstream::{BoxBody, Incoming};
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use bytes::Bytes;
 use futures_util::Stream;
 use http_body_util::StreamBody;
@@ -179,9 +179,6 @@ pub(crate) fn init(root: PathBuf, log: LogFn) {
     }
     *lock(&CACHE_DIR) = Some(dir);
 }
-
-/// 正常退出：无后台线程/句柄需要清理。
-pub(crate) fn shutdown() {}
 
 fn cache_dir() -> Option<PathBuf> {
     lock(&CACHE_DIR).clone()

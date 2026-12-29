@@ -1,6 +1,6 @@
 //! 握手执行器：造 Chrome 指纹 TLS 连接，按需带 SNI 或 ECH。
 
-use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
+use crate::base::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
 use foreign_types::{ForeignType, ForeignTypeRef};
 use std::collections::HashMap;
@@ -120,7 +120,7 @@ static DIAL_GATE: tokio::sync::OnceCell<Arc<tokio::sync::Semaphore>> =
 async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
     let gate = DIAL_GATE
         .get_or_init(|| async {
-            Arc::new(tokio::sync::Semaphore::new(crate::config::DIAL_GATE_SIZE))
+            Arc::new(tokio::sync::Semaphore::new(crate::base::DIAL_GATE_SIZE))
         })
         .await;
     gate.acquire().await.expect("信号量未关闭")
@@ -244,7 +244,7 @@ pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
 // 公共拨号簿记：游标、认领与串发表。
 
 use crate::robot::route;
-use crate::util::lock;
+use crate::base::lock;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 

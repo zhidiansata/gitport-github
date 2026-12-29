@@ -1,7 +1,162 @@
 //! 连接池：管理通道收录、分配与闲置焚毁。
-pub mod ledger;
+pub mod ledger {
+//! h2 通道账本：按使用说明分配连接，闲置自动焚毁。
 
-use crate::util::LogFn;
+use crate::base::{lock, now_ms, LogFn};
+use bytes::Bytes;
+use h2::client::SendRequest;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex};
+
+/// 一条连接供该 IP 所有路由键共用。
+#[derive(Clone)]
+pub struct H2Upstream {
+    pub ip: String,
+    /// 进程内唯一 ID，驱动按它自摘出池。
+    pub id: u64,
+    /// 可服务的 host 名单，取通道时按它匹配。
+    pub hosts: Vec<String>,
+    /// 在途流数，发请求 +1，收尾 -1。
+    pub inflight: Arc<AtomicU32>,
+    /// 关闭信号，供竞速落败腿立即断开。
+    pub close: Arc<tokio::sync::Notify>,
+    pub(crate) send: SendRequest<Bytes>,
+}
+
+/// 进程内通道 ID 发号器。
+pub(crate) static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl H2Upstream {
+    /// 新建通道：自增 id、清零在途数并重置关闭信号。
+    pub(crate) fn new(ip: String, hosts: Vec<String>, send: SendRequest<Bytes>) -> Self {
+        Self {
+            ip,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            hosts,
+            inflight: Arc::new(AtomicU32::new(0)),
+            close: Arc::new(tokio::sync::Notify::new()),
+            send,
+        }
+    }
+}
+
+/// 连接及其最近使用时刻。
+pub(crate) struct ConnSlot {
+    pub(crate) up: H2Upstream,
+    /// 最后使用时刻，开流刷新。
+    pub(crate) last_used: u64,
+}
+
+/// 池按通道 id 记账。
+static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<u64, ConnSlot>>> = std::sync::OnceLock::new();
+pub(crate) fn conn_pool() -> &'static Mutex<HashMap<u64, ConnSlot>> {
+    CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn now_secs() -> u64 {
+    now_ms() / 1000
+}
+
+/// 按使用说明匹配可用通道，表外 host 走精确相等。
+pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
+    let g = lock(conn_pool());
+    for c in g.values() {
+        if c.up.hosts.iter().any(|h| crate::robot::route::rule_matches_host(h, host)) {
+            return Some(c.up.clone());
+        }
+    }
+    None
+}
+
+/// 按 id 直存新通道，不去重。
+pub fn store_h2(up: H2Upstream) -> H2Upstream {
+    let mut g = lock(conn_pool());
+    let keep = up.clone();
+    g.insert(up.id, ConnSlot {
+        up,
+        last_used: now_secs(),
+    });
+    keep
+}
+
+/// 按 id 摘除通道并通知驱动退出。
+pub fn drop_h2_id(id: u64) {
+    let close = {
+        let mut g = lock(conn_pool());
+        g.remove(&id).map(|c| c.up.close)
+    };
+    if let Some(c) = close {
+        c.notify_one();
+    }
+}
+
+/// 返回 (闲置秒数, 在途流数)，不在池中为 (0,0)。
+fn conn_probe_state(id: u64) -> (u64, u32) {
+    let g = lock(conn_pool());
+    match g.get(&id) {
+        Some(c) => (
+            now_secs().saturating_sub(c.last_used),
+            c.up.inflight.load(std::sync::atomic::Ordering::Relaxed),
+        ),
+        None => (0, 0),
+    }
+}
+
+/// 连接看护任务：关闭信号或闲置 20s 即焚。
+pub(crate) struct ConnDriver<T> {
+    pub(crate) ip: String,
+    pub(crate) id: u64,
+    pub(crate) conn: h2::client::Connection<T, Bytes>,
+    pub(crate) session: bool,
+    /// 竞速落败时立即断开。
+    pub(crate) close: Arc<tokio::sync::Notify>,
+    pub(crate) log: LogFn,
+}
+
+pub(crate) fn spawn_conn_driver<T>(d: ConnDriver<T>)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let ConnDriver {
+        ip,
+        id,
+        conn,
+        session,
+        close,
+        log,
+    } = d;
+    tokio::spawn(async move {
+        let mut conn = Box::pin(conn);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.tick().await; // interval 首拍立即完成，吞掉
+        let why: &str = loop {
+            tokio::select! {
+                _ = &mut conn => break "对端关闭",
+                _ = close.notified() => break "主动关闭",
+                _ = tick.tick() => {
+                    // 闲置 20s 且无在途流即焚。
+                    let (idle, inflight) = conn_probe_state(id);
+                    if inflight == 0 && idle >= crate::base::CONN_IDLE_RETIRE_SECS {
+                        break "闲置用毕丢弃";
+                    }
+                }
+            }
+        };
+        // 退出时按 id 自摘，重复摘除无副作用。
+        drop_h2_id(id);
+        if session {
+            log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
+        }
+    });
+}
+
+#[cfg(test)]
+#[path = "../../tests/server/upstream_conn_slot_tests.rs"]
+mod tests;
+}
+
+use crate::base::LogFn;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

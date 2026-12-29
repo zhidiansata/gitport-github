@@ -5,10 +5,10 @@ pub mod mitm;
 pub mod upstream;
 
 use crate::certgen::Authority;
-use crate::config::{self, HEAD_TIMEOUT_SECS};
+use crate::base::{self, HEAD_TIMEOUT_SECS};
 use crate::pool;
 use crate::robot::hands::Dialed;
-use crate::util::LogFn;
+use crate::base::LogFn;
 use std::io::Cursor;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -75,7 +75,7 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
         set_running(false);
     };
     // 每连接占一个许可，限制并发。
-    let gate = Arc::new(tokio::sync::Semaphore::new(config::PROXY_MAX_CONNS));
+    let gate = Arc::new(tokio::sync::Semaphore::new(base::PROXY_MAX_CONNS));
     loop {
         let permit = tokio::select! {
             _ = ctx.cancelled() => {
@@ -193,7 +193,7 @@ impl ProxyServer {
             &mut client,
             &mut upstream,
             Some(std::time::Duration::from_secs(
-                config::TUNNEL_FIRST_BYTE_TIMEOUT_SECS,
+                base::TUNNEL_FIRST_BYTE_TIMEOUT_SECS,
             )),
             cancel,
         )
@@ -452,7 +452,7 @@ where
     if first_byte.is_some() {
         // 透明隧道有总时长上限。
         match tokio::time::timeout(
-            std::time::Duration::from_secs(config::TUNNEL_MAX_LIFETIME_SECS),
+            std::time::Duration::from_secs(base::TUNNEL_MAX_LIFETIME_SECS),
             flow,
         )
         .await

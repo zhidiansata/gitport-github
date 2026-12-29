@@ -3,7 +3,7 @@ use super::coverage::Span;
 use super::worker::{host_of, MirrorConn};
 use super::Shared;
 use crate::server::upstream::{h2_request_head, empty_body, BROWSER_UA};
-use crate::util::{lock, LogFn};
+use crate::base::{lock, LogFn};
 use http::header::{
     ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_RANGE, LOCATION, RANGE, USER_AGENT,
 };

@@ -5,7 +5,11 @@ use crate::pool::ledger::{
 };
 use crate::server::upstream::empty_body;
 use crate::server::upstream::h2_send;
-use crate::util::lock;
+#[cfg(feature = "manual-probes")]
+use crate::robot::hands::dial_one;
+#[cfg(feature = "manual-probes")]
+use crate::robot::h2_from_dialed;
+use crate::base::lock;
 use std::sync::atomic::AtomicU32;
 
 /// 用本机 duplex 构造 H2Upstream。
@@ -146,11 +150,6 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_content_edges() {
-    use crate::robot::hands::dial_one;
-    use crate::server::upstream::empty_body;
-    use crate::robot::h2_from_dialed;
-    use crate::server::upstream::h2_send;
-    use std::sync::Arc;
     use std::time::Duration;
 
     // 用真实资源路径判断支持性。
@@ -161,7 +160,7 @@ async fn probe_content_edges() {
         ("octocat.github.io", "/"),
         ("github.com", "/"),
     ];
-    let log: crate::util::LogFn = Arc::new(|_: &str| {});
+    let log: crate::base::LogFn = Arc::new(|_: &str| {});
     for last in ["133", "153", "154", "215"] {
         for third in 108..=111 {
             let ip = format!("185.199.{third}.{last}");
@@ -225,11 +224,6 @@ async fn probe_content_edges() {
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_new_hosts() {
-    use crate::robot::hands::dial_one;
-    use crate::server::upstream::empty_body;
-    use crate::robot::h2_from_dialed;
-    use crate::server::upstream::h2_send;
-    use std::sync::Arc;
     use std::time::Duration;
 
     let hosts = [
@@ -252,7 +246,7 @@ async fn probe_new_hosts() {
         "140.82.114.29",
         "140.82.114.30",
     ];
-    let log: crate::util::LogFn = Arc::new(|_: &str| {});
+    let log: crate::base::LogFn = Arc::new(|_: &str| {});
     for host in hosts {
         for ip in ips {
             let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await
@@ -301,15 +295,10 @@ async fn probe_new_hosts() {
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_cross_sni_reuse() {
-    use crate::robot::hands::dial_one;
-    use crate::server::upstream::empty_body;
-    use crate::robot::h2_from_dialed;
-    use crate::server::upstream::h2_send;
-    use std::sync::Arc;
     use std::time::Duration;
 
     let ip = "140.82.112.21";
-    let log: crate::util::LogFn = Arc::new(|_: &str| {});
+    let log: crate::base::LogFn = Arc::new(|_: &str| {});
     let dialed = dial_one(ip, true).await.expect("140.82.21 握手应成功");
     let up = h2_from_dialed("api.mcp.github.com", dialed, ip, &log)
         .await
@@ -340,14 +329,9 @@ async fn probe_cross_sni_reuse() {
 #[cfg(feature = "manual-probes")]
 #[tokio::test]
 async fn probe_baseline_actions() {
-    use crate::robot::hands::dial_one;
-    use crate::server::upstream::empty_body;
-    use crate::robot::h2_from_dialed;
-    use crate::server::upstream::h2_send;
-    use std::sync::Arc;
     use std::time::Duration;
 
-    let log: crate::util::LogFn = Arc::new(|_: &str| {});
+    let log: crate::base::LogFn = Arc::new(|_: &str| {});
     for ip in ["140.82.112.21", "140.82.113.22", "140.82.114.21"] {
         let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await {
             Ok(Ok(d)) => d,

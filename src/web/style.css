@@ -145,8 +145,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .field .text-input{margin-top:4px;max-width:680px}
 .bar{height:8px;background:var(--panel-3);border-radius:999px;overflow:hidden;flex:1;min-width:120px}
 .bar-fill{height:100%;background:#238636;border-radius:999px;transition:width .25s linear}
-/* 用法试探没过：标红不进链，留着让用户改或删 */
-.text-input.invalid{border-color:var(--red-line);color:var(--red)}
 .text-input::placeholder{color:var(--faint)}
 /* 自定义镜像行：地址 + 启停 + 垃圾桶 */
 .mirror-row{display:flex;gap:10px;align-items:center;margin-bottom:10px}

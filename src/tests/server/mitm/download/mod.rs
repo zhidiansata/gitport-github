@@ -38,7 +38,7 @@ async fn start_without_sources_releases_running_flag() {
     RUNNING.store(false, Ordering::SeqCst);
     let saved = crate::settings::worker_mirrors();
     crate::settings::save_worker_mirrors(Vec::new());
-    let log: crate::util::LogFn = std::sync::Arc::new(|_| {});
+    let log: crate::base::LogFn = std::sync::Arc::new(|_| {});
     let url = "https://no-source.invalid/file.bin";
     let e1 = start(url.into(), false, log.clone())
         .err()
@@ -171,4 +171,34 @@ fn file_name_of_variants() {
     assert_eq!(file_name_of("x.example/a/data.json"), "data.json");
     assert_eq!(file_name_of("https://x.example/单文件.zip"), "单文件.zip");
     assert_eq!(file_name_of("no-slash"), "no-slash");
+}
+
+use super::template::{fill_template, UNRESERVED_SET};
+use percent_encoding::utf8_percent_encode;
+
+const ORIG: &str = "https://github.com/owner/repo/releases/download/v1/f.zip";
+
+#[test]
+fn url_noscheme_drops_scheme_but_keeps_full_path() {
+    assert_eq!(
+        fill_template("{mirror}/{url_noscheme}".to_string(), "https://gh.meali.top", ORIG),
+        "https://gh.meali.top/github.com/owner/repo/releases/download/v1/f.zip"
+    );
+}
+
+#[test]
+fn legacy_templates_unchanged() {
+    assert_eq!(
+        fill_template("{mirror}/{url}".to_string(), "https://gh-proxy.org", ORIG),
+        format!("https://gh-proxy.org/{ORIG}")
+    );
+    assert_eq!(
+        fill_template("{mirror}/{url_enc}".to_string(), "https://m", ORIG),
+        format!("https://m/{}", utf8_percent_encode(ORIG, UNRESERVED_SET))
+    );
+}
+
+#[test]
+fn empty_template_is_left_as_is() {
+    assert_eq!(fill_template(String::new(), "https://m", ORIG), "");
 }
