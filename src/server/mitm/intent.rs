@@ -90,33 +90,15 @@ pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
 
 /// 通配匹配：`*` 匹配任意串。
 fn glob_match(pat: &str, text: &str) -> bool {
-    let p = pat.as_bytes();
-    let t = text.as_bytes();
-    let (mut i, mut j) = (0, 0);
-    let mut star: Option<usize> = None;
-    let mut retry = 0usize;
-    while j < t.len() {
-        if i < p.len() && (p[i] == b'*' || p[i] == t[j]) {
-            if p[i] == b'*' {
-                star = Some(i);
-                retry = j;
-                i += 1;
-            } else {
-                i += 1;
-                j += 1;
-            }
-        } else if let Some(s) = star {
-            i = s + 1;
-            retry += 1;
-            j = retry;
-        } else {
-            return false;
-        }
-    }
-    while i < p.len() && p[i] == b'*' {
-        i += 1;
-    }
-    i == p.len()
+    let Some((pre, rest)) = pat.split_once('*') else {
+        return pat == text;
+    };
+    let Some(after) = text.strip_prefix(pre) else {
+        return false;
+    };
+    (0..=after.len())
+        .filter(|i| after.is_char_boundary(*i))
+        .any(|i| glob_match(rest, &after[i..]))
 }
 
 /// 查表返回命中的去向，未命中返回 None。

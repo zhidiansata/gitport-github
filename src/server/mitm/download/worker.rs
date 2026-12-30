@@ -203,7 +203,6 @@ pub enum ProbeMsg {
         first: Bytes,
         total: Option<u64>,
         name: String,
-        recv: ::h2::RecvStream,
     },
 }
 
@@ -220,7 +219,6 @@ pub enum Branch {
         first: Bytes,
         total: Option<u64>,
         name: String,
-        recv: ::h2::RecvStream,
     },
 }
 
@@ -365,14 +363,10 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
         }
     };
     let _ = recv.flow_control().release_capacity(first.len());
+    // 探路流当场掐掉，消息不再携带流把手。
+    drop(recv);
     let _ = tx
-        .send(ProbeMsg::First {
-            idx,
-            first,
-            total,
-            name,
-            recv,
-        })
+        .send(ProbeMsg::First { idx, first, total, name })
         .await;
 }
 

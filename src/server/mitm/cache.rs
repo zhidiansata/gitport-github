@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -26,7 +26,7 @@ static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 type PullOk = (u16, Vec<Vec<String>>, Bytes);
 type PullState = Option<Result<PullOk, String>>;
-static INFLIGHT: Mutex<Option<HashMap<String, Arc<SharedFetch>>>> = Mutex::new(None);
+static INFLIGHT: OnceLock<Mutex<HashMap<String, Arc<SharedFetch>>>> = OnceLock::new();
 
 struct SharedFetch {
     rx: watch::Receiver<PullState>,
@@ -36,8 +36,7 @@ struct SharedFetch {
 }
 
 fn join_or_start(url: &str) -> (Arc<SharedFetch>, Option<watch::Sender<PullState>>) {
-    let mut guard = lock(&INFLIGHT);
-    let map = guard.get_or_insert_with(HashMap::new);
+    let mut map = lock(INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())));
     if let Some(entry) = map.get(url) {
         entry.waiters.fetch_add(1, Ordering::SeqCst);
         return (entry.clone(), None);
@@ -54,11 +53,9 @@ fn join_or_start(url: &str) -> (Arc<SharedFetch>, Option<watch::Sender<PullState
 }
 
 fn remove_entry(url: &str, entry: &Arc<SharedFetch>) {
-    let mut guard = lock(&INFLIGHT);
-    if let Some(map) = guard.as_mut() {
-        if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
-            map.remove(url);
-        }
+    let mut map = lock(INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())));
+    if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+        map.remove(url);
     }
 }
 
@@ -66,14 +63,12 @@ fn maybe_remove(url: &str, entry: &Arc<SharedFetch>) {
     if entry.rx.borrow().is_none() {
         return;
     }
-    let mut guard = lock(&INFLIGHT);
+    let mut map = lock(INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())));
     if entry.waiters.load(Ordering::SeqCst) != 0 {
         return;
     }
-    if let Some(map) = guard.as_mut() {
-        if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
-            map.remove(url);
-        }
+    if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+        map.remove(url);
     }
 }
 
@@ -184,10 +179,9 @@ fn cache_dir() -> Option<PathBuf> {
     lock(&CACHE_DIR).clone()
 }
 
-/// 缓存条目：状态码 + 响应头快照 + 正文。
+/// 缓存条目：响应头快照 + 正文（能落盘的恒为 200）。
 #[derive(Clone)]
 pub(crate) struct Cached {
-    pub(crate) status: u16,
     pub(crate) hdrs: Vec<Vec<String>>,
     pub(crate) body: Bytes,
 }
@@ -264,28 +258,36 @@ fn stream_response(
     resp
 }
 
+/// 分块投递完整正文，返回浏览器是否收完。
+async fn pump_chunks(
+    body: Bytes,
+    tx: mpsc::Sender<Bytes>,
+    done_rx: oneshot::Receiver<bool>,
+) -> bool {
+    let mut ok = true;
+    let mut off = 0usize;
+    while off < body.len() {
+        let end = (off + CHUNK_BYTES).min(body.len());
+        if tx.send(body.slice(off..end)).await.is_err() {
+            ok = false;
+            break;
+        }
+        off = end;
+    }
+    drop(tx);
+    if ok {
+        ok = matches!(done_rx.await, Ok(true));
+    }
+    ok
+}
+
 /// 命中磁盘后分块交付，完整交付才删文件。
 fn serve_hit(cached: Cached, dir: PathBuf, url: String) -> axum::response::Response<BoxBody> {
     let (tx, rx) = mpsc::channel::<Bytes>(DELIVERY_CHANNEL_CAP);
     let (done_tx, done_rx) = oneshot::channel::<bool>();
-    let resp = stream_response(cached.status, &cached.hdrs, rx, done_tx);
+    let resp = stream_response(200, &cached.hdrs, rx, done_tx);
     tokio::spawn(async move {
-        let mut ok = true;
-        let mut off = 0usize;
-        let body = cached.body;
-        while off < body.len() {
-            let end = (off + CHUNK_BYTES).min(body.len());
-            if tx.send(body.slice(off..end)).await.is_err() {
-                ok = false;
-                break;
-            }
-            off = end;
-        }
-        drop(tx);
-        if ok {
-            ok = matches!(done_rx.await, Ok(true));
-        }
-        if ok {
+        if pump_chunks(cached.body, tx, done_rx).await {
             remove_in(&dir, &url);
         }
     });
@@ -332,20 +334,7 @@ async fn serve_miss(
     let (done_tx, done_rx) = oneshot::channel::<bool>();
     let resp = stream_response(status, &hdrs, rx, done_tx);
     tokio::spawn(async move {
-        let mut ok = true;
-        let mut off = 0usize;
-        while off < body.len() {
-            let end = (off + CHUNK_BYTES).min(body.len());
-            if tx.send(body.slice(off..end)).await.is_err() {
-                ok = false;
-                break;
-            }
-            off = end;
-        }
-        drop(tx);
-        if ok {
-            ok = matches!(done_rx.await, Ok(true));
-        }
+        let ok = pump_chunks(body, tx, done_rx).await;
         waiter.finish(ok);
     });
     Ok((resp, "store"))
@@ -370,20 +359,10 @@ async fn pull_asset(
 
 
 fn hash_name(url: &str) -> String {
-    let digest = Sha256::digest(url.as_bytes());
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-/// 判断缓存目录是否非空。
-fn dir_has_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .map(|mut it| it.next().is_some())
-        .unwrap_or(false)
+    Sha256::digest(url.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn load_entry(path: &Path) -> Result<Cached, String> {
@@ -398,18 +377,11 @@ fn load_entry(path: &Path) -> Result<Cached, String> {
     let hdrs: Vec<Vec<String>> =
         serde_json::from_slice(&raw[4..4 + hlen]).map_err(|e| format!("头 JSON 解析失败: {e}"))?;
     let body = Bytes::copy_from_slice(&raw[4 + hlen..]);
-    Ok(Cached {
-        status: 200,
-        hdrs,
-        body,
-    })
+    Ok(Cached { hdrs, body })
 }
 
-/// 查磁盘缓存，空目录跳过哈希，坏文件删除。
+/// 查磁盘缓存，坏文件删除（空目录由 is_file 挡住）。
 fn lookup_in(dir: &Path, url: &str) -> Option<Cached> {
-    if !dir_has_files(dir) {
-        return None;
-    }
     let path = dir.join(hash_name(url));
     if !path.is_file() {
         return None;
@@ -508,7 +480,7 @@ fn persist_once_in(dir: &Path, url: &str, entry: &SharedFetch, asset: &PullOk, l
 }
 
 /// 重建缓存响应，同名头保留多值。
-pub(crate) fn response_from_strings(
+pub(in crate::server::mitm) fn response_from_strings(
     status: u16,
     hdrs: &[Vec<String>],
     body: Bytes,

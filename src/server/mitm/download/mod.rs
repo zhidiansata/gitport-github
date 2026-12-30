@@ -180,10 +180,7 @@ async fn run_inner(
             };
             return stream_to_end(cov, save_dir, &name, recv, total, handoff, log).await;
         }
-        Branch::First { first, total, name, recv } => {
-            drop(recv); // 探路流掐掉
-            (first, total, name)
-        }
+        Branch::First { first, total, name } => (first, total, name),
     };
     let total = total.ok_or_else(|| "206 响应缺 Total".to_string())?;
     let head = (first.len() as u64).min(total);
@@ -377,7 +374,7 @@ async fn await_branch(
                     break Ok(Branch::Stream { total, name, recv });
                 }
             }
-            ProbeMsg::First { idx, first, total, name, recv } => {
+            ProbeMsg::First { idx, first, total, name } => {
                 cut_others(idx);
                 (log)(&format!(
                     "[探路] {} 首包 {}B 胜出, 所有探路流掐掉",
@@ -388,7 +385,6 @@ async fn await_branch(
                     first,
                     total,
                     name,
-                    recv,
                 });
             }
         }
@@ -628,7 +624,7 @@ fn publish(cov: &Shared, stage: &str, speed: u64, finished: bool, error: Option<
     }));
 }
 
-/// 取 URL 末尾文件名，忽略 query。
+/// 取 URL 末尾文件名，忽略 query（尾斜杠视为空段回落 download）。
 fn file_name_of(url: &str) -> String {
     let path = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let path = path.split('?').next().unwrap_or(path);

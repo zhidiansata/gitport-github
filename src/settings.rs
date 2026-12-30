@@ -111,15 +111,15 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn github_pac() -> bool {
-    settings().state().github_pac
+    settings().state.github_pac
 }
 
 pub fn set_github_pac(on: bool) -> Result<(), String> {
-    update_state(|s| s.github_pac, |s, v| s.github_pac = v, on)
+    update_block(|g| &mut g.state, |s| s.github_pac, |s, v| s.github_pac = v, on)
 }
 
 pub fn download_path() -> String {
-    settings().config().download_path.clone()
+    settings().config.download_path.clone()
 }
 
 /// 保存下载目录，入口先清洗路径。
@@ -137,25 +137,22 @@ fn normalize_dir(p: &str) -> String {
     if p.is_empty() {
         return String::new();
     }
-    let unified = p.replace('/', "\\");
-    let mut out = String::with_capacity(unified.len());
-    for c in unified.chars() {
-        // 折叠连续分隔符，保留 UNC 前缀。
-        if c == '\\' && out.ends_with('\\') && out.len() > 1 {
-            continue;
-        }
-        out.push(c);
+    // components 折叠连续分隔符并保留 UNC 前缀；UNC 共享根会带尾分隔符，按原语义去掉。
+    let collapsed = Path::new(&p.replace('/', "\\"))
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned();
+    if collapsed.len() > 3 && collapsed.ends_with('\\') {
+        collapsed[..collapsed.len() - 1].to_string()
+    } else {
+        collapsed
     }
-    // 去掉末尾分隔符，根路径除外。
-    if out.len() > 3 && out.ends_with('\\') {
-        out.pop();
-    }
-    out
 }
 
 /// 下载完成后自动收窗。
 pub fn download_done_hide_window() -> bool {
-    settings().config().download_done_hide_window
+    settings().config.download_done_hide_window
 }
 
 pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
@@ -168,7 +165,7 @@ pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
 
 /// 下载开始时自动弹窗并切到下载页。
 pub fn download_open_page() -> bool {
-    settings().config().download_open_page
+    settings().config.download_open_page
 }
 
 pub fn set_download_open_page(on: bool) -> Result<(), String> {
@@ -308,11 +305,11 @@ pub fn ensure_system_proxy() -> Result<String, String> {
     let cur = get_auto_config_url(&key);
     let pac = pac_url();
     if github_pac() {
-        let before_state = settings().state().clone();
+        let before_state = settings().state.clone();
         // 用 last_pac 识别自身残留。
         let last = before_state.last_pac.clone();
         if should_backup_foreign(&cur, &pac, &last) {
-            settings().state().proxy_backup = cur.clone();
+            settings().state.proxy_backup = cur.clone();
         }
         // 不因值相同提前返回。
         apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac))
@@ -322,12 +319,12 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         mirror_auto_config_url(Some(&pac));
         // 回读确认镜像值，未写入时在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
-        settings().state().last_pac = pac.clone();
+        settings().state.last_pac = pac.clone();
         refresh_wininet();
         let git_note = ensure_git_proxy();
         let changed = {
-            let mut g = settings();
-            *g.state() != before_state
+            let g = settings();
+            g.state != before_state
         };
         if changed {
             schedule_save();
@@ -361,7 +358,7 @@ pub fn remove_system_proxy() -> String {
 
 /// 仅还原 last_pac 匹配的 PAC，失败保留备份。
 fn restore_or_clear(key: &RegKey) -> Result<(), String> {
-    let before = settings().state().clone();
+    let before = settings().state.clone();
     let backup = before.proxy_backup.clone();
     let last = before.last_pac.clone();
     let keep_manual = manual_proxy_active(key);
@@ -399,7 +396,7 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
     }
     let changed = {
         let mut g = settings();
-        let st = g.state();
+        let st = &mut g.state;
         st.proxy_backup = String::new();
         st.last_pac = String::new();
         *st != before
@@ -422,7 +419,7 @@ fn manual_proxy_active(key: &RegKey) -> bool {
 
 /// 仅还原上次写入的 PAC。
 fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
-    let last = settings().state().last_pac.clone();
+    let last = settings().state.last_pac.clone();
     // last_pac 非空时必须尝试还原。
     if !pac_is_ours(cur, &last) && !is_our_pac(&last) {
         return Ok(());
@@ -431,15 +428,15 @@ fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
 }
 
 pub fn close_to_tray() -> bool {
-    settings().config().close_to_tray
+    settings().config.close_to_tray
 }
 
 pub fn mitm() -> bool {
-    settings().config().mitm
+    settings().config.mitm
 }
 
 pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
-    let v = settings().config().win_rect;
+    let v = settings().config.win_rect;
     if v[2] < 400 || v[3] < 300 {
         return None;
     }
@@ -474,15 +471,7 @@ fn update_config<T: PartialEq>(
     set: impl Fn(&mut ConfigBlock, T),
     val: T,
 ) -> Result<(), String> {
-    update_block(|g| g.config(), get, set, val)
-}
-
-fn update_state<T: PartialEq>(
-    get: impl Fn(&StateBlock) -> T,
-    set: impl Fn(&mut StateBlock, T),
-    val: T,
-) -> Result<(), String> {
-    update_block(|g| g.state(), get, set, val)
+    update_block(|g| &mut g.config, get, set, val)
 }
 
 pub fn set_close_to_tray(on: bool) -> Result<(), String> {
@@ -518,15 +507,12 @@ impl LastIpTable {
 
 impl Serialize for LastIpTable {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let len = self.0.iter().filter(|(_, ip)| !ip.is_empty()).count();
-        let mut map = s.serialize_map(Some(len))?;
-        for (key, ip) in &self.0 {
-            if !ip.is_empty() {
-                map.serialize_entry(key, ip)?;
-            }
-        }
-        map.end()
+        s.collect_map(
+            self.0
+                .iter()
+                .filter(|(_, ip)| !ip.is_empty())
+                .map(|(k, v)| (k, v)),
+        )
     }
 }
 
@@ -581,21 +567,6 @@ struct SettingsState {
     state: StateBlock,
     last_ip: LastIpTable,
     encoding_table: EncodingTable,
-}
-
-impl SettingsState {
-    fn config(&mut self) -> &mut ConfigBlock {
-        &mut self.config
-    }
-    fn state(&mut self) -> &mut StateBlock {
-        &mut self.state
-    }
-    fn last_ip(&mut self) -> &mut LastIpTable {
-        &mut self.last_ip
-    }
-    fn encoding_table(&mut self) -> &mut EncodingTable {
-        &mut self.encoding_table
-    }
 }
 
 /// 解析一个顶层分区：缺省取默认值，JSON 类型不匹配直接报错。
@@ -867,7 +838,7 @@ fn heal_stale_proxy() {
     // 仅开关开启或有备份时才操作注册表。
     let (touched, last) = {
         let mut g = settings();
-        let st = g.state();
+        let st = &mut g.state;
         (st.github_pac || !st.proxy_backup.trim().is_empty(), st.last_pac.clone())
     };
     if !touched {
@@ -1319,7 +1290,7 @@ fn ensure_git_proxy() -> String {
     }
     let had_backup = backups.iter().any(|b| !b.is_empty());
     if had_backup {
-        settings().state().git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
+        settings().state.git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
         if let Err(e) = git_edit_key(key, GitEdit::Set(ours.to_string())) {
@@ -1357,7 +1328,7 @@ fn remove_git_proxy() -> String {
     };
     let ours = git_proxy_url();
     let backups: Vec<String> = settings()
-        .state()
+        .state
         .git_proxy_backup
         .split(GIT_BACKUP_SEP)
         .map(|s| s.to_string())
@@ -1384,9 +1355,9 @@ fn remove_git_proxy() -> String {
             touched = true;
         }
     }
-    let had_backup = !settings().state().git_proxy_backup.is_empty();
+    let had_backup = !settings().state.git_proxy_backup.is_empty();
     if had_backup {
-        settings().state().git_proxy_backup = String::new();
+        settings().state.git_proxy_backup = String::new();
         schedule_save();
     }
     if touched {
@@ -1397,7 +1368,7 @@ fn remove_git_proxy() -> String {
 }
 
 pub fn last_ips() -> Vec<(String, String)> {
-    settings().last_ip().0.clone()
+    settings().last_ip.0.clone()
 }
 
 /// 记录驻留 IP 并落盘。
@@ -1405,7 +1376,7 @@ pub fn set_last_ips(marks: Vec<(String, String)>) {
     let next = LastIpTable::from_marks(marks);
     {
         let mut g = settings();
-        let st = g.last_ip();
+        let st = &mut g.last_ip;
         if st == &next {
             return;
         }
@@ -1462,14 +1433,14 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 }
 
 pub fn worker_mirrors() -> Vec<WorkerMirror> {
-    settings().config().worker_mirrors.clone()
+    settings().config.worker_mirrors.clone()
 }
 
 /// 测试专用：整表覆盖镜像，仅改内存。
 #[cfg(test)]
 pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
     let mut g = settings();
-    g.config().worker_mirrors = list;
+    g.config.worker_mirrors = list;
 }
 
 /// 清洗镜像清单，保留模板并去重。
@@ -1500,7 +1471,7 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
     let norm = normalize_worker_mirrors(list)?;
     let changed = {
         let mut g = settings();
-        let guard = g.config();
+        let guard = &mut g.config;
         if guard.worker_mirrors != norm {
             guard.worker_mirrors = norm;
             true
@@ -1525,7 +1496,7 @@ const ENCODING_CODES: &[(Encoding, &str)] = &[
 /// 查询域名压缩能力，未知返回 Any。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
-    match settings().encoding_table().get(&h).map(|s| s.as_str()) {
+    match settings().encoding_table.get(&h).map(|s| s.as_str()) {
         Some(code) => ENCODING_CODES
             .iter()
             .find(|(_, s)| *s == code)
@@ -1552,7 +1523,7 @@ fn record_in(table: &mut EncodingTable, host: &str, enc: Encoding) -> bool {
 /// 仅内存写入未知域名的压缩能力。
 fn record_encoding(host: &str, enc: Encoding) -> bool {
     let mut g = settings();
-    record_in(g.encoding_table(), host, enc)
+    record_in(&mut g.encoding_table, host, enc)
 }
 
 /// 记录观察到的压缩能力并请求落盘。
