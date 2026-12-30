@@ -422,16 +422,18 @@ pub(crate) struct RaceLeg {
 /// 竞速总时限 8s。
 const RACE_WINDOW_SECS: u64 = 8;
 
-/// 内容域竞速：每 IP 一腿并发，首胜即收。
+/// 内容域竞速：每 IP 一腿并发，首胜即收（未决腿随丢弃即时取消）。
 async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条时退回串发。
         return h2_dial(host, log, pool).await;
     }
-    // 每腿自带认领守卫，任务结束自动释放。
+    // 每腿自带认领守卫，取消或结束自动释放；不开任务，取消即中断拨号。
+    type Leg =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<RaceLeg, String>> + Send>>;
     let mut started = 0usize;
-    let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
+    let mut legs: Vec<Leg> = Vec::new();
     for node in cands {
         let Some(claim) = hands::claim_dial(&node.ip) else {
             continue;
@@ -439,7 +441,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
         started += 1;
         let host2 = host.to_string();
         let log2 = log.clone();
-        pending.push(tokio::spawn(async move {
+        legs.push(Box::pin(async move {
             let _claim = claim;
             let t0 = Instant::now();
             let conn = hands::dial_one(&node.ip, true)
@@ -456,62 +458,31 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
             })
         }));
     }
-    // 首胜即收，全灭或超时结束。
+    if legs.is_empty() {
+        // 没有腿可拨说明候选全被认领。
+        return Err(ERR_ALL_CLAIMED.to_string());
+    }
+    // 首胜即收，全灭或超窗结束。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
-    let mut winner: Option<RaceLeg> = None;
-    let mut last: Option<String> = None;
-    let mut attempted = 0usize;
-    loop {
-        if winner.is_some() || pending.is_empty() {
-            break;
-        }
-        let fut = futures_util::future::select_all(std::mem::take(&mut pending));
-        match tokio::time::timeout_at(deadline, fut).await {
-            Ok((res, _, rest)) => {
-                pending = rest;
-                match res {
-                    Ok(Ok(leg)) => winner = Some(leg),
-                    Ok(Err(e)) => {
-                        attempted += 1;
-                        last = Some(e);
-                    }
-                    Err(_) => {} // 腿任务 panic：同败者，不计入 attempted
+    match tokio::time::timeout_at(deadline, futures_util::future::select_ok(legs)).await {
+        Ok(Ok((leg, losers))) => {
+            // 同时建成的落败腿立即断开；未决腿随丢弃取消，绝不入池。
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            for mut f in losers {
+                if let std::task::Poll::Ready(Ok(lost)) = f.as_mut().poll(&mut cx) {
+                    lost.up.close.notify_one();
                 }
             }
-            Err(_) => {
-                // 超时中止全部在途腿。
-                break;
-            }
-        }
-    }
-    // 中止输家腿并释放认领。
-    for h in &pending {
-        h.abort();
-    }
-    // 关闭已完成的输家通道，绝不入池。
-    for h in pending {
-        if let Ok(Ok(leg)) = h.await {
-            leg.up.close.notify_one();
-        }
-    }
-    match winner {
-        Some(leg) => {
             (log)(&format!(
                 "[建连] {host} 竞速首胜 {} 拨{}ms({} 路试)",
-                leg.ip,
-                leg.dial_ms,
-                started
+                leg.ip, leg.dial_ms, started
             ));
             Ok(if pool { ledger::store_h2(leg.up) } else { leg.up })
         }
-        None => {
-            if attempted == 0 {
-                // 没有腿可拨说明候选全被认领。
-                return Err(ERR_ALL_CLAIMED.to_string());
-            }
-            // 全败时如实报错。
-            Err(last.unwrap_or_else(|| format!("{host} 竞速全败")))
-        }
+        // 全灭：select_ok 返回最后一个错误。
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!("{host} 竞速超窗({RACE_WINDOW_SECS}s), 走兜底")),
     }
 }
 

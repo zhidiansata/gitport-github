@@ -318,17 +318,11 @@ pub fn infer_encoding(
     {
         return None;
     }
-    if got.eq_ignore_ascii_case("br") {
-        Some(crate::settings::Encoding::Br)
-    } else if got.eq_ignore_ascii_case("zstd") {
-        Some(crate::settings::Encoding::Zstd)
-    } else if got.eq_ignore_ascii_case("gzip") {
-        Some(crate::settings::Encoding::Gzip)
-    } else if got.eq_ignore_ascii_case("deflate") {
-        Some(crate::settings::Encoding::Deflate)
-    } else {
-        None
-    }
+    // 编码字符串 → 枚举，查 settings 的对照表。
+    crate::settings::ENCODING_CODES
+        .iter()
+        .find(|(_, s)| s.eq_ignore_ascii_case(got))
+        .map(|(e, _)| *e)
 }
 
 /// 首次得出压缩结论时写回 settings.json。

@@ -489,230 +489,48 @@ fn bom_is_rejected_strictly() {
     assert!(err.contains("expected value"), "实际: {err}");
 }
 
-// gitconfig 文件编辑
+// git 代理读写（真 git 进程）
 
-/// gitconfig 测试样本。
-const GITCFG_SAMPLE: &str = "[core]\n\trepositoryformatversion = 0\n\
-[user]\n\tname = someone\n\
-[http]\n\tproxy = http://127.0.0.1:9999\n\
-[http \"https://github.com/\"]\n\tsslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n\
-[http \"https://objects.githubusercontent.com/\"]\n\tsslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n";
-
-/// 扫描读取键值，多值取最后。
+/// 经 GIT_CONFIG_GLOBAL 隔离，走真 git 进程验证写入/读取/删除闭环。
 #[test]
-fn gitcfg_scan_reads_pairs_and_unescapes() {
-    let pairs = super::git_scan_pairs(GITCFG_SAMPLE.as_bytes());
-    let get = |k: &str| {
-        pairs
-            .iter()
-            .find(|(name, _)| name == k)
-            .map(|(_, v)| v.clone())
+fn git_config_roundtrip_via_subprocess() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_gitcfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("GIT_CONFIG_GLOBAL", dir.join(".gitconfig"));
+    // 本机没有 git 时跳过（目标用户必有，测试机不强求）。
+    let Ok(map) = super::git_map() else {
+        eprintln!("本机无 git, 跳过 git config 闭环测试");
+        std::env::remove_var("GIT_CONFIG_GLOBAL");
+        return;
     };
-    assert_eq!(get("core.repositoryformatversion").as_deref(), Some("0"));
-    assert_eq!(get("http.proxy").as_deref(), Some("http://127.0.0.1:9999"));
-    // 键名小写，subsection 原样。
-    assert_eq!(
-        get("http.https://github.com/.sslcainfo").as_deref(),
-        Some("C:\\Users\\me\\ca.crt"),
-        "git 写文件的 \\\\ 转义要还原成真实路径"
-    );
-    // 多值键取最后。
-    let two = "[http]\n\tproxy = a\n\tproxy = b\n";
-    let pairs = super::git_scan_pairs(two.as_bytes());
-    let last = pairs.iter().rev().find(|(k, _)| k == "http.proxy").unwrap();
-    assert_eq!(last.1, "b");
-}
-
-/// 坏转义只忽略该行。
-#[test]
-fn gitcfg_ignores_malformed_lines() {
-    let pairs = super::git_scan_pairs(b"[http]\n\tproxy = C:\\Users\\x\n\tkeep = 1\n");
-    assert!(!pairs.iter().any(|(k, _)| k == "http.proxy"));
-    assert!(pairs.iter().any(|(k, v)| k == "http.keep" && v == "1"));
-    let pairs = super::git_scan_pairs(b"[http]\n\tproxy = \"unclosed\n");
-    assert!(pairs.is_empty());
-}
-
-/// Set 替换最后一次出现并保留其余字节。
-#[test]
-fn gitcfg_set_replaces_last_and_keeps_rest() {
-    let target = super::git_split_key("http.proxy").unwrap();
-    let edit = super::GitEdit::Set("http://127.0.0.1:7810".into());
-    let (out, changed) = super::git_edit_bytes(GITCFG_SAMPLE.as_bytes(), &target, &edit);
-    assert!(changed);
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("proxy = http://127.0.0.1:7810\n"));
-    assert!(!out.contains("http://127.0.0.1:9999"));
-    // 未编辑行原样保留。
-    assert!(out.contains("[core]\n\trepositoryformatversion = 0\n"));
-    assert!(out.contains("[user]\n\tname = someone\n"));
-    assert!(out.contains("sslCAInfo = C:\\\\Users\\\\me\\\\ca.crt\n"));
-    // 同值设置无改动。
-    let (_, changed) = super::git_edit_bytes(
-        b"[http]\n\tproxy = http://127.0.0.1:7810\n",
-        &target,
-        &edit,
-    );
-    assert!(!changed);
-}
-
-/// Set 可在段内追加或新建段头。
-#[test]
-fn gitcfg_set_appends_and_creates_section() {
-    let target = super::git_split_key("https.proxy").unwrap();
-    let (out, changed) = super::git_edit_bytes(
-        b"[https]\n\tkeep = 1\n[http]\n\ta = b\n",
-        &target,
-        &super::GitEdit::Set("http://127.0.0.1:7810".into()),
-    );
-    assert!(changed);
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "[https]\n\tkeep = 1\n\tproxy = http://127.0.0.1:7810\n[http]\n\ta = b\n"
-    );
-    // 段不存在时在文件尾新建。
-    let target = super::git_split_key("http.https://objects.githubusercontent.com/.sslCAInfo").unwrap();
-    let (out, changed) = super::git_edit_bytes(
-        b"[core]\n\tok = 1\n",
-        &target,
-        &super::GitEdit::Set("C:\\gp\\ca.crt".into()),
-    );
-    assert!(changed);
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("[core]\n\tok = 1\n"));
-    assert!(out.contains(
-        "[http \"https://objects.githubusercontent.com/\"]\n\tsslcainfo = C:\\\\gp\\\\ca.crt\n"
-    ));
-}
-
-/// Unset 删除最后出现，不存在不改文件。
-#[test]
-fn gitcfg_unset_removes_last_only() {
-    let target = super::git_split_key("http.proxy").unwrap();
-    let (out, changed) = super::git_edit_bytes(
-        b"[http]\n\tproxy = mine\n\tproxy = ours\n\tkeep = 1\n",
-        &target,
-        &super::GitEdit::Unset,
-    );
-    assert!(changed);
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "[http]\n\tproxy = mine\n\tkeep = 1\n"
-    );
-    let (_, changed) = super::git_edit_bytes(
-        b"[core]\n\tok = 1\n",
-        &target,
-        &super::GitEdit::Unset,
-    );
-    assert!(!changed);
-}
-
-/// 写入后读回应一致。
-#[test]
-fn gitcfg_roundtrip_set_read_unset() {
+    assert!(map.is_empty(), "新配置文件应无键值: {map:?}");
     let ours = "http://127.0.0.1:7810";
-    let target = super::git_split_key("http.proxy").unwrap();
-    let (out, _) = super::git_edit_bytes(
-        GITCFG_SAMPLE.as_bytes(),
-        &target,
-        &super::GitEdit::Set(ours.into()),
-    );
-    let (out, _) = super::git_edit_bytes(&out, &target, &super::GitEdit::Unset);
-    let pairs = super::git_scan_pairs(&out);
-    assert!(!pairs.iter().any(|(k, v)| k == "http.proxy" && v == ours), "写完即删后不许残留");
-    // 未编辑 CA 键往返无损。
+    // 写入并读回。
+    super::git_edit("http.proxy", super::GitEdit::Set(ours.to_string())).unwrap();
+    let map = super::git_map().unwrap();
+    assert_eq!(super::git_get(&map, "http.proxy").as_deref(), Some(ours));
+    // URL 子节键名与反斜杠路径经 git 转义往返无损。
+    let ca_key = super::GIT_CA_KEYS[0];
+    super::git_edit(ca_key, super::GitEdit::Set("C:\\gp\\ca.crt".to_string())).unwrap();
+    let map = super::git_map().unwrap();
     assert_eq!(
-        pairs.iter().find(|(k, _)| k == "http.https://github.com/.sslcainfo").unwrap().1,
-        "C:\\Users\\me\\ca.crt"
+        super::git_get(&map, ca_key).as_deref(),
+        Some("C:\\gp\\ca.crt"),
+        "URL 子节与反斜杠路径转义须由 git 保真"
     );
-}
-
-/// 键名拆段不拆 URL 子节内的点。
-#[test]
-fn gitcfg_split_key_shapes() {
-    assert_eq!(
-        super::git_split_key("http.proxy"),
-        Some(("http".into(), None, "proxy".into()))
-    );
-    assert_eq!(
-        super::git_split_key("https.proxy"),
-        Some(("https".into(), None, "proxy".into()))
-    );
-    assert_eq!(
-        super::git_split_key("http.https://objects.githubusercontent.com/.sslCAInfo"),
-        Some((
-            "http".into(),
-            Some("https://objects.githubusercontent.com/".into()),
-            "sslcainfo".into()
-        ))
-    );
-    assert_eq!(super::git_split_key("nopoint"), None);
-    assert_eq!(super::git_split_key(".proxy"), None);
-}
-
-/// GIT_CA_KEYS 与解析键名精确一致。
-#[test]
-fn gitcfg_ca_keys_match_parsed_names() {
-    for key in super::GIT_CA_KEYS {
-        let (_, Some(sub), _) = super::git_split_key(key).unwrap() else {
-            panic!("CA 键 {key:?} 拆不出子节");
-        };
-        // 子节原样写回，键名小写。
-        let file = format!("[http \"{sub}\"]\n\tsslCAInfo = v\n");
-        let names: Vec<String> = super::git_scan_pairs(file.as_bytes())
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert!(
-            names.contains(&key.to_string()),
-            "常量键 {key:?} 与解析输出 {names:?} 对不上"
-        );
-    }
-}
-
-/// 非 UTF-8 文件按行清理并保留其他字节。
-#[test]
-fn git_edit_preserves_gbk_config_bytes() {
-    let ours = super::git_proxy_url();
-    let ca = super::exe_dir().join("ca.crt").to_string_lossy().to_string();
-    // 按 git 规则转义值。
-    let escaped_ours = super::git_escape_value(&ours);
-    let escaped_ca = super::git_escape_value(&ca);
-    let gbk_name: [u8; 4] = [0xD5, 0xC5, 0xC8, 0xFD]; // "张三" 的 GBK 编码，不是合法 UTF-8
-
-    let mut raw: Vec<u8> = Vec::new();
-    raw.extend_from_slice(b"[user]\n\tname = ");
-    raw.extend_from_slice(&gbk_name);
-    raw.extend_from_slice(b"\n\temail = me@example.com\n");
-    raw.extend_from_slice(b"[http]\n\tproxy = ");
-    raw.extend_from_slice(escaped_ours.as_bytes());
-    raw.extend_from_slice(b"\n");
-    raw.extend_from_slice(b"[http \"https://github.com/\"]\n\tsslCAInfo = ");
-    raw.extend_from_slice(escaped_ca.as_bytes());
-    raw.extend_from_slice(b"\n");
-    assert!(
-        String::from_utf8(raw.clone()).is_err(),
-        "夹具必须是真非 UTF-8"
-    );
-
-    let proxy_key = super::git_split_key("http.proxy").unwrap();
-    let ca_key = super::git_split_key("http.https://github.com/.sslCAInfo").unwrap();
-    let (out, changed) = super::git_edit_bytes(&raw, &proxy_key, &super::GitEdit::Unset);
-    assert!(changed, "应清掉 http.proxy");
-    let (out, changed) = super::git_edit_bytes(&out, &ca_key, &super::GitEdit::Unset);
-    assert!(changed, "应清掉 sslCAInfo");
-    let (again, changed) = super::git_edit_bytes(&out, &proxy_key, &super::GitEdit::Unset);
-    assert!(!changed, "已清干净后再扫不应报告有改动");
-    assert_eq!(out, again);
-
-    let text = String::from_utf8_lossy(&out);
-    assert!(!text.contains(&escaped_ours), "http.proxy 残留: {text}");
-    assert!(!text.contains(&escaped_ca), "sslCAInfo 残留: {text}");
-    assert!(text.contains("me@example.com"), "用户自己的键被误删: {text}");
-    assert!(
-        out.windows(gbk_name.len()).any(|w| w == gbk_name),
-        "GBK 字节必须原样保留，不能被转码改写"
-    );
+    // 删除后读不到，重复删除不算失败。
+    super::git_edit("http.proxy", super::GitEdit::Unset).unwrap();
+    super::git_edit(ca_key, super::GitEdit::Unset).unwrap();
+    super::git_edit(ca_key, super::GitEdit::Unset).unwrap();
+    let map = super::git_map().unwrap();
+    assert!(super::git_get(&map, "http.proxy").is_none());
+    assert!(super::git_get(&map, ca_key).is_none());
+    std::env::remove_var("GIT_CONFIG_GLOBAL");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // 压缩能力表
