@@ -413,13 +413,10 @@ fn save_in(dir: &Path, url: &str, hdrs: &[Vec<String>], body: &[u8]) -> Result<(
         return Err(format!("写临时文件失败({e})"));
     }
     let dest = dir.join(hash_name(url));
+    // Windows 的 rename 自带 MOVEFILE_REPLACE_EXISTING，目标存在即覆盖。
     if let Err(e) = std::fs::rename(&tmp, &dest) {
-        // 目标存在时先删旧再改名。
-        let _ = std::fs::remove_file(&dest);
-        if let Err(e2) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("改名失败({e}; {e2})"));
-        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("改名失败({e})"));
     }
     Ok(())
 }

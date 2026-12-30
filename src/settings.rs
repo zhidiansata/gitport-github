@@ -875,221 +875,24 @@ const GIT_PROXY_KEYS: &[&str] = &["http.proxy", "https.proxy"];
 /// 备份分隔符。
 const GIT_BACKUP_SEP: char = '\u{1}';
 
-// 直接编辑 ~/.gitconfig，只识别 http 段白名单键，其余字节保留。
+// git 全局配置经 git 进程读写：--global 只圈全局文件，GIT_CONFIG_GLOBAL 亦生效。
 
-/// 定位 git 全局配置路径。
-fn git_config_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("GIT_CONFIG_GLOBAL") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("USERPROFILE").ok())
-        .filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".gitconfig"))
-}
+/// git 命令不可用（未安装或不在 PATH）。
+const ERR_NO_GIT: &str = "git 不可用";
 
-/// 转义 git 配置值。
-fn git_escape_value(v: &str) -> String {
-    let mut out = String::with_capacity(v.len() + 8);
-    for c in v.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
+/// --unset-all 对不存在键的退出码。
+const GIT_EXIT_UNSET_MISSING: i32 = 5;
 
-/// 反转义 git 配置值，未知转义返回 None。
-fn git_unescape(s: &str) -> Option<String> {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next()? {
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'b' => out.push('\u{8}'),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// 解析 git 配置段头。
-fn git_parse_section(line: &str) -> Option<(String, Option<String>)> {
-    let t = line.trim();
-    let rest = t.strip_prefix('[')?.trim_start();
-    let end = rest.find(|c: char| c.is_whitespace() || c == ']')?;
-    if end == 0 {
-        return None;
-    }
-    let section = rest[..end].to_ascii_lowercase();
-    let after = rest[end..].trim_start();
-    if let Some(q) = after.strip_prefix('"') {
-        let mut sub = String::new();
-        let mut chars = q.chars();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => match chars.next()? {
-                    '\\' => sub.push('\\'),
-                    '"' => sub.push('"'),
-                    _ => return None,
-                },
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                _ => sub.push(c),
-            }
-        }
-        if !closed {
-            return None;
-        }
-        let tail = chars.as_str().trim_start();
-        let tail = tail.strip_prefix(']')?.trim();
-        if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-            return None;
-        }
-        return Some((section, Some(sub)));
-    }
-    let tail = after.strip_prefix(']')?.trim();
-    if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-        return None;
-    }
-    Some((section, None))
-}
-
-/// 解析 git 配置键值行。
-fn git_parse_pair(body: &str) -> Option<(String, String, String)> {
-    let t = body.trim_start();
-    if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with('[') {
-        return None;
-    }
-    let indent: String = body.chars().take_while(|c| c.is_whitespace()).collect();
-    let key_end = t
-        .find(|c: char| c.is_whitespace() || c == '=' || c == '#' || c == ';')
-        .unwrap_or(t.len());
-    let key = t[..key_end].to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    let rest = t[key_end..].trim_start();
-    let value = match rest.strip_prefix('=') {
-        Some(v) => {
-            let v = v.trim_start();
-            if let Some(q) = v.strip_prefix('"') {
-                let mut escaped = false;
-                let mut end = None;
-                for (i, c) in q.char_indices() {
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if c == '\\' {
-                        escaped = true;
-                        continue;
-                    }
-                    if c == '"' {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                let end = end?;
-                let tail = q[end + 1..].trim();
-                if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-                    return None;
-                }
-                git_unescape(&q[..end])?
-            } else {
-                let mut end = v.len();
-                let mut prev_space = true;
-                let mut escaped = false;
-                for (i, c) in v.char_indices() {
-                    if escaped {
-                        escaped = false;
-                        prev_space = false;
-                        continue;
-                    }
-                    if c == '\\' {
-                        escaped = true;
-                        continue;
-                    }
-                    if (c == '#' || c == ';') && prev_space {
-                        end = i;
-                        break;
-                    }
-                    prev_space = c.is_whitespace();
-                }
-                git_unescape(v[..end].trim_end())?
-            }
-        }
-        None => String::new(),
-    };
-    Some((key, value, indent))
-}
-
-/// 扫描全部 git 配置键值，后者覆盖前者。
-fn git_scan_pairs(raw: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut section: Option<(String, Option<String>)> = None;
-    for line in raw.split_inclusive(|&b| b == b'\n') {
-        let mut body = line;
-        if body.last() == Some(&b'\n') {
-            body = &body[..body.len() - 1];
-        }
-        if body.last() == Some(&b'\r') {
-            body = &body[..body.len() - 1];
-        }
-        let Ok(text) = std::str::from_utf8(body) else {
-            continue;
-        };
-        if let Some(sec) = git_parse_section(text) {
-            section = Some(sec);
-            continue;
-        }
-        let Some((sec, sub)) = &section else {
-            continue;
-        };
-        let Some((key, value, _)) = git_parse_pair(text) else {
-            continue;
-        };
-        let name = match sub {
-            Some(s) => format!("{sec}.{s}.{key}"),
-            None => format!("{sec}.{key}"),
-        };
-        out.push((name, value));
-    }
-    out
-}
-
-/// 拆分 git 键名。
-fn git_split_key(key: &str) -> Option<(String, Option<String>, String)> {
-    let (head, last) = key.rsplit_once('.')?;
-    if head.is_empty() || last.is_empty() {
-        return None;
-    }
-    Some(match head.split_once('.') {
-        Some((sec, sub)) if !sec.is_empty() && !sub.is_empty() => {
-            (sec.to_ascii_lowercase(), Some(sub.to_string()), last.to_ascii_lowercase())
-        }
-        Some(_) => return None,
-        None => (head.to_ascii_lowercase(), None, last.to_ascii_lowercase()),
-    })
+/// 运行 git config 子命令；spawn 失败归为 git 不可用。
+fn git_run(args: &[&str]) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    // 本程序是 GUI 进程，不压这个标志每次调 git 都会闪控制台黑框。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("git")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|_| ERR_NO_GIT.to_string())
 }
 
 enum GitEdit {
@@ -1097,163 +900,46 @@ enum GitEdit {
     Unset,
 }
 
-/// 编辑 git 配置字节，保留其余行原样。
-fn git_edit_bytes(
-    raw: &[u8],
-    target: &(String, Option<String>, String),
-    edit: &GitEdit,
-) -> (Vec<u8>, bool) {
-    let (tsec, tsub, tkey) = target;
-    let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
-    let mut section: Option<(String, Option<String>)> = None;
-    let mut last_pair: Option<(usize, String, String)> = None; // 行号、值、缩进
-    let mut last_section: Option<usize> = None;
-    let mut headers: Vec<usize> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let mut body = *line;
-        if body.last() == Some(&b'\n') {
-            body = &body[..body.len() - 1];
-        }
-        if body.last() == Some(&b'\r') {
-            body = &body[..body.len() - 1];
-        }
-        let Ok(text) = std::str::from_utf8(body) else {
-            continue;
-        };
-        if let Some((sec, sub)) = git_parse_section(text) {
-            if sec == *tsec && sub.as_deref() == tsub.as_deref() {
-                last_section = Some(i);
-            }
-            section = Some((sec, sub));
-            headers.push(i);
-            continue;
-        }
-        let Some((sec, sub)) = &section else {
-            continue;
-        };
-        if sec != tsec || sub.as_deref() != tsub.as_deref() {
-            continue;
-        }
-        let Some((key, value, indent)) = git_parse_pair(text) else {
-            continue;
-        };
-        if key == *tkey {
-            last_pair = Some((i, value, indent));
-        }
-    }
-    match edit {
-        GitEdit::Set(v) => {
-            if let Some((i, value, indent)) = last_pair {
-                if value == *v {
-                    return (raw.to_vec(), false);
-                }
-                let mut out = Vec::with_capacity(raw.len() + v.len() + 16);
-                for (j, line) in lines.iter().enumerate() {
-                    if j == i {
-                        out.extend_from_slice(indent.as_bytes());
-                        out.extend_from_slice(tkey.as_bytes());
-                        out.extend_from_slice(b" = ");
-                        out.extend_from_slice(git_escape_value(v).as_bytes());
-                        out.push(b'\n');
-                    } else {
-                        out.extend_from_slice(line);
-                    }
-                }
-                return (out, true);
-            }
-            let pair_line = format!("\t{tkey} = {}\n", git_escape_value(v));
-            let mut out = Vec::with_capacity(raw.len() + pair_line.len() + 64);
-            if let Some(si) = last_section {
-                // 插入到对应段末尾。
-                let next_sec = headers
-                    .iter()
-                    .copied()
-                    .find(|&h| h > si)
-                    .unwrap_or(lines.len());
-                for (j, line) in lines.iter().enumerate() {
-                    if j == next_sec {
-                        if !out.is_empty() && !out.ends_with(b"\n") {
-                            out.push(b'\n');
-                        }
-                        out.extend_from_slice(pair_line.as_bytes());
-                    }
-                    out.extend_from_slice(line);
-                }
-                if next_sec == lines.len() {
-                    if !out.is_empty() && !out.ends_with(b"\n") {
-                        out.push(b'\n');
-                    }
-                    out.extend_from_slice(pair_line.as_bytes());
-                }
-            } else {
-                out.extend_from_slice(raw);
-                if !out.is_empty() && !out.ends_with(b"\n") {
-                    out.push(b'\n');
-                }
-                match tsub {
-                    Some(s) => out.extend_from_slice(
-                        format!("[{tsec} \"{}\"]\n", git_escape_value(s)).as_bytes(),
-                    ),
-                    None => out.extend_from_slice(format!("[{tsec}]\n").as_bytes()),
-                }
-                out.extend_from_slice(pair_line.as_bytes());
-            }
-            (out, true)
-        }
-        GitEdit::Unset => {
-            let Some((i, _, _)) = last_pair else {
-                return (raw.to_vec(), false);
-            };
-            let mut out = Vec::with_capacity(raw.len());
-            for (j, line) in lines.iter().enumerate() {
-                if j != i {
-                    out.extend_from_slice(line);
-                }
-            }
-            (out, true)
-        }
-    }
-}
-
 /// 读取单个 git 键。
 fn git_get(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(key).cloned().filter(|v| !v.is_empty())
 }
 
-/// 读取全局 git 配置为键值表。
+/// 读取全局 git 配置为键值表（git 进程 --list -z，键小写、后者覆盖前者）。
 fn git_map() -> Result<HashMap<String, String>, String> {
-    let Some(path) = git_config_path() else {
-        return Err("找不到 git 全局配置位置".into());
-    };
-    let raw = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("读 .gitconfig 失败({e})")),
-    };
+    let out = git_run(&["config", "--global", "--list", "-z"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "git config --list 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
     let mut m = HashMap::new();
-    for (k, v) in git_scan_pairs(&raw) {
-        m.insert(k, v);
+    for entry in String::from_utf8_lossy(&out.stdout).split('\0') {
+        let Some((key, value)) = entry.split_once('\n') else {
+            continue;
+        };
+        m.insert(key.to_ascii_lowercase(), value.to_string());
     }
     Ok(m)
 }
 
-/// 写或删全局 git 键，有改动才写盘。
-fn git_edit_key(key: &str, edit: GitEdit) -> Result<(), String> {
-    let Some(path) = git_config_path() else {
-        return Err("找不到 git 全局配置位置".into());
+/// 写或删全局 git 键：--replace-all / --unset-all，值转义交由 git 处理。
+fn git_edit(key: &str, edit: GitEdit) -> Result<(), String> {
+    let unset = matches!(edit, GitEdit::Unset);
+    let out = match &edit {
+        GitEdit::Set(v) => git_run(&["config", "--global", "--replace-all", key, v.as_str()])?,
+        GitEdit::Unset => git_run(&["config", "--global", "--unset-all", key])?,
     };
-    let target = git_split_key(key).ok_or_else(|| format!("键名无法拆段({key})"))?;
-    let raw = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("读 .gitconfig 失败({e})")),
-    };
-    let (out, changed) = git_edit_bytes(&raw, &target, &edit);
-    if changed {
-        crate::base::write_atomic(&path, &out)
-            .map_err(|e| format!("写 .gitconfig 失败({e})"))?;
+    // 键本就不存在视为已删除。
+    if out.status.success() || (unset && out.status.code() == Some(GIT_EXIT_UNSET_MISSING)) {
+        return Ok(());
     }
-    Ok(())
+    let op = if unset { "删" } else { "写" };
+    Err(format!(
+        "git config {op} {key} 失败: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 /// 判定 git 键应还原、清除还是不动。
@@ -1278,8 +964,9 @@ enum GitKeyAction {
 
 /// 开启 git 代理：备份原值并写入代理与 CA。
 fn ensure_git_proxy() -> String {
-    let Ok(map) = git_map() else {
-        return "git 不可用, 跳过代理注入".to_string();
+    let map = match git_map() {
+        Ok(m) => m,
+        Err(_) => return "git 不可用, 跳过代理注入".to_string(),
     };
     let ours = git_proxy_url();
     let mut backups: Vec<String> = Vec::new();
@@ -1293,7 +980,11 @@ fn ensure_git_proxy() -> String {
         settings().state.git_proxy_backup = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
-        if let Err(e) = git_edit_key(key, GitEdit::Set(ours.to_string())) {
+        // 同值不重复写。
+        if git_get(&map, key).as_deref() == Some(ours.as_str()) {
+            continue;
+        }
+        if let Err(e) = git_edit(key, GitEdit::Set(ours.to_string())) {
             errors.push(format!("{key}: {e}"));
         }
     }
@@ -1301,10 +992,9 @@ fn ensure_git_proxy() -> String {
     if ca.exists() {
         let ca_str = ca.to_string_lossy().to_string();
         for key in GIT_CA_KEYS {
-            // 不改动用户已有 CA 信任。
-            let cur = git_get(&map, key).unwrap_or_default();
-            if cur.is_empty() || cur == ca_str {
-                if let Err(e) = git_edit_key(key, GitEdit::Set(ca_str.clone())) {
+            // 不改动用户已有 CA 信任，已有值(含同值)一律不写。
+            if git_get(&map, key).is_none() {
+                if let Err(e) = git_edit(key, GitEdit::Set(ca_str.clone())) {
                     errors.push(format!("{key}: {e}"));
                 }
             }
@@ -1338,11 +1028,11 @@ fn remove_git_proxy() -> String {
         let backup = backups.get(i).map(|s| s.as_str()).unwrap_or("");
         match git_key_action(git_get(&map, key).as_deref(), &ours, backup) {
             GitKeyAction::Restore(v) => {
-                let _ = git_edit_key(key, GitEdit::Set(v));
+                let _ = git_edit(key, GitEdit::Set(v));
                 touched = true;
             }
             GitKeyAction::Unset => {
-                let _ = git_edit_key(key, GitEdit::Unset);
+                let _ = git_edit(key, GitEdit::Unset);
                 touched = true;
             }
             GitKeyAction::Keep => {}
@@ -1351,7 +1041,7 @@ fn remove_git_proxy() -> String {
     let ca_str = exe_dir().join("ca.crt").to_string_lossy().to_string();
     for key in GIT_CA_KEYS {
         if git_get(&map, key).as_deref() == Some(ca_str.as_str()) {
-            let _ = git_edit_key(key, GitEdit::Unset);
+            let _ = git_edit(key, GitEdit::Unset);
             touched = true;
         }
     }
@@ -1485,8 +1175,8 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
     Ok(())
 }
 
-/// 压缩编码与配置字符串对照表。
-const ENCODING_CODES: &[(Encoding, &str)] = &[
+/// 压缩编码与配置字符串对照表（含 upstream::infer_encoding 查表）。
+pub(crate) const ENCODING_CODES: &[(Encoding, &str)] = &[
     (Encoding::Br, "br"),
     (Encoding::Zstd, "zstd"),
     (Encoding::Gzip, "gzip"),

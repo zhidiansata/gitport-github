@@ -1,51 +1,33 @@
-# ---- Rust / Cargo 构建产物 ----
+# ---- Rust 构建产物 ----
 /target/
 
-# ---- dist 交付物中的本地生成与敏感文件（源码 assets/icon.ico 保留入库）----
-/gitport-github-v0.6.6
+# ---- 本地交付物：版本部署目录与 dist，整个目录不进库（assets/icon.ico 源文件不受影响）----
+/dist/
+/gitport-github-v*/
 
+# ---- 编译/打包产物落到仓库根时也不许混进提交 ----
+/*.exe
+/*.zip
 
-# ---- 测试进程在仓库根写出的运行态配置（serial 测试副作用）----
+# ---- 运行态文件（exe/测试进程在根目录写出的配置与缓存）----
 /settings.json
-
-# ---- 页面磁盘缓存（exe 同目录自动生成）----
 /.cache/
 /.cache.bak*/
-/dist/.cache/
-/dist/.cache.bak*/
 
-# ---- 验证/诊断日志（防误提交）----
+# ---- 根目录一次性验证脚本与其文本输出（调试用，不入库）----
+/*.py
+/*.txt
+
+# ---- 通用临时与日志 ----
 *.log
-probe*_out.txt
-diag*.txt
-/testlog*.txt
-/cargo_add_out.txt
+*.tmp
+*.bin
+logs.json
 
-# ---- 验证脚本（一次性调试用，不入库；src/ 源码与 build.rs 不受影响）----
-/bench_go.py
-/check_crates.py
-/curl_probe.py
-/e2e_check.py
-/mitm_e2e.py
-/pe_check.py
-/port_probe.py
-/probe2.py
-/probe3.py
-/probe4.py
-/stop_go.py
-/tls_probe.py
-
-# ---- 运行期杂项 ----
+# ---- 各类工具的本地工作目录 ----
 .sessions/
-
 .workbuddy/
 .dsh-shots/
 .tmp/
 .zread
 deliverables
-/dist/*.exe.old*
-/dist/*.exe.running-*
-/dist/test-out/
-*.tmp
-*.bin
-logs.json
