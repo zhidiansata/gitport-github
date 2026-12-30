@@ -211,31 +211,19 @@ fn cache_get(name: &str) -> Option<Vec<u8>> {
 
 /// 两家 DoH 并发取 ECH 钥匙，先到先用。
 async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
-    use futures_util::future::select_all;
-    let mut futs: Vec<_> = SERVERS
-        .iter()
-        .map(|&(ip, sni, path)| {
-            let name = name.to_string();
-            Box::pin(async move {
-                doh_get(ip, sni, path, &name)
-                    .await
-                    .map_err(|e| format!("{ip}: {e}"))
-            })
+    use futures_util::future::select_ok;
+    let futs = SERVERS.iter().map(|&(ip, sni, path)| {
+        let name = name.to_string();
+        Box::pin(async move {
+            doh_get(ip, sni, path, &name)
+                .await
+                .map_err(|e| format!("{ip}: {e}"))
         })
-        .collect();
-    let mut errs: Vec<String> = Vec::new();
-    while !futs.is_empty() {
-        let (res, _idx, rest) = select_all(futs).await;
-        futs = rest;
-        match res {
-            Ok(cfg) => return Ok(cfg),
-            Err(e) => errs.push(e),
-        }
-    }
-    Err(std::io::Error::other(format!(
-        "DoH 全灭({name}): {}",
-        errs.join("; ")
-    )))
+    });
+    select_ok(futs)
+        .await
+        .map(|(cfg, _)| cfg)
+        .map_err(|e| std::io::Error::other(format!("DoH 全灭({name}): {e}")))
 }
 
 /// 从单个 DoH 查询 HTTPS 记录并解析 ECH 钥匙。

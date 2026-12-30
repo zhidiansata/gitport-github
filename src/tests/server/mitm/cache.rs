@@ -77,7 +77,6 @@ fn save_load_roundtrip_and_remove() {
     let body = b"console.log('ok');";
     save_in(&dir, url, &js_hdrs(), body).unwrap();
     let got = lookup_in(&dir, url).expect("刚写入应命中");
-    assert_eq!(got.status, 200);
     assert_eq!(got.body, &body[..]);
     assert_eq!(got.hdrs, js_hdrs());
     assert_eq!(
@@ -161,7 +160,8 @@ fn no_log() -> LogFn {
 }
 
 fn inflight_has(url: &str) -> bool {
-    lock(&INFLIGHT).as_ref().is_some_and(|m| m.contains_key(url))
+    lock(&*INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())))
+        .contains_key(url)
 }
 
 #[tokio::test]

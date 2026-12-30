@@ -217,7 +217,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
 }
 
 /// 逐帧收体，只设单帧停滞超时。
-pub(in crate::server::mitm) async fn collect_stall_bounded(
+async fn collect_stall_bounded(
     mut body: BoxBody,
     stall: std::time::Duration,
 ) -> Result<Bytes, String> {

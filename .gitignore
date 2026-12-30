@@ -2,7 +2,8 @@
 /target/
 
 # ---- dist 交付物中的本地生成与敏感文件（源码 assets/icon.ico 保留入库）----
-/dist
+/gitport-github-v0.6.6
+
 
 # ---- 测试进程在仓库根写出的运行态配置（serial 测试副作用）----
 /settings.json

@@ -136,41 +136,15 @@ pub fn is_redirect(parts: &http::response::Parts) -> bool {
 
 /// 判断两个 URL 是否同源，解析失败按不同源。
 pub fn same_origin(a: &str, b: &str) -> bool {
-    fn origin(u: &str) -> Option<(String, String, String)> {
-        let (scheme, rest) = u.split_once("://")?;
-        if scheme.is_empty() {
-            return None;
-        }
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-        if authority.is_empty() {
-            return None;
-        }
-        let scheme = scheme.to_ascii_lowercase();
-        let default_port = match scheme.as_str() {
-            "https" => "443",
-            "http" => "80",
-            _ => "",
-        };
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (h, after) = rest.split_once(']')?;
-            let port = after
-                .strip_prefix(':')
-                .filter(|p| !p.is_empty())
-                .unwrap_or(default_port);
-            (format!("[{h}]"), port.to_string())
-        } else {
-            match authority.rsplit_once(':') {
-                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                    (h.to_string(), p.to_string())
-                }
-                _ => (authority.to_string(), default_port.to_string()),
-            }
-        };
-        if host.is_empty() {
-            return None;
-        }
-        Some((scheme, host.to_ascii_lowercase(), port))
+    fn origin(u: &str) -> Option<(String, String, u16)> {
+        let uri: http::Uri = u.parse().ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let port = uri.port_u16().unwrap_or(match scheme.as_str() {
+            "https" => 443,
+            "http" => 80,
+            _ => return None,
+        });
+        Some((scheme, uri.host()?.to_ascii_lowercase(), port))
     }
     match (origin(a), origin(b)) {
         (Some(x), Some(y)) => x == y,
@@ -200,9 +174,7 @@ pub fn spawn_stream(
 ) {
     let task_ctrl = ctrl.clone();
     let handle = tokio::spawn(async move {
-        if let Err(e) =
-            stream_task(conn, sp, &task_ctrl, &cov, points.as_deref(), t0, &log).await
-        {
+        if let Err(e) = stream_task(conn, sp, &task_ctrl, &cov, points.as_deref(), t0).await {
             // 死流必须注销，主动掐掉的不记日志。
             let was_alive = task_ctrl.alive.swap(false, Ordering::Relaxed);
             if was_alive {
@@ -221,7 +193,6 @@ async fn stream_task(
     cov: &Shared,
     points: Option<&Mutex<Vec<(u64, u64)>>>,
     t0: Instant,
-    _log: &LogFn,
 ) -> Result<(), String> {
     let mut written = {
         let g = lock(cov);

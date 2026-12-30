@@ -297,41 +297,27 @@ pub async fn serial_dial_skip(
     ))
 }
 
-/// 内容域 TCP 竞速：候选并发拨号，首通胜出。
+/// 内容域 TCP 竞速：候选并发拨号，首通胜出（select_ok 自动取消败者）。
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
+    use futures_util::future::select_ok;
     use hands::dial_one;
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
-    for node in cands {
-        let tx2 = tx.clone();
+    let legs = cands.into_iter().map(|node| {
         let ip = node.ip;
-        tokio::spawn(async move {
-            match dial_one(&ip, false).await {
-                Ok(conn) => {
-                    let _ = tx2.send(Ok((conn, ip))).await;
-                }
-                Err(e) => {
-                    let _ = tx2.send(Err(format!("{ip} 拨号失败({e})"))).await;
-                }
-            }
-        });
-    }
-    drop(tx);
-    // 首通即胜，其余自动退出。
-    let mut last: Option<String> = None;
-    loop {
-        match rx.recv().await {
-            Some(Ok(won)) => return Ok(won),
-            Some(Err(e)) => last = Some(e),
-            None => {
-                return Err(last.unwrap_or_else(|| format!("{host} TCP 竞速全败")));
-            }
-        }
-    }
+        Box::pin(async move {
+            let won = dial_one(&ip, false)
+                .await
+                .map_err(|e| format!("{ip} 拨号失败({e})"))?;
+            Ok::<_, String>((won, ip))
+        })
+    });
+    select_ok(legs)
+        .await
+        .map(|(won, _)| won)
+        .map_err(|e| format!("{host} TCP 竞速全败: {e}"))
 }
 
 /* ---------- h2 通道诞生 ---------- */

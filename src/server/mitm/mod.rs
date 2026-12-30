@@ -259,17 +259,12 @@ async fn proxy_http(
     if streaming_reason.is_none() {
         let mut buf = Vec::new();
         let limit = upstream::MAX_REPLAY_BODY + 1;
-        while let Some(frame) = http_body_util::BodyExt::frame(req.body_mut()).await {
-            match frame {
-                Ok(f) => {
-                    if let Ok(data) = f.into_data() {
-                        buf.extend_from_slice(&data);
-                        if buf.len() > limit {
-                            break;
-                        }
-                    }
-                }
-                Err(_) => break,
+        while buf.len() <= limit {
+            let Some(Ok(f)) = http_body_util::BodyExt::frame(req.body_mut()).await else {
+                break;
+            };
+            if let Ok(data) = f.into_data() {
+                buf.extend_from_slice(&data);
             }
         }
         if buf.len() > upstream::MAX_REPLAY_BODY {

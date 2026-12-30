@@ -229,20 +229,10 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
             v.split(',').any(|item| {
-                // 按分号切段并去除空白，首段精确等于 token。
-                let parts: Vec<String> = item
-                    .split(';')
-                    .map(|p| p.chars().filter(|c| !c.is_whitespace()).collect())
-                    .collect();
-                match parts.first() {
-                    Some(p) if p.eq_ignore_ascii_case(token) => {}
-                    _ => return false,
-                }
-                // 有 q 参数时以第一个 q 为准。
-                parts[1..]
-                    .iter()
-                    .find_map(|p| p.strip_prefix("q="))
-                    .map_or(true, |q| {
+                // 按分号切段去首尾空白，首段精确等于 token；首个 q= 为准。
+                let mut ps = item.split(';').map(str::trim);
+                ps.next().is_some_and(|p| p.eq_ignore_ascii_case(token))
+                    && ps.find_map(|p| p.strip_prefix("q=")).map_or(true, |q| {
                         !(q == "0"
                             || q.strip_prefix("0.").is_some_and(|r| r.chars().all(|c| c == '0')))
                     })

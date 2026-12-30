@@ -3,22 +3,8 @@ use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
 use crate::server::upstream::BoxBody;
-use crate::base::{lock, LogFn};
+use crate::base::LogFn;
 use bytes::Bytes;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-/// 风控日志限频：同 host 30s 一条。
-static LAST_GIVEUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-
-fn giveup_logged_recently(host: &str) -> bool {
-    let map = LAST_GIVEUP.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = lock(map);
-    let now = Instant::now();
-    g.retain(|_, t| now - *t < Duration::from_secs(30));
-    g.insert(host.to_string(), now).is_some()
-}
 
 /// 解压前 4KB 以识别风控页。
 async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
@@ -79,11 +65,8 @@ async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
     chunk.contains("has been restricted") || chunk.contains("whoa there")
 }
 
-/// 风控重试上限 24 次。
-const DEFUSE_MAX_TRIES: usize = 24;
-
 /// 按编码解压前 max 字节，未知编码原样截取。
-pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
+fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
     use std::io::Read;
     let mut out = Vec::new();
     match enc {
@@ -129,6 +112,8 @@ pub(super) async fn gh_defuse(
     let mut resp = get_direct(log, out, host, info, body).await?;
     let mut tried = 0; // 已重试候选数（仅日志）
     let mut seen: Vec<String> = Vec::new(); // 本轮已试 IP（仅日志链）
+    // 上限为该 host 候选池全试完一遍。
+    let max_tries = crate::robot::route::dial_targets(host).map_or(0, |v| v.len());
     loop {
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
@@ -141,10 +126,10 @@ pub(super) async fn gh_defuse(
         pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;
         seen.push(ip.to_string());
-        // 正常分支最多重试 DEFUSE_MAX_TRIES 次。
-        if tried >= DEFUSE_MAX_TRIES {
+        // 候选池摸完一遍仍未换到干净 IP，认输。
+        if tried >= max_tries {
             // 这是 GitHub 对出口 IP 的验证，不是程序故障。
-            if !giveup_logged_recently(host) {
+            if super::quiet::first_time("defuse-giveup", host) {
                 (log)(&format!(
                     "[MITM] {host} 连换 {tried} 个 IP({}) 都是 GitHub 风控页, 原样返回该请求(后台请求页面未必看得见)",
                     seen.join("→")
