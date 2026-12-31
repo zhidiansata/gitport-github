@@ -1,6 +1,6 @@
 //! 总机：URL 级分诊入口，分流下载、缓存或直连。
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
-use super::{cache, gh_defuse, mitm_unavailable, quiet, UpstreamInfo};
+use super::{cache, gh_defuse, mitm_unavailable, UpstreamInfo};
 use crate::pool;
 use crate::base::LogFn;
 use bytes::Bytes;
@@ -147,13 +147,12 @@ pub(super) async fn get_direct(
     let mut fresh_retried = false;
     loop {
         // 字节由 hyper 搬运，超时报 ERR_BUDGET_TIMEOUT。
-        let t0 = std::time::Instant::now();
         let sent = tokio::time::timeout(budget, upstream::h2_send(&up, out, body))
             .await
             .map_err(|_| upstream::ERR_BUDGET_TIMEOUT.to_string())
-            .and_then(|r| r.map(|resp| (resp, t0.elapsed().as_millis() as u64)));
+            .and_then(|r| r);
         match sent {
-            Ok((resp, ms)) => {
+            Ok(resp) => {
                 let id = up.id;
                 let ip = up.ip.clone();
                 // 421 时拆通道、清游标并沉底该 IP。
@@ -177,11 +176,7 @@ pub(super) async fn get_direct(
                 }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，不清风控冷却。
-                pool::cursor_note(host, &ip);
-                // 新建连接由建连日志代表；复用成功走 60s 聚合。
-                if !fresh {
-                    quiet::note_reuse(log, host, &ip, ms);
-                }
+                crate::robot::cursor_note(host, &ip);
                 return Ok(resp);
             }
             Err(e) => {
@@ -193,7 +188,15 @@ pub(super) async fn get_direct(
                         up.ip
                     ));
                 } else {
-                    quiet::note_reuse_failure(log, host, &up.ip, &e, budget);
+                    let why = if e == upstream::ERR_BUDGET_TIMEOUT {
+                        format!("响应超时({}s) 放弃复用", budget.as_secs())
+                    } else {
+                        format!("连接已断({e})")
+                    };
+                    (log)(&format!(
+                        "[MITM] {host} 复用失败({why}), IP {}, 重新建连",
+                        up.ip
+                    ));
                 }
                 let quota_left = if fresh { !fresh_retried } else { !retried };
                 if !quota_left {

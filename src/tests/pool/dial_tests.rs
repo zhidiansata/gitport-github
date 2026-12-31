@@ -1,4 +1,4 @@
-use crate::robot::hands::claim_dial;
+use crate::robot::claim_dial;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 全局认领互斥，守卫丢弃即归还。

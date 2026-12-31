@@ -2,16 +2,17 @@
 
 下载器在 `src/server/mitm/download/`：总机识别下载请求后就地转交（`Route::Download`），拨号、分片、调度与落盘都在同一进程的 tokio 任务里跑，WebUI 只读内存进度。
 
-**职责边界**：总机只递 `(host, path_and_query)` 或手输 URL；镜像展开、来源竞速与磁盘缺口重推归下载器。`mod.rs` 负责主流程，`worker.rs` 负责来源机器人（拨号、探路、ECT），`channel.rs` 负责流子任务（Range、跟跳、写盘），`coverage.rs` 负责覆盖表（绝对位置与缺口）。依赖单向：`mod` → 其余三者，叶子互不依赖。
+**职责边界**：总机只递 `(host, path_and_query)` 或手输 URL；镜像展开、来源竞速与磁盘缺口重推归下载器。`mod.rs` 负责主流程，`worker.rs` 负责来源机器人（探路、ECT），`channel.rs` 负责流子任务（Range、跟跳、写盘），`coverage.rs` 负责覆盖表（绝对位置与缺口），`template.rs` 负责镜像 URL 模板展开。依赖单向：`mod` → 其余四者，叶子互不依赖。
 
 ## 目录结构
 
 ```
 src/server/mitm/download/
 ├── mod.rs       主流程：来源收集、起跑 3s 认准、均分 32 份交付、换源、收尾发布；单任务闸门
-├── worker.rs    来源机器人：常驻 h2（直连/镜像）、探路跟跳、ECT 估算
+├── worker.rs    来源机器人：经机器人拨常驻 h2（原地址表内/镜像表外）、探路跟跳、ECT 估算
 ├── channel.rs   流子任务：发 Range、同 host 跟跳、206 校验、逐帧写盘
-└── coverage.rs  覆盖表：绝对位置写入、缺口推演、发布改名
+├── coverage.rs  覆盖表：绝对位置写入、缺口推演、发布改名
+└── template.rs  镜像 URL 模板展开（{mirror}/{url}/{url_noscheme}/{url_enc}）
 ```
 
 ## 0. 总览
@@ -19,7 +20,7 @@ src/server/mitm/download/
 | 阶段 | 做什么 | 谁在做 |
 | --- | --- | --- |
 | 转交 | 命中 `Intent::Download` 且 GET、无 Range → 原文 `(host, path_and_query)` 交给 `download::start`，浏览器回 `204 (download)` | `switchboard.rs` |
-| 收源 | 启用的镜像按模板展开 URL；原域名在路由表时追加直连来源；无来源报错 | `mod.rs start` |
+| 收源 | 启用的镜像按模板展开 URL 并标表外；原地址无条件加入为默认表内来源 | `mod.rs start` |
 | 探路 | 各来源并发拨常驻 h2（最多 4 跳），发 `[0, 8KB)` 探路片取总长/文件名/Range 支持；非 200/206、网页/JSON、带压缩头拒收 | `worker.rs probe_task` |
 | 起跑 | 总长定案后存活来源均分首包之后区间，每来源领一片跑 3s | `mod.rs run_inner` |
 | 认准 | 3s 后按回归斜率 ECT 选最小来源，掐其余流 | `commit(keep_winner=true)` |
@@ -50,7 +51,7 @@ src/server/mitm/download/
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
 | 主流程 | `mod.rs run_inner` | 起跑、3s 认准、32 份交付、无进展换源、收尾；200ms 一拍 |
-| 来源机器人 | `worker.rs Source/probe_task` | 每来源一条常驻 h2（直连腿不进公共池，镜像腿按域名拨且 SNI=host），探路体检，管理本来源流控制块 |
+| 来源机器人 | `worker.rs Source/probe_task` | 每来源一条常驻 h2（经机器人拨号：表外镜像走系统 DNS，原地址按表内域名拨；都不进公共池），探路体检，管理本来源流控制块 |
 | 流子任务 | `channel.rs stream_task` | 发 Range、同 host 3xx 复用连接跟跳（最多 6 跳，跨 host 不跟）、校验 206 起点、逐帧写盘、记 ECT；失败只摘该流并注销 `alive` |
 
 连接生命周期：`MirrorConn` 自带地址与关闭信号；探路跟跳独占并替换通道；下载阶段各流共享常驻通道，同 host 跳转就地换请求地址，不动通道。跨 host 3xx 不跟。
@@ -96,7 +97,7 @@ src/server/mitm/download/
 
 | 日志 | 含义 | 健康判读 |
 | --- | --- | --- |
-| `[下载器] 任务开始: … (N 个来源)` | 任务启动（镜像+可能的直连） | 正常；0 来源直接报错 |
+| `[下载器] 任务开始: … (N 个来源)` | 任务启动（启用的镜像 + 原地址直连） | 正常 |
 | `[建连] {源} ✅h2` / `[建连] ❌ …` | 常驻 h2 拨成/拨败 | 拨败该来源本轮缺席 |
 | `[探路] {源} 第 N 跳 → {host}` | 镜像 3xx 跟跳 | 偶发正常 |
 | `[探路] {源} ❌ status=… 回的是网页/JSON…` / `带 Content-Encoding…` | 探路体检拒收 | 该镜像下架 |
@@ -107,13 +108,13 @@ src/server/mitm/download/
 | `[下载器] {旧} 无进展, ECT 次小 {新} 顶上` | 换源重推 | 偶发正常，频繁说明主力不稳 |
 | `[流] {源} ❌ {原因}, 只摘这条流` | 单流失败摘除 | 偶发正常 |
 | `[收尾] 完成: {路径} ({N}B)` | 发布成功 | 完成 |
-| `[下载器] ❌ 长时间无进展（落盘停在 NB）` / `❌ 没有启用的镜像…` | 60s 零进展 / 无来源 | 检查镜像与网络 |
+| `[下载器] ❌ 长时间无进展（落盘停在 NB）` | 60s 零进展 | 检查镜像与网络 |
 | `已有下载任务进行中` | 单任务闸门拒绝 | 等当前任务结束 |
 
 ## 9. 边界
 
 - **单任务**：同一时刻只跑一个下载，其余直接拒绝。
-- **来源**：启用的镜像（`workerMirrors`，模板支持 `{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}`，空模板原样展开）+ 原域名在路由表时的直连来源。
+- **来源**：启用的镜像（`workerMirrors`，模板支持 `{mirror}`/`{url}`/`{url_noscheme}`/`{url_enc}`，空模板原样展开，全部按表外拨号）+ 原地址无条件作为默认表内来源。
 - **URL 类型**：release 附件多为 206 可并发；codeload/archive 多为 200 只能单源。
 - **零磁盘日志**：进度只在内存，重启清空；临时文件为 `download.part`。
 - **浏览器断开**：转交后与浏览器解耦，关页仍继续拉完发布。

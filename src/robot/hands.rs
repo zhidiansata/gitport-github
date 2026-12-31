@@ -222,14 +222,9 @@ pub async fn dial_one_timed(ip: &str) -> std::io::Result<(Dialed, u64, u64)> {
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
-/// 按域名拨纯 TLS，SNI=host 并指定 ALPN。
-pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
+/// 按域名拨纯 TLS，SNI=host，仅接受协商出 h2。
+pub(super) async fn dial_host(host: &str) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
-    if alpn == b"http/1.1" {
-        // 只声明 http/1.1。
-        ssl.set_alpn_protos(alpn)
-            .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
-    }
     // 镜像拨号带 host 作 SNI。
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
@@ -237,106 +232,10 @@ pub async fn dial_host(host: &str, alpn: &[u8]) -> std::io::Result<BoringTls> {
     let addrs = super::resolve::system(host, 443).await?;
     let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
     let tls = tls_handshake(ssl, tcp, "镜像 ").await?;
-    require_alpn(&tls, alpn, "镜像")?;
+    require_alpn(&tls, b"h2", "镜像")?;
     Ok(tls)
 }
 
-// 公共拨号簿记：游标、认领与串发表。
-
-use crate::robot::route;
-use crate::base::lock;
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
-
-/// 串发路由游标表，内容域不记游标。
-static SERIAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-
-/// 安装串发表。
-pub(crate) fn serial_install(last_ip: &[(String, String)]) {
-    let keys: HashSet<String> = route::cursor_keys().into_iter().collect();
-    let mut tab = HashMap::new();
-    for (key, ip) in last_ip {
-        if !ip.is_empty() && keys.contains(key) {
-            tab.insert(key.clone(), ip.clone());
-        }
-    }
-    *lock(&SERIAL) = Some(tab);
-}
-
-/// 回写串发游标，空值删键。
-pub fn cursor_note(host: &str, ip: &str) {
-    let Some(row) = route::route_for(host) else {
-        return;
-    };
-    if row.content {
-        return;
-    }
-    let key = row.key.clone();
-    if let Some(t) = lock(&SERIAL).as_mut() {
-        if ip.is_empty() {
-            t.remove(&key);
-        } else {
-            t.insert(key, ip.to_string());
-        }
-    }
-}
-
-/// 清游标，内容域不处理。
-pub fn cursor_clear(host: &str) {
-    cursor_note(host, "");
-}
-
-/// 读取串发游标。
-pub(crate) fn cursor_for(route_key: &str) -> Option<String> {
-    lock(&SERIAL)
-        .as_ref()?
-        .get(route_key)
-        .cloned()
-        .filter(|s| !s.is_empty())
-}
-
-/// 提交游标并返回全量快照。
-pub(crate) fn cursor_commit(route_key: &str, ip: &str) -> Vec<(String, String)> {
-    let mut g = lock(&SERIAL);
-    let Some(t) = g.as_mut() else { return Vec::new() };
-    t.insert(route_key.to_string(), ip.to_string());
-    t.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-
-/// 测试专用：内存态读取游标。
-#[cfg(test)]
-pub(crate) fn cursor_of(route_key: &str) -> Option<String> {
-    lock(&SERIAL).as_ref()?.get(route_key).cloned()
-}
-
-/// 同一 IP 全进程至多一条拨号腿，跨 host 去重。
-static DIAL_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// 拨号认领守卫，析构时自动释放 IP。
-pub(crate) struct DialClaim {
-    ip: String,
-}
-impl Drop for DialClaim {
-    fn drop(&mut self) {
-        lock(&DIAL_CLAIMS).remove(&self.ip);
-    }
-}
-
-/// 认领 IP，已被占用返回 None。
-pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
-    if !lock(&DIAL_CLAIMS).insert(ip.to_string()) {
-        return None;
-    }
-    Some(DialClaim { ip: ip.to_string() })
-}
-
-/// 清空内存游标。
-pub fn clear_cursors() {
-    let mut g = lock(&SERIAL);
-    if let Some(t) = g.as_mut() {
-        t.clear();
-    }
-}
 
 #[cfg(test)]
 #[path = "../tests/robot/hands.rs"]

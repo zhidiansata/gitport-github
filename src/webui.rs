@@ -406,7 +406,7 @@ struct SettingsResp {
 
 async fn api_settings() -> Response {
     write_json(&SettingsResp {
-        autostart: settings::autostart_enabled(),
+        autostart: settings::autostart::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
         git_accel: settings::git_accel(),
@@ -433,13 +433,14 @@ async fn api_pick_folder() -> Response {
     }
 }
 
+/// 带保存目录路径的请求体。
 #[derive(Deserialize)]
-struct OpenFolderBody {
+struct PathBody {
     path: String,
 }
 
 /// 用资源管理器打开保存文件夹，不存在则报错。
-async fn api_open_folder(axum::Json(body): axum::Json<OpenFolderBody>) -> Response {
+async fn api_open_folder(axum::Json(body): axum::Json<PathBody>) -> Response {
     let path = body.path.trim().to_string();
     if path.is_empty() {
         return err_json("请先填写保存文件夹");
@@ -502,7 +503,7 @@ fn on_flag_response(r: Result<(), String>) -> Response {
 }
 
 async fn api_autostart(axum::Json(body): axum::Json<OnBody>) -> Response {
-    on_flag_response(settings::set_autostart(body.on))
+    on_flag_response(settings::autostart::set_autostart(body.on))
 }
 
 async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
@@ -528,12 +529,7 @@ async fn api_light_theme(axum::Json(body): axum::Json<OnBody>) -> Response {
 }
 
 /// 修改默认下载目录。
-#[derive(Deserialize)]
-struct DownloadPathBody {
-    path: String,
-}
-
-async fn api_download_path(axum::Json(body): axum::Json<DownloadPathBody>) -> Response {
+async fn api_download_path(axum::Json(body): axum::Json<PathBody>) -> Response {
     match settings::set_download_path(body.path) {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
@@ -602,12 +598,12 @@ async fn api_github_pac(
         return err_json(e);
     }
     if crate::server::running() {
-        match settings::ensure_system_proxy() {
+        match settings::sysproxy::ensure_system_proxy() {
             Ok(note) => st.logs.log(&format!("系统代理: {note}")),
             Err(e) => st.logs.log(&format!("系统代理应用失败: {e}")),
         }
     } else {
-        settings::remove_system_proxy();
+        settings::sysproxy::remove_system_proxy();
     }
     st.logs.log(&format!(
         "分流接管已{}, {}",
@@ -631,14 +627,14 @@ async fn api_git_accel(
     }
     if body.on {
         if crate::server::running() {
-            let note = settings::ensure_git_proxy();
+            let note = settings::git::ensure_git_proxy();
             st.logs.log(&format!("git 加速: {note}"));
         } else {
             st.logs
                 .log("git 加速: 已开启, 代理未运行, 下次启动自动注入");
         }
     } else {
-        let note = settings::remove_git_proxy();
+        let note = settings::git::remove_git_proxy();
         st.logs.log(&format!("git 加速: {note}"));
     }
     ok_json()

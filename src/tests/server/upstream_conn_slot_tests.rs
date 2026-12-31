@@ -271,7 +271,7 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .unwrap_or_else(|p| p.into_inner());
     // 清场复位游标与冷却。
     crate::robot::route_store::install_seed_routes();
-    crate::robot::hands::serial_install(&[]);
+    crate::robot::serial_install(&[]);
     let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
@@ -280,13 +280,13 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .key
         .clone();
     // 先驻留 head 并赋予非零延迟。
-    crate::pool::cursor_note("github.com", &head);
+    crate::robot::cursor_note("github.com", &head);
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
     crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
-        crate::robot::hands::cursor_of(&key),
+        crate::robot::cursor_of(&key),
         None,
         "失败后游标应删除，下次按延迟重选"
     );

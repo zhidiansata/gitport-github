@@ -94,7 +94,7 @@ function logTone(m) {
   if (/✅/.test(m)) return 'ok';
   // 后台动作（拨号/竞速/换 IP/通道生命周期）：压暗，不与「用通道」这条主线争注意力。
   if (/^\[(建连|串发|会话通道)\]/.test(m)) return 'bg';
-  if (/^\[(隧道|CONNECT)\]|复用连接|已解密|已保存|成功|直通|完成|握手|via /.test(m)) return 'ok';
+  if (/^\[(隧道|CONNECT)\]|已解密|已保存|成功|直通|完成|握手|via /.test(m)) return 'ok';
   return '';
 }
 

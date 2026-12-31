@@ -129,12 +129,10 @@ pub(super) async fn gh_defuse(
         // 候选池摸完一遍仍未换到干净 IP，认输。
         if tried >= max_tries {
             // 这是 GitHub 对出口 IP 的验证，不是程序故障。
-            if super::quiet::first_time("defuse-giveup", host) {
-                (log)(&format!(
-                    "[MITM] {host} 连换 {tried} 个 IP({}) 都是 GitHub 风控页, 原样返回该请求(后台请求页面未必看得见)",
-                    seen.join("→")
-                ));
-            }
+            (log)(&format!(
+                "[MITM] {host} 连换 {tried} 个 IP({}) 都是 GitHub 风控页, 原样返回该请求(后台请求页面未必看得见)",
+                seen.join("→")
+            ));
             return Ok(resp);
         }
         // 静默重试，换 IP 由拨号日志记录。

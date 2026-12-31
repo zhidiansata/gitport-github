@@ -1,6 +1,7 @@
 // TEST_LOCK 跨 await 保护全局路由表与连接池。
 #![allow(clippy::await_holding_lock)]
 use super::*;
+use crate::robot::{cursor_note, cursor_of};
 use crate::robot::route_store::{
     build_node, encode_routes, parse_routes, seed_db, serial_load,
 };
@@ -370,7 +371,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
         "游标驻留零写盘"
     );
     assert_eq!(
-        crate::robot::hands::cursor_of(&key).as_deref(),
+        cursor_of(&key).as_deref(),
         Some(target.as_str()),
         "游标应驻留 target"
     );
@@ -394,7 +395,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     cursor_note("github.com", &head);
     route::set_latency(&head, 500);
     assert_eq!(
-        crate::robot::hands::cursor_of(&key).as_deref(),
+        cursor_of(&key).as_deref(),
         Some(head.as_str()),
         "前提: 游标驻留 head"
     );
@@ -402,7 +403,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     // 失败时删除游标并将该 IP 延迟清零沉底。
     crate::pool::note_failure("github.com", &head, None).await;
     assert_eq!(
-        crate::robot::hands::cursor_of(&key),
+        cursor_of(&key),
         None,
         "失败后游标应删除, 下次按延迟重选"
     );
@@ -416,7 +417,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
 
     // 成功驻留且表序不变。
     cursor_note("github.com", &next);
-    assert_eq!(crate::robot::hands::cursor_of(&key).as_deref(), Some(next.as_str()));
+    assert_eq!(cursor_of(&key).as_deref(), Some(next.as_str()));
     let now = target_ips("github.com");
     assert!(
         now.iter().zip(base.iter()).all(|(a, b)| a == b),
@@ -440,7 +441,7 @@ fn content_host_success_never_parks_cursor() {
         .clone();
     cursor_note(host, &ip);
     assert_eq!(
-        crate::robot::hands::cursor_of(&key),
+        cursor_of(&key),
         None,
         "内容域成功不该落游标(竞速选路无人读)"
     );
@@ -485,7 +486,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     drop(conn);
     assert_eq!(ip, "127.0.0.2", "被拒的候选应垫底, 活着的那条胜出");
     assert_eq!(
-        crate::robot::hands::cursor_of("github.com").as_deref(),
+        cursor_of("github.com").as_deref(),
         Some("127.0.0.2"),
         "成功必须驻留记号(下次从它起步)"
     );

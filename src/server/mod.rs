@@ -185,10 +185,6 @@ impl ProxyServer {
         {
             return;
         }
-        if mitm::quiet::first_time("connect", &host) {
-            (self.log)(&format!("[CONNECT] {host} via {ip} -> 200已发, 开始转发"));
-        }
-
         let (sent, recv) = bidir_copy(
             &mut client,
             &mut upstream,
@@ -198,14 +194,9 @@ impl ProxyServer {
             cancel,
         )
         .await;
-        // 字节日志每 host 只留首条。
-        if mitm::quiet::first_time("tunnel-bytes", &host) {
-            (self.log)(&format!("[隧道] {host} via {ip}: ↑{sent} ↓{recv}B"));
-        }
-
         if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
             if recv > 0 {
-                pool::cursor_note(&host, &ip);
+                crate::robot::cursor_note(&host, &ip);
             } else {
                 pool::note_failure(&host, &ip, None).await;
             }
@@ -296,7 +287,7 @@ impl ProxyServer {
         // system-dns 腿不记游标。
         if ip != "system-dns" {
             if recv > 0 {
-                pool::cursor_note(&host, &ip);
+                crate::robot::cursor_note(&host, &ip);
             } else {
                 pool::note_failure(&host, &ip, None).await;
             }
