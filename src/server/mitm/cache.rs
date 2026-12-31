@@ -60,10 +60,6 @@ fn detach(url: &str, entry: &Arc<SharedFetch>) {
     }
 }
 
-fn remove_entry(url: &str, entry: &Arc<SharedFetch>) {
-    detach(url, entry);
-}
-
 fn maybe_remove(url: &str, entry: &Arc<SharedFetch>) {
     if entry.rx.borrow().is_none() {
         return;
@@ -102,7 +98,7 @@ fn complete_pull(
         }
         Err(e) => {
             tx.send_replace(Some(Err(e)));
-            remove_entry(url, entry);
+            detach(url, entry);
         }
     }
 }
@@ -324,7 +320,7 @@ async fn serve_miss(
     let pulled = match wait_result(entry.rx.clone()).await {
         Ok(v) => v,
         Err(e) => {
-            remove_entry(&url, &entry);
+            detach(&url, &entry);
             waiter.finish(false);
             (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
             return Err(super::plain_502());
@@ -465,15 +461,7 @@ fn persist_once_in(dir: &Path, url: &str, entry: &SharedFetch, asset: &PullOk, l
     {
         return;
     }
-    let clean: Vec<Vec<String>> = hdrs
-        .iter()
-        .filter(|p| {
-            !p.first()
-                .is_some_and(|k| k.eq_ignore_ascii_case("set-cookie"))
-        })
-        .cloned()
-        .collect();
-    if let Err(e) = save_in(dir, url, &clean, body) {
+    if let Err(e) = save_in(dir, url, hdrs, body) {
         (log)(&format!("[库存] {url} 落盘失败({e})"));
     }
 }

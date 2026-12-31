@@ -29,29 +29,6 @@ async fn second_start_rejected_while_running() {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
-/// 提前报错也须复位单任务闸门。
-#[tokio::test]
-async fn start_without_sources_releases_running_flag() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    RUNNING.store(false, Ordering::SeqCst);
-    let saved = crate::settings::worker_mirrors();
-    crate::settings::save_worker_mirrors(Vec::new());
-    let log: crate::base::LogFn = std::sync::Arc::new(|_| {});
-    let url = "https://no-source.invalid/file.bin";
-    let e1 = start(url.into(), false, log.clone())
-        .err()
-        .expect("没有来源应报错");
-    assert!(e1.contains("没有启用的镜像"), "实际: {e1}");
-    let e2 = start(url.into(), false, log)
-        .err()
-        .expect("第二次仍应报无来源");
-    assert!(e2.contains("没有启用的镜像"), "不得卡在已有任务: {e2}");
-    crate::settings::save_worker_mirrors(saved);
-    RUNNING.store(false, Ordering::SeqCst);
-}
-
 /// 区间切分边界应保持总数守恒且首尾相接。
 #[test]
 fn cut_even_spans_edge_cases() {

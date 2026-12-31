@@ -77,12 +77,12 @@ fn host_of_variants() {
 /// 按预计剩余耗时升序返回有效来源。
 #[test]
 fn source_order_sorts_by_ect_and_skips_untimed() {
-    let fast = Arc::new(Source::new("fast".into(), "https://fast.example/f".into()));
+    let fast = Arc::new(Source::new("fast".into(), "https://fast.example/f".into(), true));
     fast.points.lock().unwrap().extend([(50, 15_000), (100, 30_000)]); // 300KB/s
-    let slow = Arc::new(Source::new("slow".into(), "https://slow.example/s".into()));
+    let slow = Arc::new(Source::new("slow".into(), "https://slow.example/s".into(), true));
     slow.points.lock().unwrap().extend([(50, 1_500), (100, 3_000)]); // 30KB/s
-    let no_frames = Arc::new(Source::new("none".into(), "https://none.example/n".into()));
-    let no_span = Arc::new(Source::new("nospan".into(), "https://nospan.example/n".into()));
+    let no_frames = Arc::new(Source::new("none".into(), "https://none.example/n".into(), true));
+    let no_span = Arc::new(Source::new("nospan".into(), "https://nospan.example/n".into(), true));
     no_span.points.lock().unwrap().push((50, 15_000));
 
     let sources = vec![slow.clone(), no_frames, fast.clone(), no_span];

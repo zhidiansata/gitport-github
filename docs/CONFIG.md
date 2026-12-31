@@ -1,6 +1,6 @@
 # 配置文件格式（settings.json / routes.json）
 
-两个文件都放 exe 同目录，可手改。启动时解析只到 JSON 层：文件不存在、JSON 语法错或字段类型/结构不匹配会直接报错并拒绝启动（界面弹窗，`-headless` 写 stderr），原文件不动，改好后再启动；值本身不合法（如 IP 写错、镜像地址写错）不拦截启动，留给使用方处理。顶层区块之间用空行隔开。代码出处：`src/settings.rs`、`src/robot/route_store.rs` 与 `src/robot/route.rs`。
+两个文件都放 exe 同目录，可手改。启动时解析只到 JSON 层：文件不存在、JSON 语法错或字段类型/结构不匹配会直接报错并拒绝启动（界面弹窗，`-headless` 写 stderr），原文件不动，改好后再启动；值本身不合法（如 IP 写错、镜像地址写错）不拦截启动，留给使用方处理。顶层区块之间用空行隔开。代码出处：`src/settings/`（`mod.rs`、`sysproxy.rs`、`git.rs`、`autostart.rs`）、`src/robot/route_store.rs` 与 `src/robot/route.rs`。
 
 **解析总则**：
 

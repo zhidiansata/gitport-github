@@ -305,23 +305,23 @@ pub fn infer_encoding(
     {
         return None;
     }
-    // 无压缩头或 identity 时不更新结论。
-    let got = got_encoding?.trim();
-    if got.eq_ignore_ascii_case("identity") || got.is_empty() {
+    // 无压缩头或 identity 时不更新结论；观察值先转小写。
+    let got = got_encoding?.trim().to_ascii_lowercase();
+    if got == "identity" || got.is_empty() {
         return None;
     }
     // 响应编码不在发送清单内时不更新结论。
     if !sent
         .split(',')
-        .any(|t| t.trim().eq_ignore_ascii_case(got))
+        .any(|t| t.trim().eq_ignore_ascii_case(&got))
     {
         return None;
     }
-    // 编码字符串 → 枚举，查 settings 的对照表。
-    crate::settings::ENCODING_CODES
-        .iter()
-        .find(|(_, s)| s.eq_ignore_ascii_case(got))
-        .map(|(e, _)| *e)
+    // 配置码精确转枚举，未知忽略。
+    match crate::settings::Encoding::from_code(&got) {
+        crate::settings::Encoding::Any => None,
+        e => Some(e),
+    }
 }
 
 /// 首次得出压缩结论时写回 settings.json。

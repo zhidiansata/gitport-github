@@ -239,7 +239,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let nodes: Vec<route::IpNode> = ips.into_iter().map(node_from_valid).collect();
     route::install(nodes, content);
     crate::server::mitm::intent::install_rows(intent_table);
-    crate::robot::hands::serial_install(&last_ip);
+    crate::robot::serial_install(&last_ip);
     Ok(())
 }
 

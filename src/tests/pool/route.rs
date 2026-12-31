@@ -231,11 +231,11 @@ fn serial_install_keeps_only_non_empty_known_cursors() {
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
     let key = cursor_keys()[0].clone();
-    crate::robot::hands::serial_install(&[(key.clone(), String::new())]);
-    assert_eq!(crate::robot::hands::cursor_of(&key), None);
-    crate::robot::hands::serial_install(&[(key.clone(), "1.1.1.1".to_string())]);
+    crate::robot::serial_install(&[(key.clone(), String::new())]);
+    assert_eq!(crate::robot::cursor_of(&key), None);
+    crate::robot::serial_install(&[(key.clone(), "1.1.1.1".to_string())]);
     assert_eq!(
-        crate::robot::hands::cursor_of(&key).as_deref(),
+        crate::robot::cursor_of(&key).as_deref(),
         Some("1.1.1.1")
     );
 }

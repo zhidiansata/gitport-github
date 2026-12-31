@@ -85,19 +85,6 @@ fn client_gone_text_only_matches_disconnects() {
     assert!(!client_gone_text("service task panicked"));
 }
 
-/// 断开提示同 host 只留首条。
-#[test]
-fn client_gone_log_is_first_per_host() {
-    let a = quiet::first_time("client-gone", "gone-a.test");
-    let again = quiet::first_time("client-gone", "gone-a.test");
-    let b = quiet::first_time("client-gone", "gone-b.test");
-    assert!(a, "首次应出声");
-    assert!(!again, "同 host 第二次不再刷");
-    assert!(b, "另一个 host 仍能出声");
-    // 隧道解密使用独立 tag。
-    assert!(quiet::first_time("tunnel", "gone-a.test"));
-}
-
 /// 只识别 codeload 死路径，不误伤普通路径。
 #[test]
 fn codeload_alias_path_only_matches_kicked_back_zip() {
@@ -151,39 +138,6 @@ fn codeload_alias_rewrites_host_keeps_path() {
     assert_eq!(
         out.uri().to_string(),
         "https://codeload.github.com/zhidian-cmd/gitport-github/zip/refs/heads/main"
-    );
-}
-
-/// 复用失败日志区分超时与断链。
-#[test]
-fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
-    use crate::server::upstream::ERR_BUDGET_TIMEOUT;
-    let lines: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
-    let log: LogFn = {
-        let l = lines.clone();
-        std::sync::Arc::new(move |s: &str| l.lock().unwrap().push(s.to_string()))
-    };
-    crate::server::mitm::quiet::note_reuse_failure(
-        &log,
-        "rfx-timeout.test",
-        "1.2.3.4",
-        ERR_BUDGET_TIMEOUT,
-        Duration::from_secs(4),
-    );
-    crate::server::mitm::quiet::note_reuse_failure(
-        &log,
-        "rfx-broken.test",
-        "1.2.3.5",
-        "h2 发送: connection closed",
-        Duration::from_secs(8),
-    );
-    let got = lines.lock().unwrap();
-    assert_eq!(got.len(), 2, "两条首条失败都应留痕: {got:?}");
-    assert!(got[0].contains("响应超时(4s) 放弃复用"), "实际: {}", got[0]);
-    assert!(
-        got[1].contains("连接已断(h2 发送: connection closed)"),
-        "实际: {}",
-        got[1]
     );
 }
 

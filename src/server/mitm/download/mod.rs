@@ -1,38 +1,7 @@
 //! 内置下载器：探路选优，测速认准后按磁盘缺口分片交付，失败由次优镜像顶上。
 mod channel;
 mod coverage;
-mod template {
-//! 按 settings.json 中的模板展开镜像 URL。
-
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-
-pub(crate) const UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// 替换模板占位符生成镜像 URL。
-pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
-    let after_scheme = orig_url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(orig_url);
-    // {url_noscheme} 去掉 scheme，兼容只认裸路径的镜像。
-    let url_noscheme = after_scheme;
-    let mut out = tpl
-        .replace("{mirror}", mirror)
-        .replace("{url}", orig_url)
-        .replace("{url_noscheme}", url_noscheme);
-    if out.contains("{url_enc}") {
-        out = out.replace(
-            "{url_enc}",
-            &utf8_percent_encode(orig_url, UNRESERVED_SET).to_string(),
-        );
-    }
-    out
-}
-}
+mod template;
 mod worker;
 
 use channel::{StreamCtrl, spawn_stream};
@@ -42,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use template::fill_template;
-use worker::{Branch, ProbeMsg, Source, host_of, probe_task, routed, source_order};
+use worker::{Branch, ProbeMsg, Source, host_of, probe_task, source_order};
 use crate::base::{lock, LogFn};
 
 const SLICE_COUNT: u64 = 32;
@@ -79,22 +48,21 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
         return Err("已有下载任务进行中".to_string());
     }
     let running = RunningGuard;
-    let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
+    let mut mirrors: Vec<(String, String, bool)> = crate::settings::worker_mirrors()
         .into_iter()
         .filter(|m| m.on)
         .map(|m| {
             // 模板以配置为准，空模板原样拼接。
             let full = fill_template(m.template.clone(), &m.url, &url);
-            (host_of(&m.url).unwrap_or_else(|| m.url.clone()), full)
+            (
+                host_of(&m.url).unwrap_or_else(|| m.url.clone()),
+                full,
+                true,
+            )
         })
         .collect();
-    // 原域名在路由表内才加直连来源。
-    if host_of(&url).is_some_and(|h| routed(h.split(':').next().unwrap_or(&h))) {
-        mirrors.push(("直连".to_string(), url.clone()));
-    }
-    if mirrors.is_empty() {
-        return Err("没有启用的镜像, 且原地址域名不在路由表".to_string());
-    }
+    // 原地址无条件加为默认表内来源。
+    mirrors.push(("直连".to_string(), url.clone(), false));
     let tmp = crate::settings::exe_dir().join(".cache").join("tmp").join("download.part");
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
     crate::webui::reset_download_status();
@@ -113,13 +81,13 @@ async fn run(
     url: String,
     handoff: bool,
     log: LogFn,
-    mirrors: Vec<(String, String)>,
+    mirrors: Vec<(String, String, bool)>,
     cov: Shared,
 ) {
     let save_dir = crate::settings::download_path();
     let sources: Vec<Arc<Source>> = mirrors
         .into_iter()
-        .map(|(label, full)| Arc::new(Source::new(label, full)))
+        .map(|(label, full, off_table)| Arc::new(Source::new(label, full, off_table)))
         .collect();
     let result = run_inner(&url, handoff, &log, &sources, &cov, &save_dir).await;
     // 收尾时关闭各来源直连通道。

@@ -26,7 +26,7 @@ fn main() {
     // panic 时兜底还原系统代理，避免 PAC 死端口断网。
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     if crashed.is_err() {
-        let _ = settings::remove_system_proxy();
+        let _ = settings::sysproxy::remove_system_proxy();
         settings::flush();
     }
 }
@@ -126,11 +126,11 @@ fn run() {
     } else if no_pac {
         log_fn(&format!("[启动] -nopac: 不接管系统代理"));
     } else {
-        if let Err(e) = settings::ensure_system_proxy() {
+        if let Err(e) = settings::sysproxy::ensure_system_proxy() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
         if settings::git_accel() {
-            let note = settings::ensure_git_proxy();
+            let note = settings::git::ensure_git_proxy();
             log_fn(&format!("[启动] git 加速: {note}"));
         }
     }
@@ -146,7 +146,7 @@ fn run() {
         t_proxy.saturating_sub(t_ca).as_millis(),
     ));
     let me = settings::exe_name();
-    match settings::autostart_state() {
+    match settings::autostart::autostart_state() {
         Ok(v) if !v.is_empty() && (me.is_empty() || !v.contains(me.as_str())) => {
             log_fn(&format!("[启动] 开机自启: 指向别处 —— {v}"))
         }
@@ -182,10 +182,10 @@ fn run() {
 
     let on_quit: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |normal: bool| {
         // 系统代理还原失败必须留痕。
-        let _ = settings::remove_system_proxy();
+        let _ = settings::sysproxy::remove_system_proxy();
         // 仅正常退出还原 git;关机/注销路径零 git 子进程(防关机弹窗), 残留由下次启动自愈。
         if normal {
-            settings::remove_git_proxy();
+            settings::git::remove_git_proxy();
         }
         settings::flush();
         let rt = rt.clone();

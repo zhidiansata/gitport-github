@@ -112,6 +112,13 @@ pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     row.hits(&host.to_ascii_lowercase())
 }
 
+/// host_lower 是否是 bare 的严格点分隔子域。
+fn strict_subdomain(host_lower: &str, bare: &str) -> bool {
+    host_lower.len() > bare.len()
+        && host_lower.ends_with(bare)
+        && host_lower.as_bytes()[host_lower.len() - bare.len() - 1] == b'.'
+}
+
 /// 路由行：裸键精确匹配，`*.` 匹配子域并应用排除项。
 pub struct RouteRow {
     /// 裸键（保留 `*.`），raw_rule 为原文。
@@ -172,10 +179,7 @@ impl RouteRow {
     fn hits(&self, host_lower: &str) -> bool {
         if self.sub_only {
             // 通配只认点分隔的子域，且不在排除列。
-            if host_lower.len() <= self.bare.len()
-                || !host_lower.ends_with(&self.bare)
-                || host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] != b'.'
-            {
+            if !strict_subdomain(host_lower, &self.bare) {
                 return false;
             }
             !excluded_by(&self.excludes, host_lower, &self.bare)
@@ -200,10 +204,7 @@ fn row_in_content(key: &str, rules: &[ContentRule]) -> bool {
             return true;
         }
         // 此时只可能是子域命中。
-        let hit = key.len() > r.bare.len()
-            && key.ends_with(&r.bare)
-            && key.as_bytes()[key.len() - r.bare.len() - 1] == b'.';
-        hit && !excluded_by(&r.excludes, key, &r.bare)
+        strict_subdomain(key, &r.bare) && !excluded_by(&r.excludes, key, &r.bare)
     })
 }
 

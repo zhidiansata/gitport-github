@@ -1,107 +1,7 @@
-//! 通道搭建机器人：竞速或串发拨号并交付入池，另含 IP 测速。
+//! 通道搭建机器人：拨号调度与 h2 建通道；IP 测速见 probe 子模块。
 
 pub mod hands;
-pub mod probe {
-//! IP 串发测速：以建连耗时更新延迟并落盘。
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use super::hands::{self as dial, clear_cursors};
-use crate::robot::route;
-use crate::base::{lock, LogFn};
-
-pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
-
-static REPORT: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn set_probe_report(r: Option<String>) {
-    *lock(&REPORT) = r;
-}
-
-pub fn probe_report() -> Option<String> {
-    lock(&REPORT).clone()
-}
-
-/// 测速防重入守卫。
-pub struct ProbeGuard;
-impl Drop for ProbeGuard {
-    fn drop(&mut self) {
-        PROBE_RUNNING.store(false, Ordering::SeqCst);
-    }
-}
-
-/// 尝试开始测速，已有任务时返回 false。
-pub fn probe_begin() -> bool {
-    !PROBE_RUNNING.swap(true, Ordering::SeqCst)
-}
-
-/// 串发测速并落盘延迟，调用前须持有测速权。
-pub async fn probe_serial_domains(log: &LogFn) -> String {
-    // ECH 节点跳过，避免无 SNI 连接被 Cloudflare 拒绝。
-    let all = route::probe_targets();
-    let skipped = all.iter().filter(|t| t.ech.is_some()).count();
-    let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
-    if targets.is_empty() {
-        return "路由表未装载，无 IP 可测".into();
-    }
-    (log)(&format!(
-        "[IP 测速] 开始：{} 个 IP{}",
-        targets.len(),
-        if skipped > 0 {
-            format!("，跳过 {skipped} 个 ech 节点(无 SNI 探不通)")
-        } else {
-            String::new()
-        }
-    ));
-    let mut rows = Vec::with_capacity(targets.len());
-    let mut ok = 0usize;
-    let mut fail = 0usize;
-    for t in &targets {
-        // 排队时间不计入延迟。
-        match dial::dial_one_timed(&t.ip).await {
-            Ok((_conn, ms, queued_ms)) => {
-                if queued_ms >= 50 {
-                    (log)(&format!(
-                        "[IP 测速] {} 闸门排队 {queued_ms}ms(不计入延迟)",
-                        t.ip
-                    ));
-                }
-                route::set_latency(&t.ip, ms);
-                ok += 1;
-                let line = format!("{} 通，{}ms", t.ip, ms);
-                rows.push(line.clone());
-                (log)(&format!("[IP 测速] {line}"));
-            }
-            Err(e) => {
-                route::set_latency(&t.ip, 0);
-                fail += 1;
-                let line = format!("{} 不通（{e}）", t.ip);
-                rows.push(line.clone());
-                (log)(&format!("[IP 测速] {line}"));
-            }
-        }
-    }
-    save_results();
-    let summary = format!("完成：{ok} 通 / {fail} 不通；latency 已写 routes.json，游标已清空");
-    (log)(&format!("[IP 测速] {summary}"));
-    format!(
-        "IP 串发测速报告（{} 个 IP）\n{}\n{summary}",
-        targets.len(),
-        rows.join("\n")
-    )
-}
-
-/// 延迟写回 routes.json 并清空游标。
-fn save_results() {
-    clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘
-    crate::robot::route_store::save_routes_now();
-    crate::settings::set_last_ips(Vec::new());
-}
-
-#[cfg(test)]
-#[path = "../../tests/robot/probe.rs"]
-mod tests;
-}
+pub mod probe;
 pub mod resolve;
 pub mod route;
 pub mod route_store;
@@ -111,12 +11,105 @@ use crate::pool::ledger::{self as ledger, H2Upstream};
 use crate::settings;
 use crate::base::{lock, LogFn};
 use hands::Dialed;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+
 /// 候选全被其他 host 认领，调用方稍后重查。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
+
+// 公共拨号簿记：游标、认领与串发表。
+
+/// 串发路由游标表，内容域不记游标。
+static SERIAL: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// 安装串发表。
+pub(crate) fn serial_install(last_ip: &[(String, String)]) {
+    let keys: HashSet<String> = route::cursor_keys().into_iter().collect();
+    let mut tab = HashMap::new();
+    for (key, ip) in last_ip {
+        if !ip.is_empty() && keys.contains(key) {
+            tab.insert(key.clone(), ip.clone());
+        }
+    }
+    *lock(&SERIAL) = Some(tab);
+}
+
+/// 回写串发游标，空值删键。
+pub fn cursor_note(host: &str, ip: &str) {
+    let Some(row) = route::route_for(host) else {
+        return;
+    };
+    if row.content {
+        return;
+    }
+    let key = row.key.clone();
+    if let Some(t) = lock(&SERIAL).as_mut() {
+        if ip.is_empty() {
+            t.remove(&key);
+        } else {
+            t.insert(key, ip.to_string());
+        }
+    }
+}
+
+/// 清游标，内容域不处理。
+pub fn cursor_clear(host: &str) {
+    cursor_note(host, "");
+}
+
+/// 读取串发游标。
+pub(crate) fn cursor_for(route_key: &str) -> Option<String> {
+    lock(&SERIAL)
+        .as_ref()?
+        .get(route_key)
+        .cloned()
+        .filter(|s| !s.is_empty())
+}
+
+/// 提交游标并返回全量快照。
+pub(crate) fn cursor_commit(route_key: &str, ip: &str) -> Vec<(String, String)> {
+    let mut g = lock(&SERIAL);
+    let Some(t) = g.as_mut() else { return Vec::new() };
+    t.insert(route_key.to_string(), ip.to_string());
+    t.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// 测试专用：内存态读取游标。
+#[cfg(test)]
+pub(crate) fn cursor_of(route_key: &str) -> Option<String> {
+    lock(&SERIAL).as_ref()?.get(route_key).cloned()
+}
+
+/// 同一 IP 全进程至多一条拨号腿，跨 host 去重。
+static DIAL_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// 拨号认领守卫，析构时自动释放 IP。
+pub(crate) struct DialClaim {
+    ip: String,
+}
+impl Drop for DialClaim {
+    fn drop(&mut self) {
+        lock(&DIAL_CLAIMS).remove(&self.ip);
+    }
+}
+
+/// 认领 IP，已被占用返回 None。
+pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
+    if !lock(&DIAL_CLAIMS).insert(ip.to_string()) {
+        return None;
+    }
+    Some(DialClaim { ip: ip.to_string() })
+}
+
+/// 清空内存游标。
+pub fn clear_cursors() {
+    let mut g = lock(&SERIAL);
+    if let Some(t) = g.as_mut() {
+        t.clear();
+    }
+}
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
@@ -173,7 +166,7 @@ async fn try_leg(
     tls_handshake: bool,
     ech: Option<&str>,
 ) -> Option<(Result<Dialed, std::io::Error>, Duration)> {
-    use hands::{claim_dial, dial_one, dial_one_ech};
+    use hands::{dial_one, dial_one_ech};
     // 认领守卫跨 await 持有，取消或 abort 自动释放。
     let _claim = if tls_handshake {
         match claim_dial(ip) {
@@ -203,7 +196,6 @@ pub async fn serial_dial_skip(
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
     use crate::pool::note_failure;
-    use hands::{cursor_commit, cursor_for};
     let DialSkip {
         host,
         tls_handshake,
@@ -332,7 +324,7 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
 /* ---------- h2 通道诞生 ---------- */
 
 /// h2 握手配置：最大流窗口并限时。
-pub(crate) async fn h2_handshake<T>(
+async fn h2_handshake<T>(
     io: T,
     tag: &str,
 ) -> Result<
@@ -365,7 +357,7 @@ where
 }
 
 /// 完成 h2 握手并启动看护任务。
-pub async fn h2_from_dialed(
+async fn h2_from_dialed(
     host: &str,
     conn_io: Dialed,
     ip: &str,
@@ -404,8 +396,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Ups
         },
         Some(log),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     let dial_ms = t_dial.elapsed().as_millis();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
     // 默认先入库再交付。
@@ -431,6 +422,7 @@ const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：每 IP 一腿并发，首胜即收（未决腿随丢弃即时取消）。
 async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
+    use hands::dial_one;
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条时退回串发。
@@ -442,7 +434,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
     let mut started = 0usize;
     let mut legs: Vec<Leg> = Vec::new();
     for node in cands {
-        let Some(claim) = hands::claim_dial(&node.ip) else {
+        let Some(claim) = claim_dial(&node.ip) else {
             continue;
         };
         started += 1;
@@ -451,7 +443,7 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
         legs.push(Box::pin(async move {
             let _claim = claim;
             let t0 = Instant::now();
-            let conn = hands::dial_one(&node.ip, true)
+            let conn = dial_one(&node.ip, true)
                 .await
                 .map_err(|e| format!("{} 拨号失败({e})", node.ip))?;
             let dial_ms = t0.elapsed().as_millis() as u64;
@@ -491,6 +483,37 @@ async fn race_build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, S
         Ok(Err(e)) => Err(e),
         Err(_) => Err(format!("{host} 竞速超窗({RACE_WINDOW_SECS}s), 走兜底")),
     }
+}
+
+/// 下载器来源拨号入口：表外标记直走系统 DNS，其余按表内域名拨号。
+pub(crate) async fn dial_source(
+    host: &str,
+    log: &LogFn,
+    off_table: bool,
+) -> Result<H2Upstream, String> {
+    if off_table {
+        return dial_off_table(host).await;
+    }
+    build(host, log, false)
+        .await
+        .map_err(|e| format!("直连建连({host}): {e}"))
+}
+
+/// 表外镜像域名：系统 DNS 解析、SNI TLS、h2 握手并起连接看护。
+async fn dial_off_table(host: &str) -> Result<H2Upstream, String> {
+    let tls = hands::dial_host(host)
+        .await
+        .map_err(|e| format!("镜像 TLS 握手失败({host}): {e}"))?;
+    let (send, conn) = h2_handshake(tls, host).await?;
+    let up = H2Upstream::new(host.to_string(), vec![host.to_string()], send);
+    let close = up.close.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = conn => {}
+            _ = close.notified() => {}
+        }
+    });
+    Ok(up)
 }
 
 /// 建连统一入口，pool=false 的通道不进公共池，由持有者关闭。

@@ -41,45 +41,15 @@ pub fn host_of(url: &str) -> Option<String> {
     Some(authority.to_string())
 }
 
-/// 判断域名是否在路由表内。
-pub fn routed(host: &str) -> bool {
-    crate::robot::route::dial_targets(host).is_some()
-}
-
-/// 按地址拨常驻通道：表内域名直连，其余按镜像域名拨。
-pub async fn dial(url: String, log: &LogFn) -> Result<MirrorConn, String> {
+/// 按地址拨常驻通道：表外标记交给机器人走系统 DNS，未标记按表内域名拨。
+pub async fn dial(url: String, off_table: bool, log: &LogFn) -> Result<MirrorConn, String> {
     let host = host_of(&url).ok_or_else(|| format!("URL 无 host: {url}"))?;
     let host_only = host.split(':').next().unwrap_or(&host).to_string();
-    if routed(&host_only) {
-        let up = crate::robot::build(&host_only, log, false)
-            .await
-            .map_err(|e| format!("直连建连({host_only}): {e}"))?;
-        return Ok(MirrorConn {
-            send: up.send.clone(),
-            url,
-            close: up.close.clone(),
-        });
-    }
-    let tls = crate::robot::hands::dial_host(&host_only, b"h2")
-        .await
-        .map_err(|e| format!("镜像 TLS 握手失败({host_only}): {e}"))?;
-    // 复用生产连接池的 h2 握手配置。
-    let (send, conn) = crate::robot::h2_handshake(tls, &host_only).await?;
-    // 看护任务：连接结束或收到关闭信号即退出。
-    let close = Arc::new(tokio::sync::Notify::new());
-    {
-        let close = close.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = conn => {}
-                _ = close.notified() => {}
-            }
-        });
-    }
+    let up = crate::robot::dial_source(&host_only, log, off_table).await?;
     Ok(MirrorConn {
-        send,
+        send: up.send.clone(),
         url,
-        close,
+        close: up.close.clone(),
     })
 }
 
@@ -87,6 +57,8 @@ pub struct Source {
     pub label: String,
     /// 探路起始地址。
     pub url: String,
+    /// 表外标记：镜像为 true，原地址为 false。
+    off_table: bool,
     // 常驻通道：拨好后存入，跟跳时整体替换。
     conn: std::sync::RwLock<Option<MirrorConn>>,
     // 探路流把手，用于掐掉落选的探路流。
@@ -97,10 +69,11 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn new(label: String, url: String) -> Self {
+    pub fn new(label: String, url: String, off_table: bool) -> Self {
         Self {
             label,
             url,
+            off_table,
             conn: std::sync::RwLock::new(None),
             probe: Mutex::new(None),
             points: Arc::new(Mutex::new(Vec::new())),
@@ -224,7 +197,7 @@ pub enum Branch {
 
 /// 来源线程：拨号并探路，遇跳转最多跟 4 跳，合法响应交回结果通道。
 pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, log: LogFn) {
-    let conn = match dial(s.url.clone(), &log).await {
+    let conn = match dial(s.url.clone(), s.off_table, &log).await {
         Ok(c) => {
             (log)(&format!("[建连] {} ✅h2", s.label));
             c
@@ -295,7 +268,7 @@ pub async fn probe_task(idx: usize, s: Arc<Source>, tx: mpsc::Sender<ProbeMsg>, 
             host_of(&next).as_deref().unwrap_or("?")
         ));
         // 按新地址拨通道并整体替换。
-        conn = match dial(next, &log).await {
+        conn = match dial(next, s.off_table, &log).await {
             Ok(c) => c,
             Err(e) => return (log)(&format!("[建连] ❌ {e}")),
         };
