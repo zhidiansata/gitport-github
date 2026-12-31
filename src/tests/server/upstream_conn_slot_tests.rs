@@ -99,7 +99,9 @@ async fn inflight_count_follows_response_body_lifecycle() {
         .uri("https://probe.example/")
         .body(empty_body())
         .unwrap();
-    let resp = h2_send(&up, &req, &None).await.expect("请求应成功");
+    let resp = h2_send(&up, Some(&up.inflight), &req, &None)
+        .await
+        .expect("请求应成功");
     assert_eq!(up.inflight.load(order), 1, "响应体还在，槽位算占用");
     drop(resp);
     assert_eq!(up.inflight.load(order), 0, "body 丢弃后必须归还槽位");
@@ -126,7 +128,8 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
             .uri(format!("https://{target}/u/1?s=40"))
             .body(empty_body())
             .unwrap();
-        let resp = h2_send(&cached_for_host(ip).unwrap(), &out, &None)
+        let shared = cached_for_host(ip).unwrap();
+        let resp = h2_send(&shared, Some(&shared.inflight), &out, &None)
             .await
             .expect("共享连接请求应成功");
         assert_eq!(resp.status(), 200);
@@ -164,16 +167,17 @@ async fn conn_end_removes_itself_from_pool() {
 
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let up = H2Upstream {
-        ip: ip.to_string(),
         id,
-        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
-        close: std::sync::Arc::new(tokio::sync::Notify::new()),
-        send: send.clone(),
+        conn: crate::robot::h2client::H2ConnHandle::new(
+            ip.to_string(),
+            vec![ip.to_string()],
+            send.clone(),
+        ),
     };
     assert_eq!(store_h2(up).id, id, "第一条应入库");
 
-    crate::h2client::spawn_h2_driver(conn, std::sync::Arc::new(tokio::sync::Notify::new()), move |_| {
+    crate::robot::h2client::spawn_h2_driver(conn, std::sync::Arc::new(tokio::sync::Notify::new()), move |_| {
         drop_h2_id(id);
     });
     // 握手完成后 abort 服务端。
@@ -212,7 +216,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
         .ip
         .clone();
     let mut up = mk_up(&ip).await;
-    up.hosts = vec!["github.com".to_string()];
+    up.conn.hosts = vec!["github.com".to_string()];
     let id = up.id;
     store_h2(up);
     let log: LogFn = Arc::new(|_| {});
@@ -240,7 +244,7 @@ async fn cached_for_host_matches_bracketed_host_rule() {
         .find(|k| k.contains('('))
         .expect("种子 content 应有带括号排除的通配规则");
     let mut up = mk_up("8.8.4.4").await;
-    up.hosts = vec![raw];
+    up.conn.hosts = vec![raw];
     let id = up.id;
     store_h2(up);
 
@@ -256,10 +260,10 @@ async fn cached_for_host_matches_bracketed_host_rule() {
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 失败记账清空游标并将 IP 延迟沉底。
+/// 摘通道并作废 IP：清游标、延迟清零沉底。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn note_failure_clears_cursor_and_sinks_ip() {
+async fn drop_and_mark_clears_cursor_and_sinks_ip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -278,7 +282,8 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
-    crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
+    crate::pool::drop_h2_id(up.id);
+    crate::robot::mark_ip_bad("github.com", &up.ip);
     assert_eq!(
         crate::robot::cursor_of(&key),
         None,
@@ -302,7 +307,7 @@ async fn idle_sweep_retires_only_idle_connections() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 服务端持续在线的一对 h2 连接。
-    async fn live(ip: &str) -> (H2Upstream, crate::h2client::H2Conn) {
+    async fn live(ip: &str) -> (H2Upstream, crate::robot::h2client::H2Conn) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             let Ok(mut conn) = h2::server::handshake(server_io).await else {
@@ -310,7 +315,7 @@ async fn idle_sweep_retires_only_idle_connections() {
             };
             while let Some(Ok((_req, _respond))) = conn.accept().await {}
         });
-        let (send, conn) = crate::h2client::h2_handshake(client_io, "test")
+        let (send, conn) = crate::robot::h2client::h2_handshake(client_io, "test")
             .await
             .expect("duplex 握手");
         (
@@ -325,7 +330,7 @@ async fn idle_sweep_retires_only_idle_connections() {
     let (up, conn) = live(idle_ip).await;
     let id = up.id;
     store_h2(up);
-    crate::h2client::spawn_h2_driver(
+    crate::robot::h2client::spawn_h2_driver(
         conn,
         std::sync::Arc::new(tokio::sync::Notify::new()),
         move |_| drop_h2_id(id),
@@ -345,7 +350,7 @@ async fn idle_sweep_retires_only_idle_connections() {
     let id = up.id;
     let inflight = up.inflight.clone();
     store_h2(up);
-    crate::h2client::spawn_h2_driver(
+    crate::robot::h2client::spawn_h2_driver(
         conn,
         std::sync::Arc::new(tokio::sync::Notify::new()),
         move |_| drop_h2_id(id),

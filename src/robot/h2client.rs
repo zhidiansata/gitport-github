@@ -1,12 +1,36 @@
-//! h2 客户端发送原语：出站头策略、开流、收体与请求体泵。
-//! 仅对外提供纯函数式原语，不反向调用业务模块；通道账本（如 last_used 续期）由 pool 自理。
+//! h2 客户端发送原语与通道连接体：出站头策略、开流、收体与请求体泵。
+//! 仅对外提供纯函数式原语，不反向调用业务模块；池账本字段（id、在途计数、last_used）由 pool 自理。
 
 use crate::base::LogFn;
-use crate::pool::H2Upstream;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
+
+/* ---------- 通道连接体 ---------- */
+
+/// 一条已握手的 h2 通道连接体：只装连接本身，不含池的通道 id 与在途计数。
+#[derive(Clone)]
+pub struct H2ConnHandle {
+    pub ip: String,
+    /// 可服务的 host 名单，取通道时按它匹配。
+    pub hosts: Vec<String>,
+    /// 关闭信号，供竞速落败腿立即断开。
+    pub close: Arc<tokio::sync::Notify>,
+    pub(crate) send: h2::client::SendRequest<Bytes>,
+}
+
+impl H2ConnHandle {
+    /// 新建连接体：装发送端与关闭信号；id、在途计数归 pool。
+    pub(crate) fn new(ip: String, hosts: Vec<String>, send: h2::client::SendRequest<Bytes>) -> Self {
+        Self {
+            ip,
+            hosts,
+            close: Arc::new(tokio::sync::Notify::new()),
+            send,
+        }
+    }
+}
 
 /* ---------- 响应体类型与构造器 ---------- */
 
@@ -123,22 +147,25 @@ pub(crate) fn h2_request_head(out: &hyper::Request<BoxBody>) -> Result<hyper::Re
     builder.body(()).map_err(|e| e.to_string())
 }
 
-/// 在途流计数凭据，随 body 生命周期增减。
+/// 在途流计数凭据，随 body 生命周期增减（计数归池；未入池通道不计数）。
 pub struct StreamGuard {
-    inflight: Arc<AtomicU32>,
+    inflight: Option<Arc<AtomicU32>>,
 }
 
 impl StreamGuard {
-    fn new(inflight: Arc<AtomicU32>) -> Self {
-        inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn new(inflight: Option<Arc<AtomicU32>>) -> Self {
+        if let Some(c) = &inflight {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Self { inflight }
     }
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.inflight
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = &self.inflight {
+            c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -172,7 +199,8 @@ pub async fn h2_recv_response(
 
 /// 开流三步：等配额、剥逐跳头、发头帧。
 pub async fn h2_open_stream(
-    up: &H2Upstream,
+    conn: &H2ConnHandle,
+    inflight: Option<&Arc<AtomicU32>>,
     out: &hyper::Request<BoxBody>,
     eos: bool,
 ) -> Result<
@@ -183,22 +211,24 @@ pub async fn h2_open_stream(
     ),
     String,
 > {
-    let mut send = up.send.clone();
+    let mut send = conn.send.clone();
     send = send.ready().await.map_err(|e| format!("h2 流配额: {e}"))?;
     let (fut, stream) = send
         .send_request(h2_request_head(out)?, eos)
         .map_err(|e| format!("h2 发送: {e}"))?;
-    // 流建出后才计入在途。
-    Ok((fut, stream, StreamGuard::new(up.inflight.clone())))
+    // 流建出后才计入在途（池通道传计数，未入池传 None）。
+    Ok((fut, stream, StreamGuard::new(inflight.cloned())))
 }
 
 pub async fn h2_send(
-    up: &H2Upstream,
+    conn: &H2ConnHandle,
+    inflight: Option<&Arc<AtomicU32>>,
     out: &hyper::Request<BoxBody>,
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
     let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
-    let (resp_fut, mut send_stream, guard) = h2_open_stream(up, out, !has_body).await?;
+    let (resp_fut, mut send_stream, guard) =
+        h2_open_stream(conn, inflight, out, !has_body).await?;
     if has_body {
         send_stream
             .send_data(body.as_ref().unwrap().clone(), true)

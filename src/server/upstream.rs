@@ -1,13 +1,13 @@
 ﻿//! 上游请求改写：发往上游的头契约、分片范围解析与共享常量。
-//! 体类型与 h2 客户端原语归 h2client，这里转出保持调用方路径不变。
-pub use crate::h2client::{
+//! 体类型与 h2 客户端原语归 robot::h2client，这里转出保持调用方路径不变。
+pub use crate::robot::h2client::{
     empty_body, full_body, h2_recv_response, h2_open_stream, h2_send, h2_spawn_pump,
     is_hop_by_hop, BoxBody, Incoming,
 };
 // 仅单测直接调用；生产代码只经 h2_request_head 内部使用。
 #[cfg(test)]
-pub use crate::h2client::strip_credentials;
-pub(crate) use crate::h2client::h2_request_head;
+pub use crate::robot::h2client::strip_credentials;
+pub(crate) use crate::robot::h2client::h2_request_head;
 
 use crate::encoding::accepts_token;
 use http::Uri;

@@ -122,7 +122,8 @@ pub(super) async fn gh_defuse(
         if ip.is_empty() {
             return Err("内部状态异常: 上游归属未回填".to_string());
         }
-        crate::pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
+        crate::pool::drop_h2_id(id);
+        crate::robot::mark_ip_bad(host, &ip); // 摘命中风控页的通道，再清游标并沉底
         tried += 1;
         seen.push(ip.to_string());
         // 候选池摸完一遍仍未换到干净 IP，认输。

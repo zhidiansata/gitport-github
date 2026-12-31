@@ -1,40 +1,42 @@
 //! 连接池：只做通道账本（收录、查找、摘除与闲置退役）。
 
 use crate::base::{lock, now_ms, LogFn};
+use crate::robot::h2client::H2ConnHandle;
 use bytes::Bytes;
 use h2::client::SendRequest;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
-/// 一条连接供该 IP 所有路由键共用。
+/// 池发给使用方的通道句柄：池账本字段（id、在途计数）＋机器人工具包交付的连接体。
 #[derive(Clone)]
 pub struct H2Upstream {
-    pub ip: String,
     /// 进程内唯一 ID，驱动按它自摘出池。
     pub id: u64,
-    /// 可服务的 host 名单，取通道时按它匹配。
-    pub hosts: Vec<String>,
-    /// 在途流数，发请求 +1，收尾 -1。
+    /// 在途流数，发请求 +1，收尾 -1；池回收巡检据此判断能否退役。
     pub inflight: Arc<AtomicU32>,
-    /// 关闭信号，供竞速落败腿立即断开。
-    pub close: Arc<tokio::sync::Notify>,
-    pub(crate) send: SendRequest<Bytes>,
+    /// 连接本身（ip、hosts、close、h2 发送端），robot 工具包定义。
+    pub(crate) conn: H2ConnHandle,
+}
+
+impl Deref for H2Upstream {
+    type Target = H2ConnHandle;
+    fn deref(&self) -> &H2ConnHandle {
+        &self.conn
+    }
 }
 
 /// 进程内通道 ID 发号器。
 pub(crate) static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl H2Upstream {
-    /// 新建通道：自增 id、清零在途数并重置关闭信号。
+    /// 新建通道：池发号、清零在途数，连接体来自机器人拨号交付。
     pub(crate) fn new(ip: String, hosts: Vec<String>, send: SendRequest<Bytes>) -> Self {
         Self {
-            ip,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            hosts,
             inflight: Arc::new(AtomicU32::new(0)),
-            close: Arc::new(tokio::sync::Notify::new()),
-            send,
+            conn: H2ConnHandle::new(ip, hosts, send),
         }
     }
 }
@@ -84,14 +86,12 @@ pub fn store_h2(up: H2Upstream) -> H2Upstream {
 pub fn drop_h2_id(id: u64) {
     let close = {
         let mut g = lock(conn_pool());
-        g.remove(&id).map(|c| c.up.close)
+        g.remove(&id).map(|c| c.up.close.clone())
     };
     if let Some(c) = close {
         c.notify_one();
     }
 }
-
-/// 池按 id 记账。
 
 /// 回收巡检一拍：`inflight == 0` 且闲置达上限即摘除并通知关闭。
 fn sweep_idle() {
@@ -171,22 +171,13 @@ pub async fn get_or_build(host: &str, log: &LogFn) -> Result<(H2Upstream, bool),
     let up = store_h2(H2Upstream::new(dc.ip, dc.hosts, dc.send));
     let (id, ip, session) = (up.id, up.ip.clone(), dc.session);
     let log = log.clone();
-    crate::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
+    crate::robot::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
         drop_h2_id(id);
         if session {
             log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
         }
     });
     Ok((up, true))
-}
-
-/// 失败记账：摘通道（若有）、清游标并把该 IP 延迟清零沉底。
-pub async fn note_failure(host: &str, ip: &str, id: Option<u64>) {
-    if let Some(id) = id {
-        drop_h2_id(id);
-    }
-    crate::robot::cursor_clear(host);
-    crate::robot::route::set_latency(ip, 0);
 }
 
 /// 串行执行测试，避免争用全局路由表。

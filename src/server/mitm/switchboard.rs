@@ -146,7 +146,8 @@ pub(super) async fn get_direct(
     let mut fresh_retried = false;
     loop {
         // 字节由 hyper 搬运，超时报 ERR_BUDGET_TIMEOUT。
-        let sent = tokio::time::timeout(budget, upstream::h2_send(&up, out, body))
+        let sent =
+            tokio::time::timeout(budget, upstream::h2_send(&up, Some(&up.inflight), out, body))
             .await
             .map_err(|_| upstream::ERR_BUDGET_TIMEOUT.to_string())
             .and_then(|r| r);
@@ -156,7 +157,8 @@ pub(super) async fn get_direct(
                 let ip = up.ip.clone();
                 // 421 时拆通道、清游标并沉底该 IP。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    crate::pool::note_failure(host, &ip, Some(id)).await;
+                    crate::pool::drop_h2_id(id);
+            crate::robot::mark_ip_bad(host, &ip);
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
                         return Err("421 边缘连续拒绝".to_string());
@@ -180,7 +182,8 @@ pub(super) async fn get_direct(
             }
             Err(e) => {
                 // 通道失败统一摘通道、清游标并沉底延迟。
-                crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
+                crate::pool::drop_h2_id(up.id);
+                crate::robot::mark_ip_bad(host, &up.ip);
                 if fresh {
                     (log)(&format!(
                         "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",
