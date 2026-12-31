@@ -1,6 +1,6 @@
 //! 总机：URL 级分诊入口，分流下载、缓存或直连。
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
-use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
+use super::{cache, gh_defuse, mitm_unavailable, quiet, UpstreamInfo};
 use crate::pool;
 use crate::base::LogFn;
 use bytes::Bytes;
@@ -141,7 +141,6 @@ pub(super) async fn get_direct(
     info: &UpstreamInfo,
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    let path = path_of(out.uri());
     let budget = request_budget(host);
     let (mut up, mut fresh) = pool::get_or_build(host, log).await?;
     let mut retried = false;
@@ -179,9 +178,8 @@ pub(super) async fn get_direct(
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，不清风控冷却。
                 pool::cursor_note(host, &ip);
-                if fresh {
-                    (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
-                } else {
+                // 新建连接由建连日志代表；复用成功走 60s 聚合。
+                if !fresh {
                     quiet::note_reuse(log, host, &ip, ms);
                 }
                 return Ok(resp);

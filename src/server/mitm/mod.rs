@@ -453,11 +453,9 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// 静音 github.com /raw/ 引路 302 的日志。
-fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
-    host == "github.com"
-        && status.is_redirection()
-        && path.split('?').next().unwrap_or("").contains("/raw/")
+/// 请求日志只留失败响应（4xx/5xx）；遥测与库存命中不打。
+fn should_log_request(route: &str, status: StatusCode) -> bool {
+    route != "telemetry" && route != "store" && status.as_u16() >= 400
 }
 
 fn write_upstream(
@@ -467,11 +465,7 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 遥测、库存命中与 raw 引路 302 不上日志。
-    if route != "telemetry"
-        && route != "store"
-        && !is_raw_redirect(host, resp.status(), path)
-    {
+    if should_log_request(route, resp.status()) {
         (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
     }
     let (mut parts, body) = resp.into_parts();
