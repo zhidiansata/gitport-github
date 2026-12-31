@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tao::window::{Window, WindowBuilder};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+use tao::window::{Icon, Theme, Window, WindowBuilder};
 
 /// 写系统剪贴板，作为 JS API 的兜底。
 #[cfg(target_os = "windows")]
@@ -50,7 +51,18 @@ pub enum AppEvent {
     ShowDownloadPage,
     /// 下载完成：按开关收窗回托盘，代理不停。
     HideWindow,
+    /// 亮暗主题切换（true=纸质白）。
+    SetTheme(bool),
     RequestQuit,
+}
+
+/// 窗口标题栏主题与底色：暗色近黑蓝灰，亮色纸质白。
+fn theme_spec(light: bool) -> (Theme, tao::window::RGBA) {
+    if light {
+        (Theme::Light, (0xf6, 0xf2, 0xe9, 0xff))
+    } else {
+        (Theme::Dark, (0x0b, 0x0e, 0x14, 0xff))
+    }
 }
 
 const WIN_W: f64 = 1250.0;
@@ -415,6 +427,11 @@ pub fn hide_via_proxy() -> bool {
     proxy_send(AppEvent::HideWindow)
 }
 
+/// 切换主题：实时同步已存在窗口的标题栏与底色。
+pub fn set_theme_via_proxy(light: bool) -> bool {
+    proxy_send(AppEvent::SetTheme(light))
+}
+
 /// 界面已死的实例必须让出单实例锁。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
@@ -545,12 +562,20 @@ fn create_window(
     if saved_rect != Some((l, t, w, h)) {
         let _ = settings::set_window_rect(l, t, w, h);
     }
-    let window = match WindowBuilder::new()
+    let (theme, bg) = theme_spec(settings::light_theme());
+    let mut builder = WindowBuilder::new()
         .with_title("GitPort GitHub")
         .with_inner_size(tao::dpi::PhysicalSize::new(w, h))
         .with_position(tao::dpi::PhysicalPosition::new(l, t))
-        .build(elwt)
-    {
+        .with_theme(Some(theme))
+        .with_background_color(bg);
+    // 标题栏图标用 exe 内嵌资源 1（与托盘同一份）。
+    if let Ok(icon) = Icon::from_resource(1, Some(tao::dpi::PhysicalSize::new(32, 32))) {
+        builder = builder
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon));
+    }
+    let window = match builder.build(elwt) {
         Ok(w) => w,
         Err(_) => return false,
     };
@@ -573,6 +598,7 @@ fn create_window(
                 }
             })
             .with_url(url)
+            .with_background_color(bg)
             .build(&window)
     };
     let mut built = build_wv(&data_dir);
@@ -765,6 +791,17 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
+            Event::UserEvent(AppEvent::SetTheme(light)) => {
+                let (theme, bg) = theme_spec(light);
+                let g = slot.lock().unwrap();
+                if let Some(w) = &g.win {
+                    w.set_theme(Some(theme));
+                    w.set_background_color(Some(bg));
+                }
+                if let Some(wv) = &g.wv {
+                    let _ = wv.set_background_color(bg);
+                }
+            }
             Event::LoopDestroyed => {
                 // 关机或注销：还原系统代理但不碰 git(零 git 子进程, 防关机弹窗)。
                 if !quitting.swap(true, Ordering::SeqCst) {

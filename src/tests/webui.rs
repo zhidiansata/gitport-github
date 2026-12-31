@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn render_index_marks_light_theme_before_paint() {
+    let dark = render_index(false);
+    assert!(dark.contains("<html lang=\"zh\">"), "暗色不加标记");
+    assert!(!dark.contains("data-theme"));
+    let light = render_index(true);
+    assert!(light.contains("<html lang=\"zh\" data-theme=\"light\">"), "亮色在根元素上标记");
+    assert_eq!(light.matches("data-theme").count(), 1, "只标一次");
+}
+
+#[test]
 fn local_host_and_origin_gate() {
     let is_local_host = |h: &str| {
         matches!(crate::server::host_only(&h.to_lowercase()), "127.0.0.1" | "localhost")

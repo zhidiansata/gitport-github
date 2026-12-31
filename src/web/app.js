@@ -53,6 +53,7 @@ function route() {
   if (el) el.classList.add('active');
   document.querySelectorAll('.item').forEach(a => a.classList.toggle('active', a.dataset.view === view));
   $('pageTitle').textContent = titles[view] || titles.overview;
+  $('logsClear').hidden = view !== 'logs';
 }
 window.onhashchange = route;
 
@@ -128,7 +129,7 @@ async function refreshLogs() {
       row.className = 'lg ' + logTone(full);
       const ts = document.createElement('span');
       ts.className = 'lt';
-      ts.textContent = m ? '[' + m[1] + ']' : '';
+      ts.textContent = m ? m[1] : '';
       const msg = document.createElement('span');
       msg.className = 'lm';
       const folded = foldLine(full);
@@ -153,21 +154,9 @@ async function refreshLogs() {
     }
     box.appendChild(frag);
     while (box.childElementCount > 400) box.removeChild(box.firstChild);
-    if ($('autoScroll').checked && atBottom) box.scrollTop = box.scrollHeight;
+    if (atBottom) box.scrollTop = box.scrollHeight;
   }
   logSeq = d.latest;
-}
-
-// 复制全部：折叠行取 dataset.full 的完整文本，未折叠行取 textContent。
-function copyAllLogs() {
-  const box = $('logsBox');
-  const text = Array.from(box.children).map(row => {
-    const msg = row.querySelector('.lm');
-    if (!msg) return row.textContent;
-    const ts = row.querySelector('.lt');
-    return (ts ? ts.textContent : '') + (msg.dataset.full || msg.textContent);
-  }).join('\n');
-  copyText(text);
 }
 
 async function clearLogs() {
@@ -200,7 +189,31 @@ function applySettings(s) {
   $('dlPath').value = s.downloadPath || '';
   $('swDlHide').checked = s.downloadDoneHideWindow === true;
   $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
+  applyTheme(s.lightTheme === true);
+  const light = s.lightTheme === true;
+  document.querySelectorAll('input[name="theme"]').forEach(r => { r.checked = (r.value === 'light') === light; });
 }
+/* 主题：亮色在根元素标 data-theme="light"，暗色去掉标记用默认暗色变量 */
+function applyTheme(light) {
+  if (light) document.documentElement.dataset.theme = 'light';
+  else delete document.documentElement.dataset.theme;
+}
+async function pickTheme(wantLight, prevLight) {
+  applyTheme(wantLight);
+  try {
+    const r = await postJSON('/api/settings/lightTheme', {on: wantLight});
+    if (!r.ok) throw new Error(r.error || '设置失败');
+  } catch (e) {
+    applyTheme(prevLight);
+    const back = document.querySelector('input[name="theme"][value="' + (prevLight ? 'light' : 'dark') + '"]');
+    if (back) back.checked = true;
+    alert('设置失败: ' + (e.message || e));
+  }
+}
+document.querySelectorAll('input[name="theme"]').forEach(r => r.onchange = () => {
+  const prevLight = document.documentElement.dataset.theme === 'light';
+  pickTheme(r.value === 'light', prevLight);
+});
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, template: w.template || ''}));
   renderMirrors();
