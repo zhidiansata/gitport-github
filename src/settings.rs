@@ -321,7 +321,6 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
         settings().state.last_pac = pac.clone();
         refresh_wininet();
-        let git_note = ensure_git_proxy();
         let changed = {
             let g = settings();
             g.state != before_state
@@ -334,25 +333,23 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         } else {
             format!("{note}(注册表镜像值未写入, 关闭时将按连接级还原)")
         };
-        return Ok(format!("{note}; {git_note}"));
+        return Ok(note);
     }
-    let git_note = remove_git_proxy();
     clear_if_ours(&key, &cur)?;
-    Ok(format!("未开启分流, 已还原; {git_note}"))
+    Ok("未开启分流, 已还原".to_string())
 }
 
 /// 只还原 last_pac 匹配的系统代理。
 pub fn remove_system_proxy() -> String {
-    let git_note = remove_git_proxy();
     let key = match internet_settings_key() {
         Ok(k) => k,
         // 打不开注册表键必须报错。
-        Err(e) => return format!("{git_note}; 系统代理还原失败: {e}"),
+        Err(e) => return format!("系统代理还原失败: {e}"),
     };
     let cur = get_auto_config_url(&key);
     match clear_if_ours(&key, &cur) {
-        Ok(()) => git_note,
-        Err(e) => format!("{git_note}; 系统代理还原失败(备份已保留): {e}"),
+        Ok(()) => "已还原".to_string(),
+        Err(e) => format!("系统代理还原失败(备份已保留): {e}"),
     }
 }
 
@@ -482,6 +479,15 @@ pub fn set_mitm(on: bool) -> Result<(), String> {
     update_config(|c| c.mitm, |c, v| c.mitm = v, on)
 }
 
+/// git 加速独立开关。
+pub fn git_accel() -> bool {
+    settings().config.git_accel
+}
+
+pub fn set_git_accel(on: bool) -> Result<(), String> {
+    update_config(|c| c.git_accel, |c, v| c.git_accel = v, on)
+}
+
 /// 串发游标表，丢弃空值、表外旧键并按路由键排序。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
@@ -543,6 +549,8 @@ struct ConfigBlock {
     download_open_page: bool,
     /// 镜像注册表。
     worker_mirrors: Vec<WorkerMirror>,
+    /// git 加速独立开关:开=注入 git 代理与 CA,关=还原。
+    git_accel: bool,
 }
 
 /// 系统接管状态。
@@ -650,7 +658,7 @@ pub fn load() -> Result<(), String> {
 pub fn heal_on_start() {
     heal_stale_proxy();
     // 清理故障退出残留的 git 代理与 CA 键。
-    if !github_pac() {
+    if !git_accel() {
         remove_git_proxy();
     }
 }
@@ -963,7 +971,7 @@ enum GitKeyAction {
 }
 
 /// 开启 git 代理：备份原值并写入代理与 CA。
-fn ensure_git_proxy() -> String {
+pub(crate) fn ensure_git_proxy() -> String {
     let map = match git_map() {
         Ok(m) => m,
         Err(_) => return "git 不可用, 跳过代理注入".to_string(),
@@ -1011,7 +1019,7 @@ fn ensure_git_proxy() -> String {
 }
 
 /// 关闭 git 代理：只清理本程序写入的值并还原备份。
-fn remove_git_proxy() -> String {
+pub(crate) fn remove_git_proxy() -> String {
     let map = match git_map() {
         Ok(m) => m,
         Err(_) => return "git 不可用, 跳过清理".to_string(),

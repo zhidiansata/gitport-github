@@ -194,6 +194,7 @@ function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
+  $('swGit').checked = s.gitAccel === true; // git 加速独立开关，缺省(关)
   $('dlPath').value = s.downloadPath || '';
   $('swDlHide').checked = s.downloadDoneHideWindow === true;
   $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
@@ -217,6 +218,7 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
+$('swGit').onchange = e => setSetting('/api/settings/gitAccel', e.target.checked, e.target);
 $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 $('swDlOpen').onchange = e => setSetting('/api/settings/downloadOpen', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {

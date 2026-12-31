@@ -533,6 +533,28 @@ fn git_config_roundtrip_via_subprocess() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// git 加速独立开关：缺省关、旧档缺键按关、内存翻转、落盘键名 gitAccel。
+#[test]
+fn git_accel_switch_defaults_and_persists() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let cfg = ConfigBlock::default();
+    assert!(!cfg.git_accel, "缺省必须为关");
+    let v = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(
+        v.get("gitAccel"),
+        Some(&serde_json::Value::Bool(false)),
+        "落盘键名须为 gitAccel"
+    );
+    let cfg: ConfigBlock = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(!cfg.git_accel, "旧版 settings.json 缺键应按缺省关");
+    super::set_git_accel(true).unwrap();
+    assert!(super::git_accel());
+    super::set_git_accel(false).unwrap();
+    assert!(!super::git_accel());
+}
+
 // 压缩能力表
 
 #[test]

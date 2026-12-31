@@ -162,9 +162,16 @@
           <div class="set-row">
             <div class="set-info">
               <h2>分流接管</h2>
-              <p>仅 GitHub 系走代理</p>
+              <p>routes.json 里的域名走代理，其余直连</p>
             </div>
             <label class="switch"><input type="checkbox" id="swGh" checked><span class="track"></span></label>
+          </div>
+          <div class="set-row">
+            <div class="set-info">
+              <h2>git 加速</h2>
+              <p>接管命令行 git 的代理与证书，与分流各自独立</p>
+            </div>
+            <label class="switch"><input type="checkbox" id="swGit"><span class="track"></span></label>
           </div>
         </div>
         <div class="feature-card">
