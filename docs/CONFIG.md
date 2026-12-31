@@ -1,6 +1,6 @@
 # 配置文件格式（settings.json / routes.json）
 
-两个文件都放 exe 同目录，可手改。启动时解析只到 JSON 层：文件不存在、JSON 语法错或字段类型/结构不匹配会直接报错并拒绝启动（界面弹窗，`-headless` 写 stderr），原文件不动，改好后再启动；值本身不合法（如 IP 写错、镜像地址写错）不拦截启动，留给使用方处理。顶层区块之间用空行隔开。代码出处：`src/settings/`（`mod.rs`、`sysproxy.rs`、`git.rs`、`autostart.rs`）、`src/robot/route_store.rs` 与 `src/robot/route.rs`。
+两个文件都放 exe 同目录，可手改。启动时解析只到 JSON 层：文件不存在、JSON 语法错或字段类型/结构不匹配会直接报错并拒绝启动（界面弹窗，`-headless` 写 stderr），原文件不动，改好后再启动；值本身不合法（如 IP 写错、镜像地址写错）不拦截启动，留给使用方处理。顶层区块之间用空行隔开。代码出处：`src/settings/`（`mod.rs`、`sysproxy.rs`、`autostart.rs`）、`src/robot/route_store.rs` 与 `src/robot/route.rs`。
 
 **解析总则**：
 
@@ -93,14 +93,12 @@
     "workerMirrors": [
       { "url": "https://gh-proxy.org", "on": true, "template": "{mirror}/{url}" }
     ],
-    "gitAccel": false,
     "lightTheme": false
   },
 
   "state": {
     "githubPAC": false,
     "proxyBackup": "",
-    "gitProxyBackup": "",
     "lastPac": ""
   },
 
@@ -119,11 +117,9 @@
 | `config.downloadDoneHideWindow` | bool / false | 仅浏览器转交下载成功完成时缩回托盘 |
 | `config.downloadOpenPage` | bool / 模板 true，缺键 false | 浏览器转交下载开始时弹窗并切下载页 |
 | `config.workerMirrors` | 数组 / 模板预填，缺键空表 | 镜像注册表 |
-| `config.gitAccel` | bool / false | git 加速开关（与 githubPAC 独立）：开=给 git 全局配置写 http.proxy/https.proxy 和 6 个 GitHub 域名的 sslCAInfo（原代理值备份在 state.gitProxyBackup，已有 sslCAInfo 不动），关=还原 |
 | `config.lightTheme` | bool / false | 界面主题：false=暗色（默认），true=纸质白亮色；同时决定桌面窗口标题栏深浅与页面主题 |
 | `state.githubPAC` | bool / false | 分流接管：把 WinINET 连接级自动配置脚本（PAC）指向本机 /proxy.pac，关闭时只还原本程序写的值（原值备份在 state.proxyBackup） |
 | `state.proxyBackup` | 字符串 / "" | 系统代理原值备份（`http<1>https` 两段），还原后清空 |
-| `state.gitProxyBackup` | 字符串 / "" | git 全局代理原值备份 |
 | `state.lastPac` | 字符串 / "" | 最后写入的 PAC URL，用于识别归属 |
 | `lastIp` | 对象（路由键→IP） | 串发游标；成功驻留、失败作废；按路由表全量键位规范输出，表外旧键丢弃 |
 | `encodingTable` | 对象（域名→编码） | 压缩能力记忆：`br/zstd/gzip/deflate`（读到不认识的值按未知处理）；查不到视为未知，全发四档后观察记录（不覆盖手填） |

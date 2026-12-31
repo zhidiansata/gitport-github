@@ -108,11 +108,20 @@
       <section id="view-download" class="view">
         <div class="panel">
           <h2>下载文件</h2>
-          <div class="field">
-            <label for="dlUrl">下载 URL</label>
-            <div class="url-wrap">
-              <input id="dlUrl" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
-              <button class="url-clear" id="dlUrlClear" type="button" title="清空" aria-label="清空 URL">&times;</button>
+          <div class="url-pair">
+            <div class="field">
+              <label for="dlUrl">下载 URL</label>
+              <div class="url-wrap">
+                <input id="dlUrl" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
+                <button class="url-clear" id="dlUrlClear" type="button" title="清空" aria-label="清空 URL">&times;</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cloneUrl">git clone</label>
+              <div class="url-wrap">
+                <input id="cloneUrl" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo.git" />
+                <button class="url-clear" id="cloneUrlClear" type="button" title="清空" aria-label="清空 URL">&times;</button>
+              </div>
             </div>
           </div>
           <div class="dl-row">
@@ -124,6 +133,7 @@
           </div>
           <div class="dl-start-row">
             <button class="btn primary" id="dlStart">开始下载</button>
+            <button class="btn" id="cloneCancel" style="display:none">取消克隆</button>
             <span id="dlMsg" class="hint"></span>
             <label class="check" style="white-space:nowrap" title="仅浏览器点下载地址转交的下载成功完成时缩回托盘；手动填 URL、失败或取消不触发"><input type="checkbox" id="swDlHide"> 下载完成后自动缩回托盘</label>
             <label class="check" style="white-space:nowrap" title="浏览器点下载地址转交的下载开始时自动弹出窗口并切到下载页；手动填 URL 不触发"><input type="checkbox" id="swDlOpen"> 下载时自动打开下载页</label>
@@ -132,6 +142,7 @@
             <div class="addr-row"><div class="bar"><div class="bar-fill" id="dlBar"></div></div><span id="dlPercent" class="meta">0%</span></div>
             <div class="meta" id="dlDetail" style="margin-top:8px"></div>
           </div>
+          <div class="meta" id="cloneDetail" style="margin-top:10px"></div>
         </div>
       </section>
 
@@ -178,13 +189,6 @@
               <p>routes.json 里的域名走代理，其余直连</p>
             </div>
             <label class="switch"><input type="checkbox" id="swGh" checked><span class="track"></span></label>
-          </div>
-          <div class="set-row">
-            <div class="set-info">
-              <h2>git 加速</h2>
-              <p>接管命令行 git 的代理与证书，与分流各自独立</p>
-            </div>
-            <label class="switch"><input type="checkbox" id="swGit"><span class="track"></span></label>
           </div>
         </div>
         <div class="feature-card">

@@ -1,4 +1,4 @@
-//! 设置持久化、系统代理接管与 git 代理配置管理。
+//! 设置持久化与系统代理接管。
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use crate::base::lock;
 
 pub(crate) mod autostart;
-pub(crate) mod git;
 pub(crate) mod sysproxy;
 
 /// 域名压缩能力，Any 表示未知且不落盘。
@@ -244,15 +243,6 @@ pub fn set_mitm(on: bool) -> Result<(), String> {
     update_config(|c| c.mitm, |c, v| c.mitm = v, on)
 }
 
-/// git 加速独立开关。
-pub fn git_accel() -> bool {
-    settings().config.git_accel
-}
-
-pub fn set_git_accel(on: bool) -> Result<(), String> {
-    update_config(|c| c.git_accel, |c, v| c.git_accel = v, on)
-}
-
 /// 亮色主题（纸质白）：false=暗色默认。
 pub fn light_theme() -> bool {
     settings().config.light_theme
@@ -323,8 +313,6 @@ struct ConfigBlock {
     download_open_page: bool,
     /// 镜像注册表。
     worker_mirrors: Vec<WorkerMirror>,
-    /// git 加速独立开关:开=注入 git 代理与 CA,关=还原。
-    git_accel: bool,
     /// 亮色主题（纸质白）；false=暗色。
     light_theme: bool,
 }
@@ -336,8 +324,6 @@ struct StateBlock {
     #[serde(rename = "githubPAC")]
     github_pac: bool,
     proxy_backup: String,
-    /// git 代理原值备份。
-    git_proxy_backup: String,
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
 }
 
@@ -430,13 +416,9 @@ pub fn load() -> Result<(), String> {
     Ok(())
 }
 
-/// 启动钩子：配置校验通过后自愈系统代理与 git 残留。
+/// 启动钩子：配置校验通过后自愈系统代理残留。
 pub fn heal_on_start() {
     sysproxy::heal_stale_proxy();
-    // 清理故障退出残留的 git 代理与 CA 键。
-    if !git_accel() {
-        git::remove_git_proxy();
-    }
 }
 
 /// 按固定缩进排版 settings.json 输出文本。
