@@ -1,4 +1,4 @@
-/* GitPort GitHub 工作台前端：状态轮询 + 探针 + 日志增量 + 规则/池/设置管理；开关状态由 mitmOn 等变量驱动，不解析按钮文字。 */
+/* GitPort GitHub 工作台前端：状态轮询 + 测速 + 日志增量 + 镜像/设置管理；开关状态由 mitmOn 等变量驱动，不解析按钮文字。 */
 const $ = id => document.getElementById(id);
 
 let toastTimer = null;
@@ -78,7 +78,7 @@ async function refreshStatus() {
   $('mitmBtn').className = 'btn ' + (s.mitm ? 'danger' : 'primary');
   $('mitmBtn').textContent = s.mitm ? '关闭' : '开启';
 
-  /* 串发候选总数：概览只留一个数 */
+  /* 路由展开后的 IP 总数：概览只留一个数 */
   const total = s.poolTotal || 0;
   $('sPoolCount').textContent = total;
   $('sPoolCount').style.color = total ? 'var(--green)' : '';
@@ -87,7 +87,7 @@ async function refreshStatus() {
 /* 日志增量 */
 /* 日志行着色：入参是剥掉时间戳后的正文，按标签与结果标记分级 */
 function logTone(m) {
-  // 顺序即优先级：降级类（冷却/垫底/换通道）先判黄——红先判则黄永远走不到。
+  // 顺序即优先级：降级类（垫底/换通道）先判黄——红先判则黄永远走不到。
   if (/冷却|垫底|降权|拦截|假页|退化|注入|被拒|作废/.test(m)) return 'warn';
   if (/❌|^\[(拒绝|设置|panic)\]|失败|错误|全灭|超时|放弃|不通|无可用|-> [45]\d\d/.test(m)) return 'err';
   // 明示成功标记优先于后台压暗：下载器建连 ✅h2 是成功路径。
@@ -370,7 +370,7 @@ $('cloneCancel').onclick = async () => {
   } catch (e) { $('dlMsg').textContent = '取消失败: ' + e; }
 };
 
-/* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */
+/* 自定义镜像注册表：settings.json 的 workerMirrors 记录全部网址，启停/增删都写回 settings.json */
 let MIRRORS = [];
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
 

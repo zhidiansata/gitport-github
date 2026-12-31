@@ -22,7 +22,7 @@ async fn send_head(
 ) -> Result<(http::response::Parts, BoxBody), String> {
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(up, req, &None::<Bytes>),
+        upstream::h2_send(up, Some(&up.inflight), req, &None::<Bytes>),
     )
     .await
     .map_err(|_| format!("{prefix}{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;

@@ -404,7 +404,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     );
 
     // 失败时删除游标并将该 IP 延迟清零沉底。
-    crate::pool::note_failure("github.com", &head, None).await;
+    crate::robot::mark_ip_bad("github.com", &head);
     assert_eq!(
         cursor_of(&key),
         None,

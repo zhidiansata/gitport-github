@@ -197,7 +197,7 @@ impl ProxyServer {
             if recv > 0 {
                 crate::robot::cursor_note(&host, &ip);
             } else {
-                crate::pool::note_failure(&host, &ip, None).await;
+                crate::robot::mark_ip_bad(&host, &ip);
             }
             if recv == 0 {
                 // 透传不猜风控响应。
@@ -288,7 +288,7 @@ impl ProxyServer {
             if recv > 0 {
                 crate::robot::cursor_note(&host, &ip);
             } else {
-                crate::pool::note_failure(&host, &ip, None).await;
+                crate::robot::mark_ip_bad(&host, &ip);
             }
         }
     }

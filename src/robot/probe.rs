@@ -1,7 +1,5 @@
 //! IP 串发测速：以建连耗时更新延迟并落盘。
 
-//! IP 串发测速：以建连耗时更新延迟并落盘。
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use super::hands as dial;

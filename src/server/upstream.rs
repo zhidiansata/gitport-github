@@ -1,13 +1,13 @@
 ﻿//! 上游请求改写：发往上游的头契约、分片范围解析与共享常量。
-//! 体类型与 h2 客户端原语归 h2client，这里转出保持调用方路径不变。
-pub use crate::h2client::{
+//! 体类型与 h2 客户端原语归 robot::h2client，这里转出保持调用方路径不变。
+pub use crate::robot::h2client::{
     empty_body, full_body, h2_recv_response, h2_open_stream, h2_send, h2_spawn_pump,
     is_hop_by_hop, BoxBody, Incoming,
 };
 // 仅单测直接调用；生产代码只经 h2_request_head 内部使用。
 #[cfg(test)]
-pub use crate::h2client::strip_credentials;
-pub(crate) use crate::h2client::h2_request_head;
+pub use crate::robot::h2client::strip_credentials;
+pub(crate) use crate::robot::h2client::h2_request_head;
 
 use crate::encoding::accepts_token;
 use http::Uri;
@@ -15,6 +15,7 @@ use http::Uri;
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
 
+/// 流式直通等待响应头的预算（1800s）。
 pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;
 
 /// 后台请求统一使用浏览器 UA。
@@ -113,7 +114,7 @@ pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     BoxBody::new(http_body_util::StreamBody::new(stream))
 }
 
-/// 其他域响应头预算 2s。
+/// 内容域响应头预算 2s（会话域 2.5s 见 switchboard）。
 pub const REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]

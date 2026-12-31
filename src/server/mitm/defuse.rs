@@ -5,7 +5,7 @@ use crate::server::upstream::BoxBody;
 use crate::base::LogFn;
 use bytes::Bytes;
 
-/// 解压前 4KB 以识别风控页。
+/// 解压后取前 4KB 以识别风控页。
 async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
     let ct = resp
         .headers()
@@ -60,7 +60,7 @@ async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
         return false;
     }
     let chunk = String::from_utf8_lossy(&plain[..plain.len().min(4096)]).to_lowercase();
-    // 400 只认 GitHub 风控文案，通用 400 不换 IP。
+    // 只认正文里的 GitHub 风控文案，通用错误页不换 IP。
     chunk.contains("has been restricted") || chunk.contains("whoa there")
 }
 
@@ -122,7 +122,8 @@ pub(super) async fn gh_defuse(
         if ip.is_empty() {
             return Err("内部状态异常: 上游归属未回填".to_string());
         }
-        crate::pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
+        crate::pool::drop_h2_id(id);
+        crate::robot::mark_ip_bad(host, &ip); // 摘命中风控页的通道，再清游标并沉底
         tried += 1;
         seen.push(ip.to_string());
         // 候选池摸完一遍仍未换到干净 IP，认输。

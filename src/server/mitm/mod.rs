@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 pub(crate) mod cache;
 pub(crate) mod fetch;
 pub(crate) mod download;
- mod defuse;
+mod defuse;
 pub(crate) mod intent;
- mod switchboard;
+mod switchboard;
 use defuse::gh_defuse;
 
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
@@ -261,20 +261,22 @@ async fn stream_passthrough(
     let (fut, send, guard, up) = 'conn: {
         let cached = crate::pool::cached_for_host(host);
         if let Some(up) = cached {
-            match upstream::h2_open_stream(&up, out, false).await {
+            match upstream::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
+                    crate::pool::drop_h2_id(up.id);
+                    crate::robot::mark_ip_bad(host, &up.ip);
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
         }
         // 缓存腿开流失败必须全新拨号。
         match crate::pool::get_or_build(host, log).await {
-            Ok((up, _)) => match upstream::h2_open_stream(&up, out, false).await {
+            Ok((up, _)) => match upstream::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
+                    crate::pool::drop_h2_id(up.id);
+                    crate::robot::mark_ip_bad(host, &up.ip);
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },

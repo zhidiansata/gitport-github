@@ -118,8 +118,7 @@ async fn doh_json_query(
     name: &str,
     rr: u16,
 ) -> Result<String, String> {
-    use crate::h2client::{empty_body, h2_send, spawn_h2_driver, H2Conn};
-    use crate::pool::H2Upstream;
+    use crate::robot::h2client::{empty_body, h2_send, spawn_h2_driver, H2Conn, H2ConnHandle};
     use http_body_util::BodyExt;
     let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
@@ -136,13 +135,13 @@ async fn doh_json_query(
         .await
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
     // 服务端选 h2 时按 h2 解析；IO 装箱成固定连接类型。
-    let io: crate::h2client::BoxIo = Box::new(tls);
+    let io: crate::robot::h2client::BoxIo = Box::new(tls);
     let (send, conn): (_, H2Conn) =
         tokio::time::timeout(DOH_BUDGET, h2::client::Builder::new().handshake(io))
             .await
             .map_err(|_| format!("DoH {ip} h2 握手超时"))?
             .map_err(|e| format!("DoH {ip} h2 握手失败: {e}"))?;
-    let up = H2Upstream::new(ip.to_string(), Vec::new(), send);
+    let up = H2ConnHandle::new(ip.to_string(), Vec::new(), send);
     // 看护交给连接驱动工具：对端关闭或主动关闭即退出。
     spawn_h2_driver(conn, up.close.clone(), |_| {});
     // h2 从 URI 取 :authority 和 :path。
@@ -152,7 +151,7 @@ async fn doh_json_query(
         .header("accept", "application/dns-json")
         .body(empty_body())
         .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
-    let resp = tokio::time::timeout(DOH_BUDGET, h2_send(&up, &req, &None))
+    let resp = tokio::time::timeout(DOH_BUDGET, h2_send(&up, None, &req, &None))
         .await
         .map_err(|_| format!("DoH {ip} 应答超时"))?
         .map_err(|e| format!("DoH {ip} 请求失败: {e}"))?;

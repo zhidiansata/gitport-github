@@ -347,7 +347,7 @@ async fn pull_asset(
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let (up, _fresh) = crate::pool::get_or_build(host, log)
         .await
-        .map_err(|e| format!("要通道失败: {e}"))?;
+        .map_err(|e| format!("取通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {
         super::fetch::pull_whole_plain(up, url, host, log).await
     } else {

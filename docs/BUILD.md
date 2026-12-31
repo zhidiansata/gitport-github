@@ -34,8 +34,10 @@ LIB     = '<MSVC工具集>\lib\x64;<WindowsSDK>\Lib\<版本>\ucrt\x64;<WindowsSD
 "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
 ```
 
-- `<MSVC工具集>` = VS 根 + `\VC\Tools\MSVC\` 下挑**完整**版本目录（`include` 与 `lib\x64` 都在；残缺版本如 v145 会导致编译失败）。
-- `<WindowsSDK>` = `C:\Program Files (x86)\Windows Kits\10`，`<版本>` 取 `Include` 下最新版本号。
+| 占位符 | 取值 |
+| --- | --- |
+| `<MSVC工具集>` | VS 根 + `\VC\Tools\MSVC\` 下挑**完整**版本目录（`include` 与 `lib\x64` 都在；残缺版本如 v145 会导致编译失败） |
+| `<WindowsSDK>` | `C:\Program Files (x86)\Windows Kits\10`，`<版本>` 取 `Include` 下最新版本号 |
 
 拼好后示例：
 
@@ -53,7 +55,10 @@ where ninja
 where nasm
 ```
 
-找不到时：ninja 位于 `<VS根>\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja`（装 C++ 工作负载即有）；nasm 可单独从 https://www.nasm.us/ 安装或在 VS 安装器勾选 NASM 组件，均需加入 PATH。
+找不到时：
+
+- `ninja.exe` 位于 `<VS根>\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja`（装 C++ 工作负载即有）。
+- `nasm.exe` 从 https://www.nasm.us/ 安装，或在 VS 安装器勾选 NASM 组件，均需加入 PATH。
 
 ## 3. 编译
 
@@ -65,8 +70,9 @@ cargo test                  ; 全量测试
 
 ## 4. config 里固化的坑，勿删
 
-- **CC 必须是 clang-cl**（四行）：本机 MSVC 工具集的 `cl.exe`/`link.exe` 在本项目子树内被 cargo 构建脚本拉起时会报 D8050/LNK1104，clang-cl 的 IO 模式不受影响。
-  - 切回原生 MSVC 的条件：子树文件监控消失且 v145 修复完好，再删 `[env]` 的 CC/CXX 四行验证。
-- **INCLUDE/LIB 指向完整 v143(14.44) + SDK 10.0.26100.0**：v145(14.51) 更新残缺，需指向完整版本，避免 clang-cl 找不到头文件或 libclang 探测到空目录；换版本时同步修改。
-- `CMAKE_GENERATOR = "Ninja"`：MSBuild 的 VS 生成器跑 nasm 会报 `XamlTaskFactory … 客户端没有所需的特权`；Ninja 直接调 nasm，前提是 `ninja.exe`/`nasm.exe` 在 PATH。
-- `[profile.dev.package.boring-sys]` 的 `opt-level = 1` + `debug = 0`：避免 boring-sys 走 Debug CRT 导致 `LNK2019 __imp__CrtDbgReport`，只影响 boring-sys，不影响主 crate 调试信息。
+| 配置 | 为什么 | 注意 |
+| --- | --- | --- |
+| `CC`/`CXX` 四行必须是 clang-cl | 本机 MSVC 工具集的 `cl.exe`/`link.exe` 在项目子树内被 cargo 构建脚本拉起时会报 D8050/LNK1104，clang-cl 的 IO 模式不受影响 | 切回原生 MSVC 的条件：子树文件监控消失且 v145 修复完好，再删四行验证 |
+| `INCLUDE`/`LIB` 指向完整 v143(14.44) + SDK 10.0.26100.0 | v145(14.51) 更新残缺，需指向完整版本，避免 clang-cl 找不到头文件或 libclang 探测到空目录 | 换版本时同步修改 |
+| `CMAKE_GENERATOR = "Ninja"` | MSBuild 的 VS 生成器跑 nasm 会报 `XamlTaskFactory … 客户端没有所需的特权`；Ninja 直接调 nasm | 前提是 `ninja.exe`/`nasm.exe` 在 PATH |
+| `[profile.dev.package.boring-sys]` 的 `opt-level = 1` + `debug = 0` | 避免 boring-sys 走 Debug CRT 导致 `LNK2019 __imp__CrtDbgReport` | 只影响 boring-sys，不影响主 crate 调试信息 |

@@ -2,6 +2,7 @@
 
 pub mod cursor;
 pub mod hands;
+pub mod h2client;
 pub mod probe;
 pub mod resolve;
 pub mod route;
@@ -12,7 +13,13 @@ pub(crate) use cursor::{cursor_commit, cursor_for, serial_install};
 #[cfg(test)]
 pub(crate) use cursor::cursor_of;
 
-use crate::pool::H2Upstream;
+/// 该 IP 不可信：清该 host 游标并把它延迟清零沉底。
+pub fn mark_ip_bad(host: &str, ip: &str) {
+    cursor_clear(host);
+    route::set_latency(ip, 0);
+}
+
+use crate::robot::h2client::H2ConnHandle;
 use crate::settings;
 use crate::base::{lock, LogFn};
 use hands::Dialed;
@@ -164,8 +171,7 @@ pub async fn serial_dial_skip(
                             }
                         }
                         // 游标失败则清游标并沉底延迟，转入第二段。
-                        cursor_clear(host);
-                        route::set_latency(&cursor_ip, 0);
+                        mark_ip_bad(host, &cursor_ip);
                     }
                 }
             }
@@ -266,12 +272,12 @@ pub(crate) struct DialedConn {
     pub(crate) hosts: Vec<String>,
     pub(crate) session: bool,
     pub(crate) send: h2::client::SendRequest<bytes::Bytes>,
-    pub(crate) conn: crate::h2client::H2Conn,
+    pub(crate) conn: crate::robot::h2client::H2Conn,
 }
 
 /// 完成 h2 握手，产出新连接（看护与入账由调用方负责）。
 async fn h2_from_dialed(host: &str, conn_io: Dialed, ip: &str) -> Result<DialedConn, String> {
-    let (send, conn) = crate::h2client::h2_handshake(conn_io, host).await?;
+    let (send, conn) = crate::robot::h2client::h2_handshake(conn_io, host).await?;
     let session = !route::is_content(host);
     // 表内域名带节点声明的全部 host，表外只有当前 host。
     let hosts = if route::route_for(host).is_some() {
@@ -381,7 +387,7 @@ pub(crate) async fn dial_source(
     host: &str,
     log: &LogFn,
     off_table: bool,
-) -> Result<H2Upstream, String> {
+) -> Result<H2ConnHandle, String> {
     let dc = if off_table {
         dial_off_table(host).await?
     } else {
@@ -397,7 +403,7 @@ async fn dial_off_table(host: &str) -> Result<DialedConn, String> {
     let tls = hands::dial_host(host)
         .await
         .map_err(|e| format!("镜像 TLS 握手失败({host}): {e}"))?;
-    let (send, conn) = crate::h2client::h2_handshake(tls, host).await?;
+    let (send, conn) = crate::robot::h2client::h2_handshake(tls, host).await?;
     Ok(DialedConn {
         ip: host.to_string(),
         hosts: vec![host.to_string()],
@@ -408,14 +414,14 @@ async fn dial_off_table(host: &str) -> Result<DialedConn, String> {
 }
 
 /// 不入池的通道：建句柄并起纯看护，连接结束即弃。
-fn unpooled_conn(dc: DialedConn, log: &LogFn) -> H2Upstream {
-    let up = H2Upstream::new(dc.ip, dc.hosts, dc.send);
-    let id = up.id;
+fn unpooled_conn(dc: DialedConn, log: &LogFn) -> H2ConnHandle {
+    let ip = dc.ip.clone();
+    let up = H2ConnHandle::new(dc.ip, dc.hosts, dc.send);
     let session = dc.session;
     let log = log.clone();
-    crate::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
+    crate::robot::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
         if session {
-            log(&format!("[会话通道] 未入池#{id} 断开({why})"));
+            log(&format!("[会话通道] 未入池 {ip} 断开({why})"));
         }
     });
     up

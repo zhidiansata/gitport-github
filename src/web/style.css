@@ -268,7 +268,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 #logsBox .lg .lg-more{flex:none;color:var(--sub);cursor:pointer;user-select:none;white-space:nowrap}
 #logsBox .lg .lg-more:hover{text-decoration:underline}
 #logsBox .lg.err{color:var(--log-err)}   /* 柔化红：低调饱和，长行不刺眼 */
-#logsBox .lg.warn{color:var(--log-warn)}  /* 柔化黄：降级/冷却类 */
+#logsBox .lg.warn{color:var(--log-warn)}  /* 柔化黄：降级/垫底/换通道类 */
 #logsBox .lg.ok{color:var(--log-ok)}    /* 柔化绿：成功路径（主线：用通道） */
 #logsBox .lg.bg{color:var(--log-bg-tag)}    /* 柔化紫：后台建造（换 IP/通道生命周期），低饱和不刺眼 */
 #view-logs #logsBox{flex:1;min-height:0}
