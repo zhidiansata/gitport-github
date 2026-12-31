@@ -1,12 +1,15 @@
 // TEST_LOCK 跨 await 保护全局路由表与连接池。
 #![allow(clippy::await_holding_lock)]
 use super::*;
+use crate::base::LogFn;
 use crate::robot::{cursor_note, cursor_of};
+use crate::robot::route;
 use crate::robot::route_store::{
     build_node, encode_routes, parse_routes, seed_db, serial_load,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -401,7 +404,7 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
     );
 
     // 失败时删除游标并将该 IP 延迟清零沉底。
-    crate::pool::note_failure("github.com", &head, None).await;
+    crate::robot::note_failure("github.com", &head, None).await;
     assert_eq!(
         cursor_of(&key),
         None,

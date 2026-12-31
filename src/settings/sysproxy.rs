@@ -277,6 +277,51 @@ pub(super) fn heal_stale_proxy() {
     let _ = restore_or_clear(&key); // 自愈失败保留备份，下次还能重试
 }
 
+/// 生成分流 PAC，拉黑统计信标。
+const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
+
+pub(crate) fn pac_script() -> String {
+    let proxy_hosts = crate::robot::route::pac_lists();
+    let domains = if github_pac() {
+        proxy_hosts
+    } else {
+        Vec::new()
+    };
+    let proxy = format!("PROXY 127.0.0.1:{}", crate::base::proxy_port());
+    let list = domains
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let block_list = PAC_BLOCKED
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
+function FindProxyForURL(url, host) {{\n\
+  var h = (host + '').toLowerCase();\n\
+  var bl = [{block_list}];\n\
+  for (var i = 0; i < bl.length; i++) {{\n\
+    var d = bl[i];\n\
+    if (h === d || (h.length > d.length && h.lastIndexOf('.' + d) === h.length - d.length - 1)) return 'PROXY 127.0.0.1:9';\n\
+  }}\n\
+  if (fpMatch(h)) return '{proxy}; DIRECT';\n\
+  return 'DIRECT';\n\
+}}\n\
+function fpMatch(h) {{\n\
+  var l = [{list}];\n\
+  for (var i = 0; i < l.length; i++) {{\n\
+    var d = l[i];\n\
+    if (h === d) return true;\n\
+    if (h.length > d.length && h.lastIndexOf('.' + d) === h.length - d.length - 1) return true;\n\
+  }}\n\
+  return false;\n\
+}}\n"
+    )
+}
+
 #[cfg(test)]
 #[path = "../tests/settings/sysproxy.rs"]
 mod tests;

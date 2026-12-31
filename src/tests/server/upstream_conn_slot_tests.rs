@@ -1,5 +1,5 @@
 use super::*;
-use crate::pool::ledger::{
+use crate::pool::{
     cached_for_host, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
 };
@@ -222,7 +222,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let id = up.id;
     store_h2(up);
     let log: LogFn = Arc::new(|_| {});
-    let (got, fresh) = crate::pool::get_or_build("github.com", &log)
+    let (got, fresh) = crate::robot::get_or_build("github.com", &log)
         .await
         .expect("池里有通道应直接返回");
     assert_eq!(got.id, id, "应骑池里现成的那条");
@@ -284,7 +284,7 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
-    crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
+    crate::robot::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
         crate::robot::cursor_of(&key),
         None,
