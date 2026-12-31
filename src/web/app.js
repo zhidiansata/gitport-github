@@ -84,14 +84,16 @@ async function refreshStatus() {
 }
 
 /* 日志增量 */
-/* 日志行着色：按关键字分级（纯前端，零额外请求） */
-function logTone(l) {
-  // 顺序即优先级：降级类（冷却/垫底/拦截）先判黄——红先判则黄永远走不到。
-  if (/冷却|垫底|降权|拦截|假页|退化|注入/.test(l)) return 'warn';
-  if (/失败|错误|全灭|超时|拒绝|状态 [45]\d\d/.test(l)) return 'err';
-  // 后台动作（建造/换 IP/通道生命周期）：压暗，不与「用通道」这条主线争注意力。
-  if (/\[建连\]|\[串发\]|\[会话通道\]/.test(l)) return 'bg';
-  if (/via |握手|复用连接|新连接|已解密|成功|已保存/.test(l)) return 'ok';
+/* 日志行着色：入参是剥掉时间戳后的正文，按标签与结果标记分级 */
+function logTone(m) {
+  // 顺序即优先级：降级类（冷却/垫底/换通道）先判黄——红先判则黄永远走不到。
+  if (/冷却|垫底|降权|拦截|假页|退化|注入|被拒|作废/.test(m)) return 'warn';
+  if (/❌|^\[(拒绝|设置|panic)\]|失败|错误|全灭|超时|放弃|不通|无可用|-> [45]\d\d/.test(m)) return 'err';
+  // 明示成功标记优先于后台压暗：下载器建连 ✅h2 是成功路径。
+  if (/✅/.test(m)) return 'ok';
+  // 后台动作（拨号/竞速/换 IP/通道生命周期）：压暗，不与「用通道」这条主线争注意力。
+  if (/^\[(建连|串发|会话通道)\]/.test(m)) return 'bg';
+  if (/^\[(隧道|CONNECT)\]|复用连接|已解密|已保存|成功|直通|完成|握手|via /.test(m)) return 'ok';
   return '';
 }
 
@@ -121,14 +123,14 @@ async function refreshLogs() {
     const frag = document.createDocumentFragment();
     for (const l of lines) {
       const row = document.createElement('div');
-      row.className = 'lg ' + logTone(l);
       const m = l.match(/^\[(\d\d:\d\d:\d\d)\] ([\s\S]*)$/);
+      const full = m ? m[2] : l;
+      row.className = 'lg ' + logTone(full);
       const ts = document.createElement('span');
       ts.className = 'lt';
       ts.textContent = m ? '[' + m[1] + ']' : '';
       const msg = document.createElement('span');
       msg.className = 'lm';
-      const full = m ? m[2] : l;
       const folded = foldLine(full);
       if (folded !== full) {
         msg.dataset.full = full;

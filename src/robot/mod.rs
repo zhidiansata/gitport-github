@@ -413,7 +413,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Ups
     // ECH 腿按实际候选打标。
     let via_ech = cursor_ech(host, &ip).is_some();
     (log)(&format!(
-        "[上游] {host} <- {ip} {}拨{dial_ms}ms",
+        "[建连] {host} <- {ip} {}拨{dial_ms}ms",
         if via_ech { "(ECH 双信封) " } else { "" }
     ));
     Ok(up)

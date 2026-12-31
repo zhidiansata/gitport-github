@@ -1,22 +1,17 @@
 ﻿use super::*;
 
-/// 仅 github.com 的 /raw/ 3xx 跳转静音。
+/// 请求日志只留 4xx/5xx；遥测与库存命中任何状态都不打。
 #[test]
-fn raw_redirect_log_suppression_boundaries() {
+fn request_log_only_keeps_failures() {
     use http::StatusCode;
-    let raw = "/ziyuanhuishequ/release-downloader/raw/main/screenshots/routes.png";
-    assert!(is_raw_redirect("github.com", StatusCode::FOUND, raw));
-    assert!(is_raw_redirect("github.com", StatusCode::MOVED_PERMANENTLY, raw));
-    assert!(is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/raw/main/x.png?v=1"));
-    // 非 3xx 不静音。
-    assert!(!is_raw_redirect("github.com", StatusCode::OK, raw));
-    assert!(!is_raw_redirect("github.com", StatusCode::NOT_FOUND, raw));
-    // 非 github.com 域不静音。
-    assert!(!is_raw_redirect("raw.githubusercontent.com", StatusCode::FOUND, raw));
-    // 非 /raw/ 路径不静音。
-    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/login?return_to=/x"));
-    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/blob/main/raw-data.png"));
-    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/raw"));
+    assert!(!should_log_request("direct", StatusCode::OK));
+    assert!(!should_log_request("direct", StatusCode::FOUND));
+    assert!(should_log_request("direct", StatusCode::NOT_FOUND));
+    assert!(should_log_request("stream", StatusCode::UNAUTHORIZED));
+    assert!(should_log_request("shard", StatusCode::BAD_GATEWAY));
+    assert!(!should_log_request("download", StatusCode::NO_CONTENT));
+    assert!(!should_log_request("telemetry", StatusCode::SERVICE_UNAVAILABLE));
+    assert!(!should_log_request("store", StatusCode::INTERNAL_SERVER_ERROR));
 }
 
 #[test]

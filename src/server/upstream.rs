@@ -192,7 +192,6 @@ pub fn h2_spawn_pump(
             }
         }
         let _ = send.send_data(Bytes::new(), true);
-        (log)(&format!("[上游] 请求体转发完成: {sent}B"));
     })
 }
 /* ---------- h1 发送原语（仅单测用） ---------- */
