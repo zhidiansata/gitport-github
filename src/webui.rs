@@ -150,6 +150,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             "/api/settings/githubPAC",
             axum::routing::post(api_github_pac),
         )
+        .route(
+            "/api/settings/gitAccel",
+            axum::routing::post(api_git_accel),
+        )
         .route("/api/show", axum::routing::post(api_show))
         .route(
             "/api/probe",
@@ -415,6 +419,8 @@ struct SettingsResp {
     close_to_tray: bool,
     #[serde(rename = "githubPAC")]
     github_pac: bool,
+    /// git 加速独立开关。
+    git_accel: bool,
     download_path: String,
     download_done_hide_window: bool,
     download_open_page: bool,
@@ -426,6 +432,7 @@ async fn api_settings() -> Response {
         autostart: settings::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
+        git_accel: settings::git_accel(),
         download_path: settings::download_path(),
         download_done_hide_window: settings::download_done_hide_window(),
         download_open_page: settings::download_open_page(),
@@ -624,5 +631,28 @@ async fn api_github_pac(
             "代理未运行, 未接管"
         }
     ));
+    ok_json()
+}
+
+/// git 加速开关：开=注入 git 代理与 CA,关=还原；与分流开关相互独立。
+async fn api_git_accel(
+    State(st): State<Arc<App>>,
+    axum::Json(body): axum::Json<OnBody>,
+) -> Response {
+    if let Err(e) = settings::set_git_accel(body.on) {
+        return err_json(e);
+    }
+    if body.on {
+        if crate::server::running() {
+            let note = settings::ensure_git_proxy();
+            st.logs.log(&format!("git 加速: {note}"));
+        } else {
+            st.logs
+                .log("git 加速: 已开启, 代理未运行, 下次启动自动注入");
+        }
+    } else {
+        let note = settings::remove_git_proxy();
+        st.logs.log(&format!("git 加速: {note}"));
+    }
     ok_json()
 }
