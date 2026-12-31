@@ -18,26 +18,12 @@ pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String
         .split_once("://")
         .map(|(_, r)| r)
         .unwrap_or(orig_url);
-    let (_, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let owner = segs.first().copied().unwrap_or("");
-    let repo = segs.get(1).copied().unwrap_or("");
-    let reference = segs.get(2).copied().unwrap_or("");
-    let path_rest = if segs.len() > 3 {
-        segs[3..].join("/")
-    } else {
-        String::new()
-    };
     // {url_noscheme} 去掉 scheme，兼容只认裸路径的镜像。
     let url_noscheme = after_scheme;
     let mut out = tpl
         .replace("{mirror}", mirror)
         .replace("{url}", orig_url)
-        .replace("{url_noscheme}", url_noscheme)
-        .replace("{owner}", owner)
-        .replace("{repo}", repo)
-        .replace("{ref}", reference)
-        .replace("{path}", &path_rest);
+        .replace("{url_noscheme}", url_noscheme);
     if out.contains("{url_enc}") {
         out = out.replace(
             "{url_enc}",
@@ -109,11 +95,7 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     if mirrors.is_empty() {
         return Err("没有启用的镜像, 且原地址域名不在路由表".to_string());
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let tmp = exe_dir.join(".cache").join("tmp").join("download.part");
+    let tmp = crate::settings::exe_dir().join(".cache").join("tmp").join("download.part");
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
     crate::webui::reset_download_status();
     // 浏览器转交的下载按开关弹窗并切到下载页。

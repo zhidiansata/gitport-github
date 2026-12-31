@@ -52,24 +52,26 @@ fn join_or_start(url: &str) -> (Arc<SharedFetch>, Option<watch::Sender<PullState
     (entry, Some(tx))
 }
 
-fn remove_entry(url: &str, entry: &Arc<SharedFetch>) {
+/// 表内还是这条记录就摘掉。
+fn detach(url: &str, entry: &Arc<SharedFetch>) {
     let mut map = lock(INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())));
     if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
         map.remove(url);
     }
 }
 
+fn remove_entry(url: &str, entry: &Arc<SharedFetch>) {
+    detach(url, entry);
+}
+
 fn maybe_remove(url: &str, entry: &Arc<SharedFetch>) {
     if entry.rx.borrow().is_none() {
         return;
     }
-    let mut map = lock(INFLIGHT.get_or_init(|| Mutex::new(HashMap::new())));
     if entry.waiters.load(Ordering::SeqCst) != 0 {
         return;
     }
-    if map.get(url).is_some_and(|e| Arc::ptr_eq(e, entry)) {
-        map.remove(url);
-    }
+    detach(url, entry);
 }
 
 async fn wait_result(mut rx: watch::Receiver<PullState>) -> Result<PullOk, String> {

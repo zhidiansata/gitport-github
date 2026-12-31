@@ -663,98 +663,12 @@ pub fn heal_on_start() {
     }
 }
 
-/// 按固定风格排版 settings.json 模板。
-fn format_settings(doc: &SettingsDoc) -> String {
-    let root = serde_json::to_value(doc).expect("JSON 序列化不会失败");
-    let obj = root.as_object().expect("settings 根必须是对象");
-    let mut out = String::from("{\n");
-    for (i, (key, val)) in obj.iter().enumerate() {
-        if i > 0 {
-            out.push_str(",\n\n");
-        }
-        out.push_str("  ");
-        out.push_str(&json_text(key));
-        out.push_str(": ");
-        match val {
-            serde_json::Value::Object(m) => format_section_object(m, 2, &mut out),
-            _ => out.push_str(&format_inline(val)),
-        }
-    }
-    out.push_str("\n}\n");
-    out
-}
-
-fn json_text(s: &str) -> String {
-    serde_json::to_string(s).expect("JSON 序列化不会失败")
-}
-
-fn format_inline(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null
-        | serde_json::Value::Bool(_)
-        | serde_json::Value::Number(_)
-        | serde_json::Value::String(_) => serde_json::to_string(v).expect("JSON 序列化不会失败"),
-        serde_json::Value::Array(a) => {
-            let parts: Vec<String> = a.iter().map(format_inline).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        serde_json::Value::Object(m) => {
-            if m.is_empty() {
-                return "{}".to_string();
-            }
-            let parts: Vec<String> = m
-                .iter()
-                .map(|(k, v)| format!("{}: {}", json_text(k), format_inline(v)))
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
-        }
-    }
-}
-
-fn format_section_object(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    indent: usize,
-    out: &mut String,
-) {
-    if obj.is_empty() {
-        out.push_str("{}");
-        return;
-    }
-    out.push_str("{\n");
-    let pad = " ".repeat(indent + 2);
-    for (i, (k, v)) in obj.iter().enumerate() {
-        out.push_str(&pad);
-        out.push_str(&json_text(k));
-        out.push_str(": ");
-        format_field_value(v, indent + 2, out);
-        if i + 1 < obj.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(&" ".repeat(indent));
-    out.push('}');
-}
-
-fn format_field_value(v: &serde_json::Value, indent: usize, out: &mut String) {
-    match v {
-        serde_json::Value::Object(m) => format_section_object(m, indent, out),
-        serde_json::Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.is_object()) => {
-            out.push_str("[\n");
-            let pad = " ".repeat(indent + 2);
-            for (i, item) in a.iter().enumerate() {
-                out.push_str(&pad);
-                out.push_str(&format_inline(item));
-                if i + 1 < a.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            out.push_str(&" ".repeat(indent));
-            out.push(']');
-        }
-        _ => out.push_str(&format_inline(v)),
-    }
+/// 按固定缩进排版 settings.json 输出文本。
+fn render_settings(doc: &SettingsDoc) -> String {
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(doc).expect("JSON 序列化不会失败")
+    )
 }
 
 /// 请求保存：防抖 1 秒后落盘。
@@ -833,7 +747,7 @@ fn save_if_changed_locked() -> Result<(), String> {
     if g.saved_value.as_ref() == Some(&current) {
         return Ok(());
     }
-    let json = format_settings(&doc);
+    let json = render_settings(&doc);
     let p = settings_path();
     crate::base::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
     // rename 后重收紧文件 ACL。

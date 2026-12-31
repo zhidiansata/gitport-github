@@ -14,6 +14,29 @@ fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
+/// 带响应头超时预算的整包发送；prefix 拼在超时文案前。
+async fn send_head(
+    up: &crate::pool::ledger::H2Upstream,
+    req: &hyper::Request<BoxBody>,
+    prefix: &str,
+) -> Result<(http::response::Parts, BoxBody), String> {
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(HEAD_STALL_SECS),
+        upstream::h2_send(up, req, &None::<Bytes>),
+    )
+    .await
+    .map_err(|_| format!("{prefix}{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
+    Ok(resp.into_parts())
+}
+
+/// 初片长度须与 Content-Range 声明一致。
+fn ensure_first_len(first: &[u8], want: u64) -> Result<(), String> {
+    if first.len() as u64 != want {
+        return Err(format!("初片长度不符(要 {want}, 得 {})", first.len()));
+    }
+    Ok(())
+}
+
 /// 分片整包交付，失败记录日志并返回 502。
 pub(in crate::server::mitm) async fn deliver(
     log: &LogFn,
@@ -76,13 +99,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     let req = b
         .body(upstream::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))?;
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(&up, &req, &None::<Bytes>),
-    )
-    .await
-    .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
-    let (parts, body) = resp.into_parts();
+    let (parts, body) = send_head(&up, &req, "").await?;
     upstream::observe(host, accept.as_deref(), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
@@ -116,13 +133,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
         referer,
         conds,
     )?;
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(up, &req2, &None::<Bytes>),
-    )
-    .await
-    .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
-    let (parts, body) = resp.into_parts();
+    let (parts, body) = send_head(up, &req2, "").await?;
     upstream::observe(
         host,
         accept.as_deref(),
@@ -150,13 +161,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
             let first = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
                 .await
                 .map_err(|e| format!("初片收体失败({e})"))?;
-            if first.len() as u64 != seg_end + 1 {
-                return Err(format!(
-                    "初片长度不符(要 {}, 得 {})",
-                    seg_end + 1,
-                    first.len()
-                ));
-            }
+            ensure_first_len(&first, seg_end + 1)?;
             let hdrs = replay_headers(&parts.headers, first.len());
             return Ok((StatusCode::OK.as_u16(), hdrs, first));
         }
@@ -190,13 +195,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
             futures_util::future::join_all(futs)
         );
         let first = first_res.map_err(|e| format!("初片收体失败({e})"))?;
-        if first.len() as u64 != seg_end + 1 {
-            return Err(format!(
-                "初片长度不符(要 {}, 得 {})",
-                seg_end + 1,
-                first.len()
-            ));
-        }
+        ensure_first_len(&first, seg_end + 1)?;
         let mut segs = vec![(0u64, first.to_vec())];
         for r in strand_res {
             match r {
@@ -298,13 +297,7 @@ async fn pull_range(
 ) -> Result<(u64, Vec<u8>), String> {
     // 续段沿用初片实际编码。
     let req = range_request(url, a, b, anchor_enc, referer, &[])?;
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(up, &req, &None::<Bytes>),
-    )
-    .await
-    .map_err(|_| format!("段{a}-{b}: {HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
-    let (parts, body) = resp.into_parts();
+    let (parts, body) = send_head(up, &req, &format!("段{a}-{b}: ")).await?;
     // 校验段响应为 206 且定位、总长与编码一致。
     if parts.status != StatusCode::PARTIAL_CONTENT {
         return Err(format!(
