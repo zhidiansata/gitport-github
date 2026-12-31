@@ -45,9 +45,9 @@ async function copyText(t) {
 /* hash 路由 */
 function route() {
   const view = (location.hash || '#overview').slice(1);
-  if (view === 'download') { refreshSettings(); refreshDownload(); }
+  if (view === 'download') { refreshSettings(); refreshDownload(); refreshClone(); }
   if (view === 'mirrors') refreshSettings();
-  if (view !== 'download') stopDlTimer();
+  if (view !== 'download') { stopDlTimer(); stopCloneTimer(); }
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   const el = $('view-' + view);
   if (el) el.classList.add('active');
@@ -185,7 +185,6 @@ function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
-  $('swGit').checked = s.gitAccel === true; // git 加速独立开关，缺省(关)
   $('dlPath').value = s.downloadPath || '';
   $('swDlHide').checked = s.downloadDoneHideWindow === true;
   $('swDlOpen').checked = s.downloadOpenPage !== false; // 旧版无此键时维持缺省(开)
@@ -233,7 +232,6 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
-$('swGit').onchange = e => setSetting('/api/settings/gitAccel', e.target.checked, e.target);
 $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 $('swDlOpen').onchange = e => setSetting('/api/settings/downloadOpen', e.target.checked, e.target);
 $('dlPathSave').onclick = async () => {
@@ -308,15 +306,68 @@ async function refreshDownload() {
   else if (dlTimerMs !== 250) { startDlTimer(250); }
 }
 $('dlStart').onclick = async () => {
-  const url = $('dlUrl').value.trim();
+  const dl = $('dlUrl').value.trim();
+  const clone = $('cloneUrl').value.trim();
   const msg = $('dlMsg');
-  if (!url) { msg.textContent = '请填写下载 URL'; return; }
+  if (!dl && !clone) { msg.textContent = '请填写下载 URL 或 git clone 地址'; return; }
+  if (dl && clone) { msg.textContent = '两个输入框只能填一个'; return; }
+  if (dl) {
+    msg.textContent = '启动中…';
+    try {
+      const r = await postJSON('/api/download', {url: dl});
+      msg.textContent = r.ok ? '已开始下载' : ('失败: ' + (r.error || ''));
+      if (r.ok) refreshDownload();
+    } catch (e) { msg.textContent = '请求失败: ' + e; }
+    return;
+  }
   msg.textContent = '启动中…';
+  $('cloneDetail').textContent = '';
   try {
-    const r = await postJSON('/api/download', {url});
-    msg.textContent = r.ok ? '已开始下载' : ('失败: ' + (r.error || ''));
-    if (r.ok) refreshDownload();
+    const r = await postJSON('/api/clone', {url: clone});
+    if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
+    stopCloneTimer();
+    refreshClone();
   } catch (e) { msg.textContent = '请求失败: ' + e; }
+};
+
+/* 克隆仓库：临时带代理参数调 git clone，状态轮询显示 */
+let cloneTimer = null;
+function stopCloneTimer() {
+  if (cloneTimer) { clearTimeout(cloneTimer); cloneTimer = null; }
+}
+function renderClone(s) {
+  if (!s) return;
+  const cancel = $('cloneCancel');
+  const msg = $('dlMsg'), detail = $('cloneDetail');
+  if (s.running) {
+    cancel.style.display = '';
+    msg.textContent = s.message || '克隆中…';
+    detail.textContent = (s.target ? '保存到: ' + s.target : '') +
+      (s.progress ? (s.target ? ' · ' : '') + s.progress : '');
+    stopCloneTimer();
+    cloneTimer = setTimeout(refreshClone, 500);
+    return;
+  }
+  cancel.style.display = 'none';
+  stopCloneTimer();
+  if (!s.finished) return;
+  detail.textContent = s.target ? '保存到: ' + s.target : '';
+  if (s.ok) msg.textContent = s.message || '克隆完成';
+  else if (s.canceled) msg.textContent = '已取消';
+  else msg.textContent = '失败: ' + (s.error || s.message || '克隆失败');
+}
+async function refreshClone() {
+  let s;
+  try { s = await (await fetch('/api/clone')).json(); } catch (e) { return; }
+  renderClone(s);
+}
+$('cloneUrlClear').onclick = () => { $('cloneUrl').value = ''; $('cloneUrl').focus(); };
+$('cloneCancel').onclick = async () => {
+  try {
+    const r = await postJSON('/api/clone/cancel', {});
+    if (!r.ok) $('dlMsg').textContent = '取消失败: ' + (r.error || '');
+    else refreshClone();
+  } catch (e) { $('dlMsg').textContent = '取消失败: ' + e; }
 };
 
 /* 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 */

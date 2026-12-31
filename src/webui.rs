@@ -119,9 +119,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route("/api/download", post(api_download_start).get(api_download_status))
         .route("/api/download/pick-folder", post(api_pick_folder))
         .route("/api/download/open-folder", post(api_open_folder))
+        .route("/api/clone", post(api_clone_start).get(api_clone_status))
+        .route("/api/clone/cancel", post(api_clone_cancel))
         .route("/api/settings/workerMirrors", post(api_worker_mirrors))
         .route("/api/settings/githubPAC", post(api_github_pac))
-        .route("/api/settings/gitAccel", post(api_git_accel))
         .route("/api/settings/lightTheme", post(api_light_theme))
         .route("/api/show", post(api_show))
         .route("/api/probe", get(api_probe_status).post(api_probe))
@@ -394,8 +395,6 @@ struct SettingsResp {
     close_to_tray: bool,
     #[serde(rename = "githubPAC")]
     github_pac: bool,
-    /// git 加速独立开关。
-    git_accel: bool,
     download_path: String,
     download_done_hide_window: bool,
     download_open_page: bool,
@@ -409,7 +408,6 @@ async fn api_settings() -> Response {
         autostart: settings::autostart::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
-        git_accel: settings::git_accel(),
         download_path: settings::download_path(),
         download_done_hide_window: settings::download_done_hide_window(),
         download_open_page: settings::download_open_page(),
@@ -538,19 +536,38 @@ async fn api_download_path(axum::Json(body): axum::Json<PathBody>) -> Response {
 
 /// 下载页手输 URL 交给内置下载器。
 #[derive(Deserialize)]
-struct DownloadStartBody {
+struct UrlBody {
     url: String,
 }
 
 async fn api_download_start(
     State(st): State<Arc<App>>,
-    axum::Json(body): axum::Json<DownloadStartBody>,
+    axum::Json(body): axum::Json<UrlBody>,
 ) -> Response {
     let url = body.url.trim();
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return err_json("URL 须以 http(s):// 开头");
     }
     match crate::server::mitm::download::start(url.to_string(), false, st.logs.log_fn()) {
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
+    }
+}
+
+/// 下载页“克隆仓库”：带临时代理参数调 git clone。
+async fn api_clone_start(axum::Json(body): axum::Json<UrlBody>) -> Response {
+    match crate::gitclone::start(body.url.trim()) {
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
+    }
+}
+
+async fn api_clone_status() -> Response {
+    write_json(&crate::gitclone::status())
+}
+
+async fn api_clone_cancel() -> Response {
+    match crate::gitclone::cancel() {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }
@@ -614,28 +631,5 @@ async fn api_github_pac(
             "代理未运行, 未接管"
         }
     ));
-    ok_json()
-}
-
-/// git 加速开关：开=注入 git 代理与 CA,关=还原；与分流开关相互独立。
-async fn api_git_accel(
-    State(st): State<Arc<App>>,
-    axum::Json(body): axum::Json<OnBody>,
-) -> Response {
-    if let Err(e) = settings::set_git_accel(body.on) {
-        return err_json(e);
-    }
-    if body.on {
-        if crate::server::running() {
-            let note = settings::git::ensure_git_proxy();
-            st.logs.log(&format!("git 加速: {note}"));
-        } else {
-            st.logs
-                .log("git 加速: 已开启, 代理未运行, 下次启动自动注入");
-        }
-    } else {
-        let note = settings::git::remove_git_proxy();
-        st.logs.log(&format!("git 加速: {note}"));
-    }
     ok_json()
 }

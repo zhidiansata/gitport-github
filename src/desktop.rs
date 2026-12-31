@@ -714,8 +714,7 @@ pub struct DesktopArgs {
     pub url: String,
     pub log: LogFn,
     pub open_window: bool, // false = -tray：等托盘点击再开
-    /// true=正常退出(托盘退出/关窗);false=关机、注销等被动退出。
-    pub on_quit: Arc<dyn Fn(bool) + Send + Sync>,
+    pub on_quit: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub fn run(args: DesktopArgs) -> ! {
@@ -743,7 +742,7 @@ pub fn run(args: DesktopArgs) -> ! {
             save_window_rect(&slot2);
             // 先释放 WebView2，用户数据目录才会解锁。
             clear_slot(&slot2);
-            (on_quit2)(true); // 用户主动退出：撤系统代理、还原 git、停代理核心
+            (on_quit2)(); // 用户主动退出：撤系统代理、停代理核心
             *cf = ControlFlow::Exit;
         }
     };
@@ -803,10 +802,10 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::LoopDestroyed => {
-                // 关机或注销：还原系统代理但不碰 git(零 git 子进程, 防关机弹窗)。
+                // 关机或注销：还原系统代理。
                 if !quitting.swap(true, Ordering::SeqCst) {
                     save_window_rect(&slot);
-                    (on_quit)(false);
+                    (on_quit)();
                 }
             }
             Event::WindowEvent {

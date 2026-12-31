@@ -4,6 +4,7 @@
 mod base;
 mod certgen;
 mod desktop;
+mod gitclone;
 mod logger;
 mod pool;
 mod robot;
@@ -27,6 +28,7 @@ fn main() {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     if crashed.is_err() {
         let _ = settings::sysproxy::remove_system_proxy();
+        crate::gitclone::kill_on_exit();
         settings::flush();
     }
 }
@@ -125,14 +127,8 @@ fn run() {
         log_fn(&format!("代理启动失败: {e}"));
     } else if no_pac {
         log_fn(&format!("[启动] -nopac: 不接管系统代理"));
-    } else {
-        if let Err(e) = settings::sysproxy::ensure_system_proxy() {
-            log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
-        }
-        if settings::git_accel() {
-            let note = settings::git::ensure_git_proxy();
-            log_fn(&format!("[启动] git 加速: {note}"));
-        }
+    } else if let Err(e) = settings::sysproxy::ensure_system_proxy() {
+        log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
     }
     let t_proxy = t0.elapsed();
 
@@ -180,13 +176,10 @@ fn run() {
         }
     }
 
-    let on_quit: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |normal: bool| {
+    let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // 系统代理还原失败必须留痕。
         let _ = settings::sysproxy::remove_system_proxy();
-        // 仅正常退出还原 git;关机/注销路径零 git 子进程(防关机弹窗), 残留由下次启动自愈。
-        if normal {
-            settings::git::remove_git_proxy();
-        }
+        crate::gitclone::kill_on_exit();
         settings::flush();
         let rt = rt.clone();
         std::thread::spawn(move || {

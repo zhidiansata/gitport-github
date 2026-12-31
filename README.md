@@ -1,6 +1,6 @@
 # gitport-github
 
-Windows 本地 GitHub 加速代理：按 `routes.json` 给 GitHub 系域名选 IP，可选 MITM 与系统 PAC、git 接管。
+Windows 本地 GitHub 加速代理：按 `routes.json` 给 GitHub 系域名选 IP，可选 MITM 与系统 PAC；下载页支持带临时代理参数克隆仓库，不改 git 全局配置。
 
 ## 为加速做了什么
 
@@ -48,7 +48,7 @@ gitport-github.exe [-port 7810] [-webui 7811] [-tray] [-headless]
 
 | 开关 | 默认 | 打开后写什么 | 怎么撤 |
 | --- | --- | --- | --- |
-| 分流接管 | 关 | WinINET 连接级 PAC + `AutoConfigURL` → 本地 `proxy.pac`；同时写 git 全局 `http.proxy`/`https.proxy` 与 6 个 GitHub 域的 `sslCAInfo` | 关开关或退出：只还原自己写的项 |
+| 分流接管 | 关 | WinINET 连接级 PAC + `AutoConfigURL` → 本地 `proxy.pac` | 关开关或退出：只还原自己写的项 |
 | MITM | 关 | `ca.crt` 装入**当前用户**受信任根 | 证书管理器删除 `GitPort Root`；`ca.key` 在 exe 目录 |
 | 关窗到托盘 | 关 | 关窗口不退出 | 关掉即可 |
 | 开机自启 | 关 | `HKCU\...\Run` 一项（`"exe路径" -tray`） | 关掉即删 |
