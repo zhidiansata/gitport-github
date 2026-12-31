@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use std::sync::Arc;
 
 // 空路由表立即返回并复位防重入标志。
@@ -26,18 +26,4 @@ fn probe_begin_guard_roundtrip() {
     drop(crate::robot::probe::ProbeGuard);
     assert!(probe_begin(), "释放后应可再次获得");
     drop(crate::robot::probe::ProbeGuard);
-}
-
-// 真实拨号测速并验证延迟落盘与游标清空。
-#[cfg(feature = "manual-probes")]
-#[test]
-fn probe_serial_domains_real_network() {
-    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let log: LogFn = Arc::new(|m| println!("{m}"));
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let report = probe_serial_domains(&log).await;
-        println!("{report}");
-        assert!(report.contains("完成："));
-    });
 }

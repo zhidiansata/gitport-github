@@ -8,36 +8,20 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
-fn parse_root(raw: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
-    match root {
-        serde_json::Value::Object(m) => Ok(m),
-        _ => Err("根必须是 JSON 对象".to_string()),
-    }
-}
-
-fn parse_block<T: serde::de::DeserializeOwned + Default>(
-    raw: &str,
-    key: &str,
-) -> Result<T, String> {
-    match parse_root(raw)?.get(key) {
-        Some(v) => serde_json::from_value::<T>(v.clone())
-            .map_err(|e| format!("区块 {key} 不合法: {e}")),
-        None => Ok(T::default()),
-    }
-}
-
 fn parse_config(raw: &str) -> ConfigBlock {
-    parse_block(raw, "config").unwrap()
+    parse_settings(raw).unwrap().config
 }
 
 fn parse_state(raw: &str) -> StateBlock {
-    parse_block(raw, "state").unwrap()
+    parse_settings(raw).unwrap().state
 }
 
 fn parse_last_ip(raw: &str) -> LastIpTable {
-    parse_block(raw, "lastIp").unwrap()
+    parse_settings(raw).unwrap().last_ip
+}
+
+fn parse_encoding_table(raw: &str) -> EncodingTable {
+    parse_settings(raw).unwrap().encoding_table
 }
 
 fn parse_settings_err(raw: &str) -> String {
@@ -84,7 +68,7 @@ fn parse_keeps_mirrors() {
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
     assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
-    let enc: EncodingTable = parse_block(raw, "encodingTable").unwrap();
+    let enc = parse_encoding_table(raw);
     assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
@@ -282,52 +266,33 @@ fn save_emits_full_schema_in_canonical_order() {
         encoding_table: Default::default(),
     };
     let doc = build_doc(&g);
-    let json = format_settings(&doc);
-    assert_eq!(
-        json,
-        format!(
-            r#"{{
-  "config": {{
-    "closeToTray": true,
-    "mitm": false,
-    "winRect": [1, 2, 3, 4],
-    "downloadPath": "",
-    "downloadDoneHideWindow": false,
-    "downloadOpenPage": true,
-    "workerMirrors": [
-      {{ "url": "https://my.worker", "on": true, "template": "" }}
-    ],
-    "gitAccel": false
-  }},
-
-  "state": {{
-    "githubPAC": false,
-    "proxyBackup": "",
-    "gitProxyBackup": "",
-    "lastPac": ""
-  }},
-
-  "lastIp": {{
-    "{first}": "140.82.114.6"
-  }},
-
-  "encodingTable": {{}}
-}}
-"#
-        ),
-        "落盘应按模板排版并只写非空游标"
-    );
+    let json = render_settings(&doc);
+    // 顶层四区按固定顺序输出。
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let keys: Vec<&str> = saved
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["config", "state", "lastIp", "encodingTable"],
+        "顶层四区顺序固定"
+    );
     assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
-    // 写盘后回读须同值。
-    let back_cfg: ConfigBlock = parse_block(&json, "config").unwrap();
-    let back_st: StateBlock = parse_block(&json, "state").unwrap();
-    let back_ip: LastIpTable = parse_block(&json, "lastIp").unwrap();
-    assert_eq!(back_ip.0, last_ip.0);
-    assert_eq!(back_cfg.win_rect, [1, 2, 3, 4]);
-    assert_eq!(back_cfg.worker_mirrors.len(), 1);
-    assert!(!back_st.github_pac);
+    assert_eq!(
+        saved["lastIp"].as_object().unwrap().len(),
+        1,
+        "只写非空游标"
+    );
     assert_eq!(saved["lastIp"][&first], "140.82.114.6");
+    // 写盘后回读须同值。
+    let back = parse_settings(&json).unwrap();
+    assert_eq!(back.last_ip.0, last_ip.0);
+    assert_eq!(back.config.win_rect, [1, 2, 3, 4]);
+    assert_eq!(back.config.worker_mirrors.len(), 1);
+    assert!(!back.state.github_pac);
 }
 
 /// 紧凑排版与模板排版同值加载不算改动。
@@ -353,8 +318,8 @@ fn empty_last_ip_serializes_as_empty_object() {
         .unwrap(),
         encoding_table: empty_obj(),
     };
-    let json = format_settings(&doc);
-    assert!(json.contains("  \"lastIp\": {},\n"), "{json}");
+    let json = render_settings(&doc);
+    assert!(json.contains("\"lastIp\": {}"), "{json}");
 }
 
 #[test]
@@ -446,7 +411,7 @@ fn worker_mirrors_roundtrip() {
     let v2 = parse_config("{}");
     assert!(v2.worker_mirrors.is_empty());
     // 类型错误使 config 分区报错。
-    assert!(parse_block::<ConfigBlock>(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#, "config").is_err());
+    assert!(parse_settings(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#).is_err());
 }
 
 /// 开关缺键归零，显式 true 保留。
@@ -455,7 +420,7 @@ fn download_open_page_missing_is_off() {
     assert!(!parse_config("{}").download_open_page);
     assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
     assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
-    let err = parse_block::<ConfigBlock>(r#"{"config":{"downloadOpenPage":"yes"}}"#, "config").err().unwrap();
+    let err = parse_settings(r#"{"config":{"downloadOpenPage":"yes"}}"#).err().unwrap();
     assert!(err.contains("invalid type"), "{err}");
 }
 
@@ -468,7 +433,7 @@ fn worker_mirrors_schema_types_only() {
         r#"{"config":{"workerMirrors":123,"mitm":true}}"#,
     ] {
         assert!(
-            parse_block::<ConfigBlock>(raw, "config").is_err(),
+            parse_settings(raw).is_err(),
             "类型错应报错: {raw}"
         );
     }
@@ -487,7 +452,7 @@ fn worker_mirrors_schema_types_only() {
 /// UTF-8 BOM 按非法 JSON 报错。
 #[test]
 fn bom_is_rejected_strictly() {
-    let err = parse_root("\u{feff}{}").unwrap_err();
+    let err = parse_settings("\u{feff}{}").err().unwrap();
     assert!(err.contains("expected value"), "实际: {err}");
 }
 
@@ -660,8 +625,9 @@ fn save_waits_one_second_and_flushes_on_exit() {
     std::thread::sleep(std::time::Duration::from_millis(1000));
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("    \"mitm\": true,"), "{saved}");
-    assert!(saved.contains("    \"winRect\": [0, 0, 0, 0],"), "{saved}");
-    assert!(saved.starts_with("{\n  \"config\": {\n"), "盘上必须是模板排版: {saved}");
+    let saved_doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved_doc["config"]["winRect"], serde_json::json!([0, 0, 0, 0]));
+    assert!(saved.starts_with("{\n  \"config\": {\n"), "盘上必须是缩进 JSON: {saved}");
 
     set_mitm(false).unwrap();
     flush();

@@ -100,65 +100,30 @@ async fn local_guard(req: axum::extract::Request, next: axum::middleware::Next) 
 }
 
 pub async fn serve(app: Arc<App>) -> Result<(), String> {
+    use axum::routing::{get, post};
     let router = axum::Router::new()
-        .route("/", axum::routing::get(index))
-        .route("/style.css", axum::routing::get(style))
-        .route("/app.js", axum::routing::get(app_js))
-        .route("/proxy.pac", axum::routing::get(proxy_pac))
-        .route("/api/status", axum::routing::get(api_status))
-        .route("/api/logs", axum::routing::get(api_logs))
-        .route("/api/logs/clear", axum::routing::post(api_logs_clear))
-        .route("/api/mitm", axum::routing::post(api_mitm))
-        .route("/api/settings", axum::routing::get(api_settings))
-        .route(
-            "/api/settings/autostart",
-            axum::routing::post(api_autostart),
-        )
-        .route(
-            "/api/settings/closeToTray",
-            axum::routing::post(api_close_to_tray),
-        )
-        .route(
-            "/api/settings/downloadDoneHide",
-            axum::routing::post(api_download_done_hide),
-        )
-        .route(
-            "/api/settings/downloadOpen",
-            axum::routing::post(api_download_open),
-        )
-        .route(
-            "/api/settings/downloadPath",
-            axum::routing::post(api_download_path),
-        )
-        .route(
-            "/api/download",
-            axum::routing::post(api_download_start).get(api_download_status),
-        )
-        .route(
-            "/api/download/pick-folder",
-            axum::routing::post(api_pick_folder),
-        )
-        .route(
-            "/api/download/open-folder",
-            axum::routing::post(api_open_folder),
-        )
-        .route(
-            "/api/settings/workerMirrors",
-            axum::routing::post(api_worker_mirrors),
-        )
-        .route(
-            "/api/settings/githubPAC",
-            axum::routing::post(api_github_pac),
-        )
-        .route(
-            "/api/settings/gitAccel",
-            axum::routing::post(api_git_accel),
-        )
-        .route("/api/show", axum::routing::post(api_show))
-        .route(
-            "/api/probe",
-            axum::routing::get(api_probe_status).post(api_probe),
-        )
+        .route("/", get(index))
+        .route("/style.css", get(style))
+        .route("/app.js", get(app_js))
+        .route("/proxy.pac", get(proxy_pac))
+        .route("/api/status", get(api_status))
+        .route("/api/logs", get(api_logs))
+        .route("/api/logs/clear", post(api_logs_clear))
+        .route("/api/mitm", post(api_mitm))
+        .route("/api/settings", get(api_settings))
+        .route("/api/settings/autostart", post(api_autostart))
+        .route("/api/settings/closeToTray", post(api_close_to_tray))
+        .route("/api/settings/downloadDoneHide", post(api_download_done_hide))
+        .route("/api/settings/downloadOpen", post(api_download_open))
+        .route("/api/settings/downloadPath", post(api_download_path))
+        .route("/api/download", post(api_download_start).get(api_download_status))
+        .route("/api/download/pick-folder", post(api_pick_folder))
+        .route("/api/download/open-folder", post(api_open_folder))
+        .route("/api/settings/workerMirrors", post(api_worker_mirrors))
+        .route("/api/settings/githubPAC", post(api_github_pac))
+        .route("/api/settings/gitAccel", post(api_git_accel))
+        .route("/api/show", post(api_show))
+        .route("/api/probe", get(api_probe_status).post(api_probe))
         .with_state(app.clone())
         .layer(axum::middleware::from_fn(local_guard));
     let port = base::webui_port();

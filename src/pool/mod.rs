@@ -221,11 +221,6 @@ pub async fn get_or_build(
     host: &str,
     log: &LogFn,
 ) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
-    // 池内命中即复用，h2 会在服务端配额上排队。
-    if let Some(up) = ledger::cached_for_host(host) {
-        return Ok((up, false));
-    }
-
     // 排队等待在途建造，唤醒后双检。
     let gate = build_lock(host);
     let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
