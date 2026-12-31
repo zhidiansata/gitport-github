@@ -118,9 +118,8 @@ async fn doh_json_query(
     name: &str,
     rr: u16,
 ) -> Result<String, String> {
-    use crate::pool::ledger::H2Upstream;
-    use crate::server::upstream::empty_body;
-    use crate::server::upstream::h2_send;
+    use crate::h2client::{empty_body, h2_send};
+    use crate::pool::{self as ledger, H2Upstream};
     use http_body_util::BodyExt;
     let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
@@ -141,10 +140,16 @@ async fn doh_json_query(
         .await
         .map_err(|_| format!("DoH {ip} h2 握手超时"))?
         .map_err(|e| format!("DoH {ip} h2 握手失败: {e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
     let up = H2Upstream::new(ip.to_string(), Vec::new(), send);
+    // 看护交给连接驱动：对端关闭或主动关闭即退出。
+    ledger::spawn_conn_driver(ledger::ConnDriver {
+        ip: up.ip.clone(),
+        id: up.id,
+        conn,
+        session: false,
+        close: up.close.clone(),
+        log: std::sync::Arc::new(|_: &str| {}),
+    });
     // h2 从 URI 取 :authority 和 :path。
     let req = hyper::Request::builder()
         .method(http::Method::GET)

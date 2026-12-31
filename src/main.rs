@@ -4,7 +4,9 @@
 mod base;
 mod certgen;
 mod desktop;
+mod encoding;
 mod gitclone;
+mod h2client;
 mod logger;
 mod pool;
 mod robot;

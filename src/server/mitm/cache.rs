@@ -345,7 +345,7 @@ async fn pull_asset(
     referer: Option<&str>,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _fresh) = crate::pool::get_or_build(host, log)
+    let (up, _fresh) = crate::robot::get_or_build(host, log)
         .await
         .map_err(|e| format!("要通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {
@@ -364,7 +364,7 @@ fn hash_name(url: &str) -> String {
 }
 
 fn load_entry(path: &Path) -> Result<Cached, String> {
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = Bytes::from(std::fs::read(path).map_err(|e| e.to_string())?);
     if raw.len() < 4 {
         return Err("文件过短".to_string());
     }
@@ -374,7 +374,8 @@ fn load_entry(path: &Path) -> Result<Cached, String> {
     }
     let hdrs: Vec<Vec<String>> =
         serde_json::from_slice(&raw[4..4 + hlen]).map_err(|e| format!("头 JSON 解析失败: {e}"))?;
-    let body = Bytes::copy_from_slice(&raw[4 + hlen..]);
+    // 正文按切片共享同一块内存，不再复制。
+    let body = raw.slice(4 + hlen..);
     Ok(Cached { hdrs, body })
 }
 

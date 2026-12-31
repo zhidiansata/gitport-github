@@ -9,68 +9,7 @@ use crate::base::lock;
 pub(crate) mod autostart;
 pub(crate) mod sysproxy;
 
-/// 域名压缩能力，Any 表示未知且不落盘。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Encoding {
-    Br,
-    Zstd,
-    Gzip,
-    Deflate,
-    /// 未知：全发常见编码并观察结果。
-    Any,
-}
-
-impl Encoding {
-    /// 枚举对应的配置码；Any 无码。
-    pub fn code(self) -> Option<&'static str> {
-        match self {
-            Encoding::Br => Some("br"),
-            Encoding::Zstd => Some("zstd"),
-            Encoding::Gzip => Some("gzip"),
-            Encoding::Deflate => Some("deflate"),
-            Encoding::Any => None,
-        }
-    }
-
-    /// 配置码精确转枚举，未知返回 Any。
-    pub fn from_code(code: &str) -> Encoding {
-        match code {
-            "br" => Encoding::Br,
-            "zstd" => Encoding::Zstd,
-            "gzip" => Encoding::Gzip,
-            "deflate" => Encoding::Deflate,
-            _ => Encoding::Any,
-        }
-    }
-
-    /// 按标记与客户端能力取交集生成 accept-encoding。
-    pub fn accept_value(
-        self,
-        client_br: bool,
-        client_zstd: bool,
-        client_gzip: bool,
-        client_deflate: bool,
-    ) -> Option<String> {
-        let caps = [
-            (Encoding::Br, client_br),
-            (Encoding::Zstd, client_zstd),
-            (Encoding::Gzip, client_gzip),
-            (Encoding::Deflate, client_deflate),
-        ];
-        if self == Encoding::Any {
-            let got: Vec<&str> = caps
-                .iter()
-                .filter(|(_, ok)| *ok)
-                .filter_map(|(e, _)| e.code())
-                .collect();
-            return (!got.is_empty()).then(|| got.join(", "));
-        }
-        caps.iter()
-            .find(|(e, ok)| *e == self && *ok)
-            .and_then(|(e, _)| e.code())
-            .map(str::to_string)
-    }
-}
+pub use crate::encoding::Encoding;
 
 /// 镜像条目：地址、开关与 URL 模板，代码不内置种子表。
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -252,45 +191,8 @@ pub fn set_light_theme(on: bool) -> Result<(), String> {
     update_config(|c| c.light_theme, |c, v| c.light_theme = v, on)
 }
 
-/// 串发游标表，丢弃空值、表外旧键并按路由键排序。
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-struct LastIpTable(Vec<(String, String)>);
-
-impl LastIpTable {
-    fn from_marks(marks: impl IntoIterator<Item = (String, String)>) -> Self {
-        let marks: Vec<(String, String)> = marks
-            .into_iter()
-            .filter(|(_, ip)| !ip.is_empty())
-            .collect();
-        let keys = crate::robot::route::cursor_keys();
-        if keys.is_empty() {
-            return LastIpTable(marks);
-        }
-        let mut pending: HashMap<String, String> = marks.into_iter().collect();
-        let rows = keys
-            .into_iter()
-            .filter_map(|key| pending.remove(&key).map(|ip| (key, ip)))
-            .collect();
-        LastIpTable(rows)
-    }
-}
-
-impl Serialize for LastIpTable {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(
-            self.0
-                .iter()
-                .filter(|(_, ip)| !ip.is_empty())
-                .map(|(k, v)| (k, v)),
-        )
-    }
-}
-
-impl<'de> Deserialize<'de> for LastIpTable {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(Self::from_marks(HashMap::<String, String>::deserialize(d)?))
-    }
-}
+/// 串发游标表由 robot::cursor 持有，这里转出供设置层与测试使用。
+pub(crate) use crate::robot::cursor::LastIpTable;
 
 /// 清洗并校验镜像地址。
 fn sanitize_mirror_url(raw: &str) -> Option<String> {

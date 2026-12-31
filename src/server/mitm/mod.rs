@@ -2,7 +2,7 @@
 use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::base;
-use crate::pool;
+use crate::robot;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode};
@@ -260,12 +260,12 @@ async fn stream_passthrough(
     let t0 = Instant::now();
     let mut body = Some(body);
     let (fut, send, guard, up) = 'conn: {
-        let cached = crate::pool::ledger::cached_for_host(host);
+        let cached = crate::pool::cached_for_host(host);
         if let Some(up) = cached {
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    pool::note_failure(host, &up.ip, Some(up.id)).await;
+                    robot::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
@@ -275,7 +275,7 @@ async fn stream_passthrough(
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    pool::note_failure(host, &up.ip, Some(up.id)).await;
+                    robot::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },

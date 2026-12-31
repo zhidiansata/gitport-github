@@ -1,4 +1,4 @@
-//! h2 通道账本：按使用说明分配连接，闲置自动焚毁。
+//! 连接池：只做通道账本（收录、查找、摘除与闲置退役）。
 
 use crate::base::{lock, now_ms, LogFn};
 use bytes::Bytes;
@@ -56,11 +56,13 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 按使用说明匹配可用通道，表外 host 走精确相等。
+/// 按使用说明匹配可用通道，命中即刷新 last_used；表外 host 走精确相等。
 pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
-    let g = lock(conn_pool());
-    for c in g.values() {
+    let mut g = lock(conn_pool());
+    let now = now_secs();
+    for c in g.values_mut() {
         if c.up.hosts.iter().any(|h| crate::robot::route::rule_matches_host(h, host)) {
+            c.last_used = now;
             return Some(c.up.clone());
         }
     }
@@ -149,6 +151,46 @@ where
     });
 }
 
+/* ---------- per-host 建造登记（同 host 只放一个拨号，其余排队） ---------- */
+
+/// per-host 建造锁表容量上限。
+const BUILD_LOCK_CAP: usize = 1024;
+
+/// per-host 建造锁：未命中只放一个拨号，其余在此排队。
+static BUILD_LOCKS: std::sync::OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::OnceLock::new();
+
+fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut g = BUILD_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if g.len() >= BUILD_LOCK_CAP {
+        // 只保留仍被引用的锁。
+        g.retain(|_, l| Arc::strong_count(l) > 1);
+    }
+    g.entry(host.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 等轮到我来建这个 host 的通道；守卫析构即放锁，不设超时。
+pub async fn wait_host_turn(host: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    build_lock(host).lock_owned().await
+}
+
+/// 串行执行测试，避免争用全局路由表。
 #[cfg(test)]
-#[path = "../tests/server/upstream_conn_slot_tests.rs"]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+#[path = "tests/server/upstream_conn_slot_tests.rs"]
+mod conn_slot_tests;
+
+#[cfg(test)]
+#[path = "tests/pool/dial_tests.rs"]
+mod dial_tests;
+
+#[cfg(test)]
+#[path = "tests/pool/mod.rs"]
 mod tests;
