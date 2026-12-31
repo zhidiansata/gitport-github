@@ -63,7 +63,7 @@ pub(in crate::server::mitm) async fn deliver(
         })
         .collect();
     let pulled = async {
-        let (up, _fresh) = crate::robot::get_or_build(host, log).await?;
+        let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
         fetch_bytes(&up, host, log, &url, referer.as_deref(), &conds).await
     }
     .await;

@@ -345,7 +345,7 @@ async fn pull_asset(
     referer: Option<&str>,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _fresh) = crate::robot::get_or_build(host, log)
+    let (up, _fresh) = crate::pool::get_or_build(host, log)
         .await
         .map_err(|e| format!("要通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {

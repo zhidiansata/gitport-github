@@ -1,7 +1,6 @@
 //! 总机：URL 级分诊入口，分流下载、缓存或直连。
 use super::super::upstream::{self, empty_body, BoxBody, REQUEST_BUDGET};
 use super::{cache, gh_defuse, mitm_unavailable, UpstreamInfo};
-use crate::robot;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -142,7 +141,7 @@ pub(super) async fn get_direct(
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
     let budget = request_budget(host);
-    let (mut up, mut fresh) = robot::get_or_build(host, log).await?;
+    let (mut up, mut fresh) = crate::pool::get_or_build(host, log).await?;
     let mut retried = false;
     let mut fresh_retried = false;
     loop {
@@ -157,13 +156,13 @@ pub(super) async fn get_direct(
                 let ip = up.ip.clone();
                 // 421 时拆通道、清游标并沉底该 IP。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    robot::note_failure(host, &ip, Some(id)).await;
+                    crate::pool::note_failure(host, &ip, Some(id)).await;
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
                         return Err("421 边缘连续拒绝".to_string());
                     }
                     retried = true;
-                    (up, fresh) = robot::get_or_build(host, log).await?;
+                    (up, fresh) = crate::pool::get_or_build(host, log).await?;
                     continue;
                 }
                 // 首次得知压缩能力时记表，已有结论不覆盖，失败响应不观察。
@@ -181,7 +180,7 @@ pub(super) async fn get_direct(
             }
             Err(e) => {
                 // 通道失败统一摘通道、清游标并沉底延迟。
-                robot::note_failure(host, &up.ip, Some(up.id)).await;
+                crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
                 if fresh {
                     (log)(&format!(
                         "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",
@@ -207,7 +206,7 @@ pub(super) async fn get_direct(
                 } else {
                     retried = true;
                 }
-                (up, fresh) = robot::get_or_build(host, log).await?;
+                (up, fresh) = crate::pool::get_or_build(host, log).await?;
             }
         }
     }

@@ -1,6 +1,5 @@
-//! 通道搭建机器人：拨号调度与 h2 建通道；IP 测速见 probe 子模块。
+//! 通道搭建机器人：拨号调度与 h2 握手；只产出新连接，不碰通道池。
 
-pub mod acquire;
 pub mod cursor;
 pub mod hands;
 pub mod probe;
@@ -8,13 +7,12 @@ pub mod resolve;
 pub mod route;
 pub mod route_store;
 
-pub use acquire::{get_or_build, note_failure};
 pub use cursor::{clear_cursors, cursor_clear, cursor_note};
 pub(crate) use cursor::{cursor_commit, cursor_for, serial_install};
 #[cfg(test)]
 pub(crate) use cursor::cursor_of;
 
-use crate::pool::{self as ledger, H2Upstream};
+use crate::pool::H2Upstream;
 use crate::settings;
 use crate::base::{lock, LogFn};
 use hands::Dialed;
@@ -166,7 +164,8 @@ pub async fn serial_dial_skip(
                             }
                         }
                         // 游标失败则清游标并沉底延迟，转入第二段。
-                        note_failure(host, &cursor_ip, None).await;
+                        cursor_clear(host);
+                        route::set_latency(&cursor_ip, 0);
                     }
                 }
             }
@@ -260,47 +259,19 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
 
 /* ---------- h2 通道诞生 ---------- */
 
-/// h2 握手配置：最大流窗口并限时。
-async fn h2_handshake<T>(
-    io: T,
-    tag: &str,
-) -> Result<
-    (
-        h2::client::SendRequest<bytes::Bytes>,
-        h2::client::Connection<T, bytes::Bytes>,
-    ),
-    String,
->
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
-    let mut cb = h2::client::Builder::new();
-    cb.initial_window_size(h2_window)
-        .initial_connection_window_size(h2_window);
-    let (send, conn) = tokio::time::timeout(
-        std::time::Duration::from_secs(crate::base::H2_HANDSHAKE_TIMEOUT_SECS),
-        cb.handshake(io),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "h2 握手超时({}s): {tag}",
-            crate::base::H2_HANDSHAKE_TIMEOUT_SECS
-        )
-    })?
-    .map_err(|e| format!("h2 握手失败({tag}): {e}"))?;
-    Ok((send, conn))
+/// 新建 h2 通道的成品：已握手，未入池、未起看护。
+pub(crate) struct DialedConn {
+    pub(crate) ip: String,
+    /// 可服务的 host 名单（表内域名带节点声明的全部 host）。
+    pub(crate) hosts: Vec<String>,
+    pub(crate) session: bool,
+    pub(crate) send: h2::client::SendRequest<bytes::Bytes>,
+    pub(crate) conn: crate::h2client::H2Conn,
 }
 
-/// 完成 h2 握手并启动看护任务。
-async fn h2_from_dialed(
-    host: &str,
-    conn_io: Dialed,
-    ip: &str,
-    log: &LogFn,
-) -> Result<H2Upstream, String> {
-    let (send, conn) = h2_handshake(conn_io, host).await?;
+/// 完成 h2 握手，产出新连接（看护与入账由调用方负责）。
+async fn h2_from_dialed(host: &str, conn_io: Dialed, ip: &str) -> Result<DialedConn, String> {
+    let (send, conn) = crate::h2client::h2_handshake(conn_io, host).await?;
     let session = !route::is_content(host);
     // 表内域名带节点声明的全部 host，表外只有当前 host。
     let hosts = if route::route_for(host).is_some() {
@@ -308,23 +279,19 @@ async fn h2_from_dialed(
     } else {
         vec![host.to_string()]
     };
-    // 建连时定下通道 id，由其任务管理生命周期。
-    let up = H2Upstream::new(ip.to_string(), hosts, send);
-    ledger::spawn_conn_driver(ledger::ConnDriver {
-        ip: up.ip.clone(),
-        id: up.id,
-        conn,
+    Ok(DialedConn {
+        ip: ip.to_string(),
+        hosts,
         session,
-        close: up.close.clone(),
-        log: log.clone(),
-    });
-    Ok(up)
+        send,
+        conn,
+    })
 }
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
-/// 单通道拨号，pool=false 时不进公共池。
-pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
+/// 单通道拨号，产出新连接（不入池）。
+async fn h2_dial(host: &str, log: &LogFn) -> Result<DialedConn, String> {
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
@@ -335,23 +302,20 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, pool: bool) -> Result<H2Ups
     )
     .await?;
     let dial_ms = t_dial.elapsed().as_millis();
-    let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 默认先入库再交付。
-    let up = if pool { ledger::store_h2(up) } else { up };
+    let dc = h2_from_dialed(host, conn_io, &ip).await?;
     // ECH 腿按实际候选打标。
     let via_ech = cursor_ech(host, &ip).is_some();
     (log)(&format!(
         "[建连] {host} <- {ip} {}拨{dial_ms}ms",
         if via_ech { "(ECH 双信封) " } else { "" }
     ));
-    Ok(up)
+    Ok(dc)
 }
 
 /// 竞速腿携带实测拨号耗时。
-pub(crate) struct RaceLeg {
-    pub ip: String,
-    pub dial_ms: u64,
-    up: H2Upstream,
+struct RaceLeg {
+    dial_ms: u64,
+    dc: DialedConn,
 }
 
 /// 竞速总时限 8s。
@@ -359,16 +323,12 @@ const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：每 IP 一腿并发，首胜即收（未决腿随丢弃即时取消）。
 /// 竞速窗口固定 8s。
-async fn race_build(
-    host: &str,
-    log: &LogFn,
-    pool: bool,
-) -> Result<H2Upstream, String> {
+async fn race_build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
     use hands::dial_one;
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条时退回串发。
-        return h2_dial(host, log, pool).await;
+        return h2_dial(host, log).await;
     }
     // 每腿自带认领守卫，取消或结束自动释放；不开任务，取消即中断拨号。
     type Leg =
@@ -381,7 +341,6 @@ async fn race_build(
         };
         started += 1;
         let host2 = host.to_string();
-        let log2 = log.clone();
         legs.push(Box::pin(async move {
             let _claim = claim;
             let t0 = Instant::now();
@@ -389,14 +348,10 @@ async fn race_build(
                 .await
                 .map_err(|e| format!("{} 拨号失败({e})", node.ip))?;
             let dial_ms = t0.elapsed().as_millis() as u64;
-            let up = h2_from_dialed(&host2, conn, &node.ip, &log2)
+            let dc = h2_from_dialed(&host2, conn, &node.ip)
                 .await
                 .map_err(|e| format!("{} h2 失败({e})", node.ip))?;
-            Ok(RaceLeg {
-                ip: node.ip.clone(),
-                dial_ms,
-                up,
-            })
+            Ok(RaceLeg { dial_ms, dc })
         }));
     }
     if legs.is_empty() {
@@ -407,19 +362,13 @@ async fn race_build(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
     match tokio::time::timeout_at(deadline, futures_util::future::select_ok(legs)).await {
         Ok(Ok((leg, losers))) => {
-            // 同时建成的落败腿立即断开；未决腿随丢弃取消，绝不入池。
-            let waker = futures_util::task::noop_waker();
-            let mut cx = std::task::Context::from_waker(&waker);
-            for mut f in losers {
-                if let std::task::Poll::Ready(Ok(lost)) = f.as_mut().poll(&mut cx) {
-                    lost.up.close.notify_one();
-                }
-            }
+            // 落败腿随丢弃断开：连接未入池，丢掉即关。
+            drop(losers);
             (log)(&format!(
                 "[建连] {host} 竞速首胜 {} 拨{}ms({} 路试)",
-                leg.ip, leg.dial_ms, started
+                leg.dc.ip, leg.dial_ms, started
             ));
-            Ok(if pool { ledger::store_h2(leg.up) } else { leg.up })
+            Ok(leg.dc)
         }
         // 全灭：select_ok 返回最后一个错误。
         Ok(Err(e)) => Err(e),
@@ -427,41 +376,53 @@ async fn race_build(
     }
 }
 
-/// 下载器来源拨号入口：表外标记直走系统 DNS，其余按表内域名拨号。
+/// 下载器来源拨号入口：表外标记直走系统 DNS，其余按表内域名拨号；不入公共池。
 pub(crate) async fn dial_source(
     host: &str,
     log: &LogFn,
     off_table: bool,
 ) -> Result<H2Upstream, String> {
-    if off_table {
-        return dial_off_table(host, log).await;
-    }
-    build(host, log, false)
-        .await
-        .map_err(|e| format!("直连建连({host}): {e}"))
+    let dc = if off_table {
+        dial_off_table(host).await?
+    } else {
+        build(host, log)
+            .await
+            .map_err(|e| format!("直连建连({host}): {e}"))?
+    };
+    Ok(unpooled_conn(dc, log))
 }
 
-/// 表外镜像域名：系统 DNS 解析、SNI TLS、h2 握手并起连接看护。
-async fn dial_off_table(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+/// 表外镜像域名：系统 DNS 解析、SNI TLS、h2 握手。
+async fn dial_off_table(host: &str) -> Result<DialedConn, String> {
     let tls = hands::dial_host(host)
         .await
         .map_err(|e| format!("镜像 TLS 握手失败({host}): {e}"))?;
-    let (send, conn) = h2_handshake(tls, host).await?;
-    let up = H2Upstream::new(host.to_string(), vec![host.to_string()], send);
-    ledger::spawn_conn_driver(ledger::ConnDriver {
-        ip: up.ip.clone(),
-        id: up.id,
-        conn,
+    let (send, conn) = crate::h2client::h2_handshake(tls, host).await?;
+    Ok(DialedConn {
+        ip: host.to_string(),
+        hosts: vec![host.to_string()],
         session: false,
-        close: up.close.clone(),
-        log: log.clone(),
-    });
-    Ok(up)
+        send,
+        conn,
+    })
 }
 
-/// 建连统一入口，pool=false 的通道不进公共池，由持有者关闭。
-/// 不设额外等待预算：单腿拨号由每 IP 的 TCP/TLS/h2 握手超时封顶，候选数有限。
-pub(crate) async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstream, String> {
+/// 不入池的通道：建句柄并起纯看护，连接结束即弃。
+fn unpooled_conn(dc: DialedConn, log: &LogFn) -> H2Upstream {
+    let up = H2Upstream::new(dc.ip, dc.hosts, dc.send);
+    let id = up.id;
+    let session = dc.session;
+    let log = log.clone();
+    crate::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
+        if session {
+            log(&format!("[会话通道] 未入池#{id} 断开({why})"));
+        }
+    });
+    up
+}
+
+/// 拨号建连：产出新连接，不查池不入池。
+async fn build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
@@ -469,15 +430,27 @@ pub(crate) async fn build(host: &str, log: &LogFn, pool: bool) -> Result<H2Upstr
     }
     // 内容域走竞速。
     if route::is_content(host) {
-        return race_build(host, log, pool).await;
+        return race_build(host, log).await;
     }
     // 串发建连，同 IP 全局仅一条腿。
     let host = host.to_string();
     let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &log2, pool).await });
+    let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
     handle
         .await
         .map_err(|e| format!("串发任务异常: {e}"))?
+}
+
+/// 供通道池调用的拨号入口：候选全被其他 host 认领时原地等 50ms 重查。
+pub(crate) async fn dial_channel(host: &str, log: &LogFn) -> Result<DialedConn, String> {
+    loop {
+        match build(host, log).await {
+            Err(e) if e == ERR_ALL_CLAIMED => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 #[cfg(test)]
