@@ -93,7 +93,8 @@
     "workerMirrors": [
       { "url": "https://gh-proxy.org", "on": true, "template": "{mirror}/{url}" }
     ],
-    "gitAccel": false
+    "gitAccel": false,
+    "lightTheme": false
   },
 
   "state": {
@@ -119,6 +120,7 @@
 | `config.downloadOpenPage` | bool / 模板 true，缺键 false | 浏览器转交下载开始时弹窗并切下载页 |
 | `config.workerMirrors` | 数组 / 模板预填，缺键空表 | 镜像注册表 |
 | `config.gitAccel` | bool / false | git 加速开关（与 githubPAC 独立）：开=给 git 全局配置写 http.proxy/https.proxy 和 6 个 GitHub 域名的 sslCAInfo（原代理值备份在 state.gitProxyBackup，已有 sslCAInfo 不动），关=还原 |
+| `config.lightTheme` | bool / false | 界面主题：false=暗色（默认），true=纸质白亮色；同时决定桌面窗口标题栏深浅与页面主题 |
 | `state.githubPAC` | bool / false | 分流接管：把 WinINET 连接级自动配置脚本（PAC）指向本机 /proxy.pac，关闭时只还原本程序写的值（原值备份在 state.proxyBackup） |
 | `state.proxyBackup` | 字符串 / "" | 系统代理原值备份（`http<1>https` 两段），还原后清空 |
 | `state.gitProxyBackup` | 字符串 / "" | git 全局代理原值备份 |

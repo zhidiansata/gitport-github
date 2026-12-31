@@ -122,6 +122,7 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route("/api/settings/workerMirrors", post(api_worker_mirrors))
         .route("/api/settings/githubPAC", post(api_github_pac))
         .route("/api/settings/gitAccel", post(api_git_accel))
+        .route("/api/settings/lightTheme", post(api_light_theme))
         .route("/api/show", post(api_show))
         .route("/api/probe", get(api_probe_status).post(api_probe))
         .with_state(app.clone())
@@ -155,6 +156,15 @@ fn err_json(e: impl Serialize) -> Response {
     write_json(&serde_json::json!({"ok": false, "error": e}))
 }
 
+/// 亮色主题在页面生成时直接标上，启动不先暗后亮。
+fn render_index(light: bool) -> String {
+    if light {
+        INDEX_HTML.replacen("<html lang=\"zh\">", "<html lang=\"zh\" data-theme=\"light\">", 1)
+    } else {
+        INDEX_HTML.to_string()
+    }
+}
+
 async fn index() -> Response {
     let mut headers = HeaderMap::new();
     headers.insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -170,7 +180,7 @@ async fn index() -> Response {
         "content-type",
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    (headers, INDEX_HTML).into_response()
+    (headers, render_index(settings::light_theme())).into_response()
 }
 
 /// 静态资源响应：no-cache 与 MIME。
@@ -390,6 +400,8 @@ struct SettingsResp {
     download_done_hide_window: bool,
     download_open_page: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
+    /// 亮色主题（纸质白）。
+    light_theme: bool,
 }
 
 async fn api_settings() -> Response {
@@ -402,6 +414,7 @@ async fn api_settings() -> Response {
         download_done_hide_window: settings::download_done_hide_window(),
         download_open_page: settings::download_open_page(),
         worker_mirrors: settings::worker_mirrors(),
+        light_theme: settings::light_theme(),
     })
 }
 
@@ -503,6 +516,15 @@ async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Respons
 
 async fn api_download_open(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_open_page(body.on))
+}
+
+/// 亮暗主题：保存后通知桌面切标题栏与窗口底色。
+async fn api_light_theme(axum::Json(body): axum::Json<OnBody>) -> Response {
+    if let Err(e) = settings::set_light_theme(body.on) {
+        return err_json(e);
+    }
+    crate::desktop::set_theme_via_proxy(body.on);
+    ok_json()
 }
 
 /// 修改默认下载目录。

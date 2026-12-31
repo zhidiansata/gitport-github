@@ -65,6 +65,7 @@
   <main class="main">
     <header class="topbar">
       <h1 id="pageTitle">概览</h1>
+      <button class="btn sm" id="logsClear" onclick="clearLogs()" hidden>清空</button>
     </header>
 
     <div class="views">
@@ -133,7 +134,6 @@
       <!-- 自定义镜像 -->
       <section id="view-mirrors" class="view">
         <div class="panel">
-          <h2>我的镜像</h2>
           <div id="mirrorRows"></div>
           <button class="btn primary" id="mirrorAdd" style="margin-top:12px">＋ 添加镜像</button>
         </div>
@@ -156,6 +156,15 @@
               <p>✕ 仅隐藏窗口</p>
             </div>
             <label class="switch"><input type="checkbox" id="swTray"><span class="track"></span></label>
+          </div>
+          <div class="set-row">
+            <div class="set-info">
+              <h2>主题</h2>
+            </div>
+            <div class="theme-pick" role="radiogroup" aria-label="主题">
+              <label class="theme-opt"><input type="radio" name="theme" value="dark" checked><span class="dot"></span><span class="txt">暗</span></label>
+              <label class="theme-opt"><input type="radio" name="theme" value="light"><span class="dot"></span><span class="txt">亮</span></label>
+            </div>
           </div>
         </div>
         <div class="panel">
@@ -194,16 +203,8 @@
 
       </section>
 
-      <!-- 运行日志 -->
+      <!-- 运行日志：标题行右侧“清空”，日志框直接填满 -->
       <section id="view-logs" class="view">
-        <!-- 不套外层 panel：页面标题已有“运行日志”，工具栏单列一行，日志框直接填满。 -->
-        <div class="view-toolbar">
-          <label class="check"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
-          <div class="row head-row">
-            <button class="btn sm" onclick="copyAllLogs()">复制全部</button>
-            <button class="btn sm" onclick="clearLogs()">清空</button>
-          </div>
-        </div>
         <div id="logsBox"></div>
       </section>
     </div>

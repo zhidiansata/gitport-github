@@ -488,6 +488,15 @@ pub fn set_git_accel(on: bool) -> Result<(), String> {
     update_config(|c| c.git_accel, |c, v| c.git_accel = v, on)
 }
 
+/// 亮色主题（纸质白）：false=暗色默认。
+pub fn light_theme() -> bool {
+    settings().config.light_theme
+}
+
+pub fn set_light_theme(on: bool) -> Result<(), String> {
+    update_config(|c| c.light_theme, |c, v| c.light_theme = v, on)
+}
+
 /// 串发游标表，丢弃空值、表外旧键并按路由键排序。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct LastIpTable(Vec<(String, String)>);
@@ -551,6 +560,8 @@ struct ConfigBlock {
     worker_mirrors: Vec<WorkerMirror>,
     /// git 加速独立开关:开=注入 git 代理与 CA,关=还原。
     git_accel: bool,
+    /// 亮色主题（纸质白）；false=暗色。
+    light_theme: bool,
 }
 
 /// 系统接管状态。

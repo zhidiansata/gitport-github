@@ -252,6 +252,7 @@ fn save_emits_full_schema_in_canonical_order() {
             template: String::new(),
         }],
         git_accel: false,
+        light_theme: false,
     };
     let st = StateBlock {
         github_pac: false,
@@ -421,6 +422,16 @@ fn download_open_page_missing_is_off() {
     assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
     assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
     let err = parse_settings(r#"{"config":{"downloadOpenPage":"yes"}}"#).err().unwrap();
+    assert!(err.contains("invalid type"), "{err}");
+}
+
+/// 开关缺键归零（暗色），显式 true 保留。
+#[test]
+fn light_theme_missing_is_dark() {
+    assert!(!parse_config("{}").light_theme);
+    assert!(!parse_config(r#"{"config":{"lightTheme":false}}"#).light_theme);
+    assert!(parse_config(r#"{"config":{"lightTheme":true}}"#).light_theme);
+    let err = parse_settings(r#"{"config":{"lightTheme":"yes"}}"#).err().unwrap();
     assert!(err.contains("invalid type"), "{err}");
 }
 
