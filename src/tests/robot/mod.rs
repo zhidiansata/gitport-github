@@ -70,3 +70,31 @@ fn dial_order_is_pure_latency_asc() {
     ];
     assert_eq!(dial_order(&circle), vec![3, 2, 1, 0]);
 }
+
+/// 游标 IP 的 ECH 名须从候选表里取到：ECH 节点第一段拨号也要走双信封。
+#[test]
+fn cursor_ech_looks_up_node_in_candidate_table() {
+    let _guard = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::robot::route_store::install_seed_routes();
+    assert_eq!(
+        super::cursor_ech("www.pixiv.net", "172.64.145.17").as_deref(),
+        Some("cloudflare-ech.com"),
+        "ECH 节点的游标必须带上 ech"
+    );
+    assert_eq!(
+        super::cursor_ech("www.nodeseek.com", "104.18.42.239").as_deref(),
+        Some("cloudflare-ech.com")
+    );
+    assert_eq!(
+        super::cursor_ech("github.com", "140.82.114.6"),
+        None,
+        "普通节点没有 ech"
+    );
+    assert_eq!(
+        super::cursor_ech("www.pixiv.net", "1.2.3.4"),
+        None,
+        "表外 IP 取不到 ech"
+    );
+}

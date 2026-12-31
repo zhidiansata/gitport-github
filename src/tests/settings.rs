@@ -267,6 +267,7 @@ fn save_emits_full_schema_in_canonical_order() {
             on: true,
             template: String::new(),
         }],
+        git_accel: false,
     };
     let st = StateBlock {
         github_pac: false,
@@ -295,7 +296,8 @@ fn save_emits_full_schema_in_canonical_order() {
     "downloadOpenPage": true,
     "workerMirrors": [
       {{ "url": "https://my.worker", "on": true, "template": "" }}
-    ]
+    ],
+    "gitAccel": false
   }},
 
   "state": {{

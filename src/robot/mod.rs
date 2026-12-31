@@ -191,6 +191,12 @@ async fn try_leg(
     Some((result, t0.elapsed()))
 }
 
+/// 游标 IP 在当前候选表里声明的 ECH 名，没有或已不在表内返回 None。
+fn cursor_ech(host: &str, ip: &str) -> Option<String> {
+    route::dial_targets(host)
+        .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
+}
+
 /// 两段式建通道：先试游标 IP，失败再按延迟串发候选。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
@@ -209,10 +215,13 @@ pub async fn serial_dial_skip(
     // 内容域不记游标。
     let track = !row.content;
 
-    // 第一段：只拨游标 IP，不加载候选表。
+    // 第一段：只拨游标 IP，ECH 按候选表取（ECH 节点无 SNI 必被拒）。
     if track {
         if let Some(cursor_ip) = cursor_for(&key) {
-            if let Some((result, dt)) = try_leg(&cursor_ip, host, tls_handshake, None).await {
+            let ech = cursor_ech(host, &cursor_ip);
+            if let Some((result, dt)) =
+                try_leg(&cursor_ip, host, tls_handshake, ech.as_deref()).await
+            {
                 match result {
                     Ok(conn) => {
                         return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
