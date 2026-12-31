@@ -1,7 +1,6 @@
 use super::*;
 use crate::pool::{
-    cached_for_host, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
-    NEXT_ID,
+    cached_for_host, conn_pool, drop_h2_id, store_h2, H2Upstream, NEXT_ID,
 };
 use crate::server::upstream::empty_body;
 use crate::server::upstream::h2_send;
@@ -174,13 +173,8 @@ async fn conn_end_removes_itself_from_pool() {
     };
     assert_eq!(store_h2(up).id, id, "第一条应入库");
 
-    spawn_conn_driver(ConnDriver {
-        ip: ip.to_string(),
-        id,
-        conn,
-        session: false,
-        close: std::sync::Arc::new(tokio::sync::Notify::new()),
-        log: Arc::new(|_| {}),
+    crate::h2client::spawn_h2_driver(conn, std::sync::Arc::new(tokio::sync::Notify::new()), move |_| {
+        drop_h2_id(id);
     });
     // 握手完成后 abort 服务端。
     let _ = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
@@ -222,7 +216,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let id = up.id;
     store_h2(up);
     let log: LogFn = Arc::new(|_| {});
-    let (got, fresh) = crate::robot::get_or_build("github.com", &log)
+    let (got, fresh) = crate::pool::get_or_build("github.com", &log)
         .await
         .expect("池里有通道应直接返回");
     assert_eq!(got.id, id, "应骑池里现成的那条");
@@ -284,7 +278,7 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
-    crate::robot::note_failure("github.com", &up.ip, Some(up.id)).await;
+    crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
         crate::robot::cursor_of(&key),
         None,
@@ -298,6 +292,73 @@ async fn note_failure_clears_cursor_and_sinks_ip() {
         .latency;
     assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
     let _ = lock(conn_pool()).remove(&up.id);
+}
+
+/// 闲置达标且无在途流的通道被巡检摘除；有在途流的不动。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn idle_sweep_retires_only_idle_connections() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // 服务端持续在线的一对 h2 连接。
+    async fn live(ip: &str) -> (H2Upstream, crate::h2client::H2Conn) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let Ok(mut conn) = h2::server::handshake(server_io).await else {
+                return;
+            };
+            while let Some(Ok((_req, _respond))) = conn.accept().await {}
+        });
+        let (send, conn) = crate::h2client::h2_handshake(client_io, "test")
+            .await
+            .expect("duplex 握手");
+        (
+            H2Upstream::new(ip.to_string(), vec![ip.to_string()], send),
+            conn,
+        )
+    }
+    let order = std::sync::atomic::Ordering::Relaxed;
+
+    // 闲置 21s、在途 0 → 一拍摘除。
+    let idle_ip = "9.9.9.6";
+    let (up, conn) = live(idle_ip).await;
+    let id = up.id;
+    store_h2(up);
+    crate::h2client::spawn_h2_driver(
+        conn,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        move |_| drop_h2_id(id),
+    );
+    {
+        let mut g = lock(conn_pool());
+        let slot = g.get_mut(&id).expect("刚入池");
+        slot.last_used = crate::pool::now_secs() - 21;
+    }
+    crate::pool::sweep_idle();
+    assert!(cached_for_host(idle_ip).is_none(), "闲置达标应被摘出池");
+    assert!(lock(conn_pool()).get(&id).is_none(), "池里不该留这条");
+
+    // 同样闲置 21s，但在途 1 → 不摘。
+    let busy_ip = "9.9.9.7";
+    let (up, conn) = live(busy_ip).await;
+    let id = up.id;
+    let inflight = up.inflight.clone();
+    store_h2(up);
+    crate::h2client::spawn_h2_driver(
+        conn,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        move |_| drop_h2_id(id),
+    );
+    inflight.store(1, order);
+    {
+        let mut g = lock(conn_pool());
+        let slot = g.get_mut(&id).expect("刚入池");
+        slot.last_used = crate::pool::now_secs() - 21;
+    }
+    crate::pool::sweep_idle();
+    assert!(cached_for_host(busy_ip).is_some(), "有在途流不得被回收");
+    let _ = lock(conn_pool()).remove(&id);
 }
 
 // 无保活任务，连接死亡由请求结果发现。

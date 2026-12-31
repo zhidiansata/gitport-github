@@ -91,62 +91,38 @@ pub fn drop_h2_id(id: u64) {
     }
 }
 
-/// 返回 (闲置秒数, 在途流数)，不在池中为 (0,0)。
-fn conn_probe_state(id: u64) -> (u64, u32) {
-    let g = lock(conn_pool());
-    match g.get(&id) {
-        Some(c) => (
-            now_secs().saturating_sub(c.last_used),
-            c.up.inflight.load(std::sync::atomic::Ordering::Relaxed),
-        ),
-        None => (0, 0),
+/// 池按 id 记账。
+
+/// 回收巡检一拍：`inflight == 0` 且闲置达上限即摘除并通知关闭。
+fn sweep_idle() {
+    let expired: Vec<u64> = {
+        let g = lock(conn_pool());
+        let now = now_secs();
+        g.values()
+            .filter(|c| {
+                c.up.inflight.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    && now.saturating_sub(c.last_used) >= crate::base::CONN_IDLE_RETIRE_SECS
+            })
+            .map(|c| c.up.id)
+            .collect()
+    };
+    for id in expired {
+        drop_h2_id(id);
     }
 }
 
-/// 连接看护任务：关闭信号或闲置 20s 即焚。
-pub(crate) struct ConnDriver<T> {
-    pub(crate) ip: String,
-    pub(crate) id: u64,
-    pub(crate) conn: h2::client::Connection<T, Bytes>,
-    pub(crate) session: bool,
-    /// 竞速落败时立即断开。
-    pub(crate) close: Arc<tokio::sync::Notify>,
-    pub(crate) log: LogFn,
-}
-
-pub(crate) fn spawn_conn_driver<T>(d: ConnDriver<T>)
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let ConnDriver {
-        ip,
-        id,
-        conn,
-        session,
-        close,
-        log,
-    } = d;
+/// 闲置回收后台巡检：每秒一拍，进程内只起一次。
+fn ensure_idle_sweeper() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     tokio::spawn(async move {
-        let mut conn = Box::pin(conn);
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.tick().await; // interval 首拍立即完成，吞掉
-        let why: &str = loop {
-            tokio::select! {
-                _ = &mut conn => break "对端关闭",
-                _ = close.notified() => break "主动关闭",
-                _ = tick.tick() => {
-                    // 闲置 20s 且无在途流即焚。
-                    let (idle, inflight) = conn_probe_state(id);
-                    if inflight == 0 && idle >= crate::base::CONN_IDLE_RETIRE_SECS {
-                        break "闲置用毕丢弃";
-                    }
-                }
-            }
-        };
-        // 退出时按 id 自摘，重复摘除无副作用。
-        drop_h2_id(id);
-        if session {
-            log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
+        loop {
+            tick.tick().await;
+            sweep_idle();
         }
     });
 }
@@ -175,8 +151,42 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// 等轮到我来建这个 host 的通道；守卫析构即放锁，不设超时。
-pub async fn wait_host_turn(host: &str) -> tokio::sync::OwnedMutexGuard<()> {
+async fn wait_host_turn(host: &str) -> tokio::sync::OwnedMutexGuard<()> {
     build_lock(host).lock_owned().await
+}
+
+/// 取通道唯一入口：有现成的直接给；否则排 per-host 队，轮到自己再查一次，
+/// 仍没有就调机器人拨号，新连接入账并起纯看护。fresh 仅用于失败归因。
+pub async fn get_or_build(host: &str, log: &LogFn) -> Result<(H2Upstream, bool), String> {
+    ensure_idle_sweeper();
+    if let Some(up) = cached_for_host(host) {
+        return Ok((up, false));
+    }
+    let _guard = wait_host_turn(host).await;
+    // 双检：排队期间别人可能已建成。
+    if let Some(up) = cached_for_host(host) {
+        return Ok((up, false));
+    }
+    let dc = crate::robot::dial_channel(host, log).await?;
+    let up = store_h2(H2Upstream::new(dc.ip, dc.hosts, dc.send));
+    let (id, ip, session) = (up.id, up.ip.clone(), dc.session);
+    let log = log.clone();
+    crate::h2client::spawn_h2_driver(dc.conn, up.close.clone(), move |why| {
+        drop_h2_id(id);
+        if session {
+            log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
+        }
+    });
+    Ok((up, true))
+}
+
+/// 失败记账：摘通道（若有）、清游标并把该 IP 延迟清零沉底。
+pub async fn note_failure(host: &str, ip: &str, id: Option<u64>) {
+    if let Some(id) = id {
+        drop_h2_id(id);
+    }
+    crate::robot::cursor_clear(host);
+    crate::robot::route::set_latency(ip, 0);
 }
 
 /// 串行执行测试，避免争用全局路由表。

@@ -22,6 +22,64 @@ pub fn full_body(b: Bytes) -> BoxBody {
     BoxBody::new(http_body_util::Full::new(b).map_err(std::io::Error::other))
 }
 
+/* ---------- 连接握手与看护工具 ---------- */
+
+/// 已握手连接 IO 的能力合集（异步读写 + 可取消 + 线程安全）。
+pub trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> IoStream for T {}
+
+/// 已握手的连接 IO（统一装箱，便于跨模块交付看护任务）。
+pub type BoxIo = Box<dyn IoStream>;
+
+/// h2 客户端连接任务对象。
+pub type H2Conn = h2::client::Connection<BoxIo, Bytes>;
+
+/// h2 握手：最大流窗口并限时；IO 装箱后产出固定类型的连接对象。
+pub async fn h2_handshake<T>(
+    io: T,
+    tag: &str,
+) -> Result<(h2::client::SendRequest<Bytes>, H2Conn), String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io: BoxIo = Box::new(io);
+    let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
+    let mut cb = h2::client::Builder::new();
+    cb.initial_window_size(h2_window)
+        .initial_connection_window_size(h2_window);
+    let (send, conn) = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::base::H2_HANDSHAKE_TIMEOUT_SECS),
+        cb.handshake(io),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "h2 握手超时({}s): {tag}",
+            crate::base::H2_HANDSHAKE_TIMEOUT_SECS
+        )
+    })?
+    .map_err(|e| format!("h2 握手失败({tag}): {e}"))?;
+    Ok((send, conn))
+}
+
+/// 纯看护：驱动连接直到对端关闭或收到关闭信号，退出时回调 on_exit(原因)。
+pub fn spawn_h2_driver<T>(
+    conn: h2::client::Connection<T, Bytes>,
+    close: Arc<tokio::sync::Notify>,
+    on_exit: impl FnOnce(&'static str) + Send + 'static,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut conn = Box::pin(conn);
+        let why: &'static str = tokio::select! {
+            _ = &mut conn => "对端关闭",
+            _ = close.notified() => "主动关闭",
+        };
+        on_exit(why);
+    });
+}
+
 /* ---------- h2 发送原语 ---------- */
 
 /// hop-by-hop 头列表。

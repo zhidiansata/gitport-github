@@ -6,7 +6,6 @@ pub mod upstream;
 
 use crate::certgen::Authority;
 use crate::base::{self, HEAD_TIMEOUT_SECS};
-use crate::robot;
 use crate::robot::hands::Dialed;
 use crate::base::LogFn;
 use std::io::Cursor;
@@ -198,7 +197,7 @@ impl ProxyServer {
             if recv > 0 {
                 crate::robot::cursor_note(&host, &ip);
             } else {
-                robot::note_failure(&host, &ip, None).await;
+                crate::pool::note_failure(&host, &ip, None).await;
             }
             if recv == 0 {
                 // 透传不猜风控响应。
@@ -289,7 +288,7 @@ impl ProxyServer {
             if recv > 0 {
                 crate::robot::cursor_note(&host, &ip);
             } else {
-                robot::note_failure(&host, &ip, None).await;
+                crate::pool::note_failure(&host, &ip, None).await;
             }
         }
     }

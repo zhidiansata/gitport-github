@@ -2,7 +2,6 @@
 use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::base;
-use crate::robot;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode};
@@ -265,17 +264,17 @@ async fn stream_passthrough(
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    robot::note_failure(host, &up.ip, Some(up.id)).await;
+                    crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
         }
         // 缓存腿开流失败必须全新拨号。
-        match crate::robot::build(host, log, true).await {
-            Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
+        match crate::pool::get_or_build(host, log).await {
+            Ok((up, _)) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    robot::note_failure(host, &up.ip, Some(up.id)).await;
+                    crate::pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },
