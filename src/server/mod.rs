@@ -31,9 +31,11 @@ fn set_running(v: bool) {
     RUNNING.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-static PROXY_CTX: std::sync::Mutex<Option<CancellationToken>> = std::sync::Mutex::new(None);
-static PROXY_JOIN: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
-    std::sync::Mutex::new(None);
+/// 代理任务句柄：取消令牌与 join 合管一把锁。
+static PROXY_TASK: std::sync::Mutex<(
+    Option<CancellationToken>,
+    Option<tokio::task::JoinHandle<()>>,
+)> = std::sync::Mutex::new((None, None));
 
 pub fn start_proxy_with(
     rt: &tokio::runtime::Runtime,
@@ -46,19 +48,22 @@ pub fn start_proxy_with(
             .map_err(|e| format!("端口 {port} 绑定失败(被占用?): {e}"))?;
         let ctx = CancellationToken::new();
         let join = tokio::spawn(serve(srv, ln, ctx.clone()));
-        *PROXY_CTX.lock().unwrap() = Some(ctx);
-        *PROXY_JOIN.lock().unwrap() = Some(join);
+        let mut task = PROXY_TASK.lock().unwrap();
+        task.0 = Some(ctx);
+        task.1 = Some(join);
         Ok(())
     })
 }
 
 pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
     rt.handle().block_on(async {
-        let ctx = PROXY_CTX.lock().unwrap().take();
+        let (ctx, join) = {
+            let mut task = PROXY_TASK.lock().unwrap();
+            (task.0.take(), task.1.take())
+        };
         if let Some(c) = ctx {
             c.cancel();
         }
-        let join = PROXY_JOIN.lock().unwrap().take();
         if let Some(j) = join {
             let _ = j.await;
         }
@@ -246,7 +251,7 @@ impl ProxyServer {
             if name.is_empty()
                 || name == "host"
                 || name == "proxy-authorization"
-                || upstream::is_hop_by_hop(name)
+                || crate::robot::h2client::is_hop_by_hop(name)
             {
                 continue;
             }

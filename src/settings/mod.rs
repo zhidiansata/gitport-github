@@ -24,8 +24,7 @@ pub struct WorkerMirror {
 static SETTINGS: OnceLock<Mutex<SettingsState>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// 保存互斥锁，防旧快照覆写。
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// 保存状态：等待与写盘共用同一把锁，写盘持锁即与 flush 串行，防旧快照覆写。
 struct SaveWait {
     pending: bool,
     deadline: Option<Instant>,
@@ -66,7 +65,7 @@ pub fn github_pac() -> bool {
 }
 
 pub fn set_github_pac(on: bool) -> Result<(), String> {
-    update_block(|g| &mut g.state, |s| s.github_pac, |s, v| s.github_pac = v, on)
+    update(|g| &mut g.state.github_pac, on)
 }
 
 pub fn download_path() -> String {
@@ -75,11 +74,7 @@ pub fn download_path() -> String {
 
 /// 保存下载目录，入口先清洗路径。
 pub fn set_download_path(p: String) -> Result<(), String> {
-    update_config(
-        |c| c.download_path.clone(),
-        |c, v| c.download_path = v,
-        normalize_dir(&p),
-    )
+    update(|g| &mut g.config.download_path, normalize_dir(&p))
 }
 
 /// 清洗目录串并规范分隔符。
@@ -107,11 +102,7 @@ pub fn download_done_hide_window() -> bool {
 }
 
 pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
-    update_config(
-        |c| c.download_done_hide_window,
-        |c, v| c.download_done_hide_window = v,
-        on,
-    )
+    update(|g| &mut g.config.download_done_hide_window, on)
 }
 
 /// 下载开始时自动弹窗并切到下载页。
@@ -120,11 +111,7 @@ pub fn download_open_page() -> bool {
 }
 
 pub fn set_download_open_page(on: bool) -> Result<(), String> {
-    update_config(
-        |c| c.download_open_page,
-        |c, v| c.download_open_page = v,
-        on,
-    )
+    update(|g| &mut g.config.download_open_page, on)
 }
 
 pub fn close_to_tray() -> bool {
@@ -144,42 +131,32 @@ pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
 }
 
 pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
-    update_config(|c| c.win_rect, |c, v| c.win_rect = v, [l, t, w, h])
+    update(|g| &mut g.config.win_rect, [l, t, w, h])
 }
 
-/// 更新分区字段，变化时延迟落盘。
-fn update_block<T: PartialEq, B>(
-    block: impl for<'a> Fn(&'a mut SettingsState) -> &'a mut B,
-    get: impl Fn(&B) -> T,
-    set: impl Fn(&mut B, T),
+/// 更新字段，变化时延迟落盘。
+fn update<T: PartialEq>(
+    get: impl FnOnce(&mut SettingsState) -> &mut T,
     val: T,
 ) -> Result<(), String> {
     {
         let mut g = settings();
-        let b = block(&mut g);
-        if get(b) == val {
+        let slot = get(&mut g);
+        if *slot == val {
             return Ok(());
         }
-        set(b, val);
+        *slot = val;
     }
     schedule_save();
     Ok(())
 }
 
-fn update_config<T: PartialEq>(
-    get: impl Fn(&ConfigBlock) -> T,
-    set: impl Fn(&mut ConfigBlock, T),
-    val: T,
-) -> Result<(), String> {
-    update_block(|g| &mut g.config, get, set, val)
-}
-
 pub fn set_close_to_tray(on: bool) -> Result<(), String> {
-    update_config(|c| c.close_to_tray, |c, v| c.close_to_tray = v, on)
+    update(|g| &mut g.config.close_to_tray, on)
 }
 
 pub fn set_mitm(on: bool) -> Result<(), String> {
-    update_config(|c| c.mitm, |c, v| c.mitm = v, on)
+    update(|g| &mut g.config.mitm, on)
 }
 
 /// 亮色主题（纸质白）：false=暗色默认。
@@ -188,7 +165,7 @@ pub fn light_theme() -> bool {
 }
 
 pub fn set_light_theme(on: bool) -> Result<(), String> {
-    update_config(|c| c.light_theme, |c, v| c.light_theme = v, on)
+    update(|g| &mut g.config.light_theme, on)
 }
 
 /// 串发游标表由 robot::cursor 持有，这里转出供设置层与测试使用。
@@ -339,7 +316,6 @@ fn schedule_save() {
             .spawn(save_worker_loop)
             .expect("设置保存线程创建失败");
     });
-    let _guard = lock(&SAVE_LOCK);
     let mut st = lock(&SAVE_WAIT);
     st.pending = true;
     st.deadline = Some(Instant::now() + Duration::from_secs(1));
@@ -349,50 +325,30 @@ fn schedule_save() {
 fn save_worker_loop() {
     let mut st = lock(&SAVE_WAIT);
     loop {
-        while !st.pending {
-            st = SAVE_CV.wait(st).unwrap_or_else(|p| p.into_inner());
+        // 等「有改动且静置满 1 秒」；期间新请求推迟 deadline，合批落盘。
+        while !st.pending || st.deadline.is_some_and(|d| Instant::now() < d) {
+            st = match st.deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+                Some(left) => SAVE_CV
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0,
+                None => SAVE_CV.wait(st).unwrap_or_else(|p| p.into_inner()),
+            };
         }
-        let Some(deadline) = st.deadline else {
-            st.pending = false;
-            continue;
-        };
-        let now = Instant::now();
-        if now < deadline {
-            let (g, _) = SAVE_CV
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|p| p.into_inner());
-            st = g;
-            continue;
-        }
-        drop(st);
-        let guard = lock(&SAVE_LOCK);
-        let mut state = lock(&SAVE_WAIT);
-        let ready = state.pending && state.deadline.is_some_and(|d| Instant::now() >= d);
-        if !ready {
-            drop(state);
-            drop(guard);
-            st = lock(&SAVE_WAIT);
-            continue;
-        }
-        state.pending = false;
-        state.deadline = None;
-        drop(state);
+        st.pending = false;
+        st.deadline = None;
+        // 持锁写盘：与 flush 天然串行，值没变时 save_if_changed 跳过。
         if let Err(e) = save_if_changed_locked() {
             crate::logger::crash(&format!("[设置] settings.json 落盘失败: {e}"));
         }
-        drop(guard);
-        st = lock(&SAVE_WAIT);
     }
 }
 
 /// 退出前补写未落盘改动。
 pub fn flush() {
-    let _guard = lock(&SAVE_LOCK);
-    {
-        let mut st = lock(&SAVE_WAIT);
-        st.pending = false;
-        st.deadline = None;
-    }
+    let mut st = lock(&SAVE_WAIT);
+    st.pending = false;
+    st.deadline = None;
     if let Err(e) = save_if_changed_locked() {
         crate::logger::crash(&format!("[设置] settings.json 退出落盘失败: {e}"));
     }

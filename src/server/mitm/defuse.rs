@@ -1,7 +1,7 @@
 //! 嗅探 GitHub 风控页并通过换 IP 化解。
 use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
-use crate::server::upstream::BoxBody;
+use crate::robot::h2client::BoxBody;
 use crate::base::LogFn;
 use bytes::Bytes;
 

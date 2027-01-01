@@ -1,5 +1,5 @@
 use super::*;
-use crate::server::upstream;
+use crate::robot::h2client;
 
 #[tokio::test]
 async fn gzip_sniff_detects_block_and_keeps_raw_prefix() {
@@ -13,7 +13,7 @@ async fn gzip_sniff_detects_block_and_keeps_raw_prefix() {
     html.extend_from_slice(&vec![b'a'; 2000]);
     html.extend_from_slice(b"</h1><p>Whoa there, pardner!</p></body></html>");
     let compressed = gzip(&html);
-    let body = upstream::full_body(Bytes::from(compressed.clone()));
+    let body = h2client::full_body(Bytes::from(compressed.clone()));
     let (parts, _) = hyper::Response::builder()
         .header("content-type", "text/html; charset=utf-8")
         .header("content-encoding", "gzip")
@@ -38,7 +38,7 @@ async fn gzip_sniff_detects_block_and_keeps_raw_prefix() {
         "写回前缀必须是原始压缩流的真前缀"
     );
     let normal = gzip(b"<!doctype html><html><body>hello</body></html>");
-    let body2 = upstream::full_body(Bytes::from(normal));
+    let body2 = h2client::full_body(Bytes::from(normal));
     let (parts2, _) = hyper::Response::builder()
         .header("content-type", "text/html")
         .header("content-encoding", "gzip")
@@ -49,14 +49,14 @@ async fn gzip_sniff_detects_block_and_keeps_raw_prefix() {
     assert!(!is_gh_block_page(&mut resp2).await);
 }
 
-fn html_resp(status: u16, body: &[u8]) -> hyper::Response<upstream::BoxBody> {
+fn html_resp(status: u16, body: &[u8]) -> hyper::Response<h2client::BoxBody> {
     let (parts, _) = hyper::Response::builder()
         .status(status)
         .header("content-type", "text/html; charset=utf-8")
         .body(())
         .unwrap()
         .into_parts();
-    hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(body.to_vec())))
+    hyper::Response::from_parts(parts, h2client::full_body(Bytes::from(body.to_vec())))
 }
 
 /// 通用 400 不得判成风控。
@@ -103,7 +103,7 @@ async fn zstd_sniff_detects_block() {
         .unwrap()
         .into_parts();
     let mut resp =
-        hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(compressed)));
+        hyper::Response::from_parts(parts, h2client::full_body(Bytes::from(compressed)));
     assert!(is_gh_block_page(&mut resp).await, "zstd 压缩的拦截页应被判定");
 }
 
@@ -132,7 +132,7 @@ async fn deflate_sniff_detects_block_in_both_shapes() {
             .body(())
             .unwrap()
             .into_parts();
-        let mut resp = hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(data)));
+        let mut resp = hyper::Response::from_parts(parts, h2client::full_body(Bytes::from(data)));
         assert!(
             is_gh_block_page(&mut resp).await,
             "{name} 的拦截页应被判定"

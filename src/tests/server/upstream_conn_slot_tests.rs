@@ -2,8 +2,7 @@ use super::*;
 use crate::pool::{
     cached_for_host, conn_pool, drop_h2_id, store_h2, H2Upstream, NEXT_ID,
 };
-use crate::server::upstream::empty_body;
-use crate::server::upstream::h2_send;
+use crate::robot::h2client::{empty_body, h2_send};
 use crate::base::lock;
 use std::sync::atomic::AtomicU32;
 

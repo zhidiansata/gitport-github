@@ -470,32 +470,29 @@ pub fn already_running() -> bool {
     }
 }
 
-pub fn notify_already_running() {
-    use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    let text = windows::core::w!("GitPort GitHub 已在运行(请看系统托盘)。");
-    let title = windows::core::w!("GitPort GitHub");
+/// 原生消息框：icon 0x30 警告 / 0x10 错误。
+fn message_box(text: &windows::core::HSTRING, title: windows::core::PCWSTR, icon: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MESSAGEBOX_STYLE};
     unsafe {
-        let _ = MessageBoxW(
-            None,
-            text,
-            title,
-            windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE(0x30),
-        );
+        let _ = MessageBoxW(None, text, title, MESSAGEBOX_STYLE(icon));
     }
+}
+
+pub fn notify_already_running() {
+    message_box(
+        &windows::core::HSTRING::from("GitPort GitHub 已在运行(请看系统托盘)。"),
+        windows::core::w!("GitPort GitHub"),
+        0x30,
+    );
 }
 
 /// 启动配置校验失败：弹出原生错误框，内容为文件与错误原文。
 pub fn notify_startup_error(msg: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    let text = windows::core::HSTRING::from(format!("{msg}\n\n详情见 .cache/crash.log"));
-    unsafe {
-        let _ = MessageBoxW(
-            None,
-            &text,
-            windows::core::w!("GitPort GitHub 启动失败"),
-            windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE(0x10),
-        );
-    }
+    message_box(
+        &windows::core::HSTRING::from(format!("{msg}\n\n详情见 .cache/crash.log")),
+        windows::core::w!("GitPort GitHub 启动失败"),
+        0x10,
+    );
 }
 
 pub fn signal_show(port: u16) -> bool {

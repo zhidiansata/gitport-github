@@ -131,7 +131,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
 
     let req = hyper::Request::builder()
         .uri("https://github.com/zhidian-cmd/gitport-github/zip/refs/heads/main")
-        .body(upstream::empty_body())
+        .body(h2client::empty_body())
         .unwrap();
     let alias = codeload_alias_host("github.com", req.uri().path()).unwrap();
     let out = upstream::upstream_request(&req, alias).unwrap();
@@ -149,7 +149,7 @@ fn write_upstream_preserves_cache_control() {
         hyper::Response::builder()
             .status(200)
             .header("cache-control", cc)
-            .body(upstream::full_body(Bytes::from_static(b"js")))
+            .body(h2client::full_body(Bytes::from_static(b"js")))
             .unwrap()
     };
     let resp = write_upstream(

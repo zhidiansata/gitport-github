@@ -1,7 +1,7 @@
 //! 资产磁盘缓存与交付监测：按 URL 哈希读写单文件，浏览器未收到才落盘。
 
 use super::switchboard;
-use super::upstream::{BoxBody, Incoming};
+use crate::robot::h2client::{BoxBody, Incoming};
 use crate::base::{lock, LogFn};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -502,7 +502,7 @@ pub(in crate::server::mitm) fn response_from_strings(
     }
     let mut resp = hyper::Response::builder()
         .status(status)
-        .body(crate::server::upstream::full_body(body))
+        .body(crate::robot::h2client::full_body(body))
         .unwrap();
     *resp.headers_mut() = hdrmap;
     resp

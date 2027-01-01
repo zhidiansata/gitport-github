@@ -1,7 +1,7 @@
 use super::*;
 use crate::base::LogFn;
 use crate::encoding::{accepts_token, infer_encoding};
-use crate::server::upstream::full_body;
+use crate::robot::h2client::{full_body, h2_spawn_pump, strip_credentials};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use std::sync::Arc;

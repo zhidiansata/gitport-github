@@ -72,7 +72,7 @@ pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
 }
 
 /// 按 id 直存新通道，不去重。
-pub fn store_h2(up: H2Upstream) -> H2Upstream {
+pub(crate) fn store_h2(up: H2Upstream) -> H2Upstream {
     let mut g = lock(conn_pool());
     let keep = up.clone();
     g.insert(up.id, ConnSlot {
@@ -150,19 +150,14 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// 等轮到我来建这个 host 的通道；守卫析构即放锁，不设超时。
-async fn wait_host_turn(host: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    build_lock(host).lock_owned().await
-}
-
-/// 取通道唯一入口：有现成的直接给；否则排 per-host 队，轮到自己再查一次，
-/// 仍没有就调机器人拨号，新连接入账并起纯看护。fresh 仅用于失败归因。
+/// 取通道唯一入口：有现成的直接给；否则排 per-host 队（守卫析构即放锁，不设超时），
+/// 轮到自己再查一次，仍没有就调机器人拨号，新连接入账并起纯看护。fresh 仅用于失败归因。
 pub async fn get_or_build(host: &str, log: &LogFn) -> Result<(H2Upstream, bool), String> {
     ensure_idle_sweeper();
     if let Some(up) = cached_for_host(host) {
         return Ok((up, false));
     }
-    let _guard = wait_host_turn(host).await;
+    let _guard = build_lock(host).lock_owned().await;
     // 双检：排队期间别人可能已建成。
     if let Some(up) = cached_for_host(host) {
         return Ok((up, false));

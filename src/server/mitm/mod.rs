@@ -1,5 +1,6 @@
 //! MITM 代理主体：本地终结 TLS 并转发请求，分诊由 switchboard 负责。
-use super::upstream::{self, BoxBody, Incoming};
+use super::upstream;
+use crate::robot::h2client::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::base;
 use crate::base::LogFn;
@@ -165,7 +166,7 @@ async fn proxy_http(
         return stream_passthrough(&log, &out, &host, &info, body, reason).await;
     }
     let out_body = match &replay {
-        Some(b) => out.map(|_| upstream::full_body(b.clone())),
+        Some(b) => out.map(|_| h2client::full_body(b.clone())),
         None => out,
     };
     // 统一附加路由诊断头。
@@ -226,7 +227,7 @@ fn incoming_to_body(body: Incoming) -> BoxBody {
 fn plain_502() -> axum::response::Response<BoxBody> {
     axum::response::Response::builder()
         .status(StatusCode::BAD_GATEWAY)
-        .body(upstream::full_body(Bytes::from_static(
+        .body(h2client::full_body(Bytes::from_static(
             b"upstream unavailable",
         )))
         .unwrap()
@@ -261,7 +262,7 @@ async fn stream_passthrough(
     let (fut, send, guard, up) = 'conn: {
         let cached = crate::pool::cached_for_host(host);
         if let Some(up) = cached {
-            match upstream::h2_open_stream(&up, Some(&up.inflight), out, false).await {
+            match h2client::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
                     crate::pool::drop_h2_id(up.id);
@@ -272,7 +273,7 @@ async fn stream_passthrough(
         }
         // 缓存腿开流失败必须全新拨号。
         match crate::pool::get_or_build(host, log).await {
-            Ok((up, _)) => match upstream::h2_open_stream(&up, Some(&up.inflight), out, false).await {
+            Ok((up, _)) => match h2client::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
                     crate::pool::drop_h2_id(up.id);
@@ -287,10 +288,10 @@ async fn stream_passthrough(
     };
     let pump = body
         .take()
-        .map(|b| upstream::h2_spawn_pump(send, b, log.clone()));
+        .map(|b| h2client::h2_spawn_pump(send, b, log.clone()));
     let timed = tokio::time::timeout(
         std::time::Duration::from_secs(upstream::STREAM_HEAD_BUDGET_SECS),
-        upstream::h2_recv_response(fut, guard),
+        h2client::h2_recv_response(fut, guard),
     )
     .await;
     match timed {
@@ -398,7 +399,7 @@ code{{font-family:Consolas,monospace;color:#3fb950}}a{{color:#3fb950;text-decora
         .status(StatusCode::BAD_GATEWAY)
         .header("content-type", "text/html; charset=utf-8")
         .header("retry-after", "8")
-        .body(upstream::full_body(Bytes::from(html)))
+        .body(h2client::full_body(Bytes::from(html)))
         .unwrap()
 }
 #[cfg(test)]

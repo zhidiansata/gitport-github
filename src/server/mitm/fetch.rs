@@ -1,5 +1,6 @@
 //! 分片拉取器：按 URL 拉取完整内容，纯拉取不查缓存、不落盘。
-use crate::server::upstream::{self, BoxBody, Incoming};
+use crate::robot::h2client::{self, BoxBody, Incoming};
+use crate::server::upstream;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
@@ -22,7 +23,7 @@ async fn send_head(
 ) -> Result<(http::response::Parts, BoxBody), String> {
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(up, Some(&up.inflight), req, &None::<Bytes>),
+        h2client::h2_send(up, Some(&up.inflight), req, &None::<Bytes>),
     )
     .await
     .map_err(|_| format!("{prefix}{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
@@ -97,7 +98,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
         b = b.header("accept-encoding", enc);
     }
     let req = b
-        .body(upstream::empty_body())
+        .body(h2client::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))?;
     let (parts, body) = send_head(&up, &req, "").await?;
     crate::encoding::observe(host, accept.as_deref(), &parts.headers, log);
@@ -281,7 +282,7 @@ fn range_request(
     for (name, value) in extra {
         req = req.header(name, value);
     }
-    req.body(upstream::empty_body())
+    req.body(h2client::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))
 }
 

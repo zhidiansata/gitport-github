@@ -21,7 +21,7 @@ fn strand_count_formula() {
 #[test]
 fn h1_origin_form_rewrites_uri_and_host() {
     use crate::server::upstream::h1_origin_form;
-    use crate::server::upstream::empty_body;
+    use crate::robot::h2client::empty_body;
     let build = |uri: &str| {
         hyper::Request::builder()
             .uri(uri)
