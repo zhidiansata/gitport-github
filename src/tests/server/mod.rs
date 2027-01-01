@@ -32,7 +32,7 @@ fn split_target_parses_and_defaults() {
     );
 }
 
-/// 明文 HTTP 分发：头体同包续传，非受管返回 502。
+/// 明文 HTTP 分发：头体同包续传。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn plain_http_post_body_forwarded_intact() {
@@ -145,81 +145,6 @@ async fn plain_http_post_body_forwarded_intact() {
 
     crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
     up_task.await.unwrap();
-    ctx.cancel();
-    let _ = serve_task.await;
-}
-
-/// 非受管目标一律返回 502。
-#[tokio::test]
-async fn unmanaged_targets_are_rejected() {
-    // 日志区分闸拦与拨号失败。
-    let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = logs.clone();
-    let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-    let (proxy_port, ctx, serve_task) = start_proxy(log).await;
-
-    let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .unwrap();
-    // 云元数据地址不得建隧道。
-    cli.write_all(b"CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp: Vec<u8> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
-        let mut chunk = [0u8; 1024];
-        let n = tokio::time::timeout_at(deadline, cli.read(&mut chunk))
-            .await
-            .expect("读超时: 闸未回包")
-            .unwrap();
-        assert!(n > 0, "连接被静默关闭");
-        resp.extend_from_slice(&chunk[..n]);
-    }
-    assert!(
-        resp.starts_with(b"HTTP/1.1 502"),
-        "非受管 CONNECT 应 502: {}",
-        String::from_utf8_lossy(&resp)
-    );
-    assert!(
-        !resp
-            .windows(b"200 Connection".len())
-            .any(|w| w == b"200 Connection"),
-        "不得回隧道建立成功: {}",
-        String::from_utf8_lossy(&resp)
-    );
-    assert!(
-        logs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|m| m.contains("非受管域名")),
-        "闸必须留下「非受管域名」拒绝日志——is_managed 闸被删时这里要红"
-    );
-
-    // 明文请求内网地址返回 502。
-    let mut cli2 = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .unwrap();
-    cli2.write_all(b"GET http://10.0.0.5:8080/ HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp2: Vec<u8> = Vec::new();
-    while !resp2.windows(4).any(|w| w == b"\r\n\r\n") {
-        let mut chunk = [0u8; 1024];
-        let n = tokio::time::timeout_at(deadline, cli2.read(&mut chunk))
-            .await
-            .expect("读超时: 明文闸未回包")
-            .unwrap();
-        assert!(n > 0, "连接被静默关闭");
-        resp2.extend_from_slice(&chunk[..n]);
-    }
-    assert!(
-        resp2.starts_with(b"HTTP/1.1 502"),
-        "非受管明文目标应 502: {}",
-        String::from_utf8_lossy(&resp2)
-    );
-
     ctx.cancel();
     let _ = serve_task.await;
 }

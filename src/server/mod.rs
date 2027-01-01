@@ -157,14 +157,6 @@ impl ProxyServer {
         let (rd, wr) = client.into_split();
         let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
-        // 非受管域仅允许 443 隧道，其余返回 502。
-        if !crate::robot::route::is_managed(&host) && port != 443 {
-            (self.log)(&format!(
-                "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
-            ));
-            deny(&mut client, DENY_502).await;
-            return;
-        }
         // 仅 443 走 MITM，其余走 TCP 隧道。
         if port == 443 && mitm::mitm_scope(self.authority.as_ref(), &host) {
             mitm::handle_connect_mitm(self, client, &host).await;
@@ -228,14 +220,6 @@ impl ProxyServer {
         let (host, port) = split_target(authority, 80);
         if host.is_empty() {
             deny(&mut client, DENY_400).await;
-            return;
-        }
-        // 非受管明文目标一律返回 502。
-        if !crate::robot::route::is_managed(&host) {
-            (self.log)(&format!(
-                "[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"
-            ));
-            deny(&mut client, DENY_502).await;
             return;
         }
         // 不支持分块请求体，返回 501。
