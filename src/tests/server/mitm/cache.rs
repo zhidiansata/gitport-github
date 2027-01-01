@@ -284,3 +284,31 @@ fn shared_pull_persists_full_body_only_once() {
     assert_eq!(std::fs::read(&path).unwrap(), first, "同一结果不得重复落盘覆盖");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn viewscreen_asset_headers_get_immutable_cache_control() {
+    let out = with_immutable_cache(js_hdrs());
+    let cc: Vec<&Vec<String>> = out
+        .iter()
+        .filter(|h| h[0].eq_ignore_ascii_case("cache-control"))
+        .collect();
+    assert_eq!(cc.len(), 1, "应恰好注入一条 cache-control");
+    assert_eq!(cc[0][1], "public, max-age=31536000, immutable");
+    assert!(out
+        .iter()
+        .any(|h| h[0] == "content-type" && h[1] == "application/javascript"));
+}
+
+#[test]
+fn viewscreen_immutable_cache_control_replaces_upstream_ones() {
+    let mut hdrs = js_hdrs();
+    hdrs.push(vec!["Cache-Control".to_string(), "no-store".to_string()]);
+    hdrs.push(vec!["cache-control".to_string(), "max-age=60".to_string()]);
+    let out = with_immutable_cache(hdrs);
+    let cc: Vec<&Vec<String>> = out
+        .iter()
+        .filter(|h| h[0].eq_ignore_ascii_case("cache-control"))
+        .collect();
+    assert_eq!(cc.len(), 1, "上游自带的 cache-control 应被替换，只剩我们一条");
+    assert_eq!(cc[0][1], "public, max-age=31536000, immutable");
+}

@@ -29,7 +29,7 @@ pub fn invalidate(name: &str) {
     lock_cache().remove(name);
 }
 
-/// 系统 DNS 解析并过滤内网与保留地址，5s 超时。
+/// 系统 DNS 解析，5s 超时。
 pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let addr = format!("{host}:{port}");
     let lookup =
@@ -37,71 +37,7 @@ pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketA
     match lookup {
         Err(_) => Err(std::io::Error::other(format!("系统 DNS 解析超时: {host}"))),
         Ok(Err(e)) => Err(std::io::Error::other(format!("系统 DNS 解析失败: {host}: {e}"))),
-        Ok(Ok(it)) => {
-            let addrs: Vec<SocketAddr> = it.filter(|a| !bogon_addr(a.ip())).collect();
-            if addrs.is_empty() {
-                Err(std::io::Error::other(format!("{host} 解析到内网/保留地址, 拒拨")))
-            } else {
-                Ok(addrs)
-            }
-        }
-    }
-}
-
-/// 拒绝环回、私网、保留等非公网地址。
-pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    fn v4_from(hi: u16, lo: u16) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(
-            (hi >> 8) as u8,
-            hi as u8,
-            (lo >> 8) as u8,
-            lo as u8,
-        ))
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || o[0] == 0 // 0.0.0.0/8
-                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-                || v4.is_multicast()
-                || (o[0] & 0xf0) == 240 // 240.0.0.0/4 保留
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
-                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 任播
-                || (o[0] == 198 && matches!(o[1], 18 | 19)) // 198.18.0.0/15
-        }
-        IpAddr::V6(v6) => {
-            if let Some(m) = v6.to_ipv4_mapped() {
-                return bogon_addr(IpAddr::V4(m));
-            }
-            let s = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || s[0] & 0xffc0 == 0xfe80 // fe80::/10 链路本地
-                || s[0] & 0xfe00 == 0xfc00 // fc00::/7 ULA
-                || v6.is_multicast()
-            {
-                return true;
-            }
-            // IPv4-compatible ::a.b.c.d
-            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 {
-                return bogon_addr(v4_from(s[6], s[7]));
-            }
-            // 6to4 2002:<v4>::/48
-            if s[0] == 0x2002 {
-                return bogon_addr(v4_from(s[1], s[2]));
-            }
-            // Teredo 2001:0000::/32 内嵌 v4。
-            if s[0] == 0x2001 && s[1] == 0 {
-                return bogon_addr(v4_from(s[2], s[3])) || bogon_addr(v4_from(!s[6], !s[7]));
-            }
-            false
-        }
+        Ok(Ok(it)) => Ok(it.collect()),
     }
 }
 

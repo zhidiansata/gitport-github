@@ -338,6 +338,19 @@ async fn serve_miss(
     Ok((resp, "store"))
 }
 
+/// viewscreen 资产的浏览器缓存头：URL 带构建哈希、改版整批换名，可按 immutable 缓存一年。
+const VIEWSCREEN_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// 给响应头快照套上 viewscreen 的 immutable 缓存头：丢掉上游自带的 cache-control，只留我们这条。
+fn with_immutable_cache(mut hdrs: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    hdrs.retain(|h| !h.first().is_some_and(|n| n.eq_ignore_ascii_case("cache-control")));
+    hdrs.push(vec![
+        "cache-control".to_string(),
+        VIEWSCREEN_CACHE_CONTROL.to_string(),
+    ]);
+    hdrs
+}
+
 /// 拉取资产：viewscreen 整包 GET，其余分片拉取。
 async fn pull_asset(
     host: &str,
@@ -349,7 +362,8 @@ async fn pull_asset(
         .await
         .map_err(|e| format!("取通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {
-        super::fetch::pull_whole_plain(up, url, host, log).await
+        let (status, hdrs, body) = super::fetch::pull_whole_plain(up, url, host, log).await?;
+        Ok((status, with_immutable_cache(hdrs), body))
     } else {
         super::fetch::fetch_bytes(&up, host, log, url, referer, &[]).await
     }

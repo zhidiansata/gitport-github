@@ -19,7 +19,6 @@
 | ECH 双信封 | 带 ECH 钥匙铺域名的节点走加密 ClientHello：真名放内层；钥匙经 DoH(type65) 获取并缓存 30 分钟，内层被拒即作废重拉 |
 | gh_defuse | 风控页化解：仅 `github.com`/`api.github.com` 的 GET/HEAD 收到 ≥400 后触发；解压并嗅探 HTML 正文前 4KB，命中 `has been restricted` 或 `whoa there` 即摘通道、作废游标并沉底该 IP 换 IP 重试；最多试完该域全部候选 IP，仍命中则原样返回风控页 |
 | 测速 | 工作台按钮触发全部节点串发建连（TCP+TLS），耗时写回 `routes.json` 并清游标；ECH 节点跳过 |
-| bogon 过滤 | 系统 DNS/DoH 结果过滤环回、私网、CGNAT、组播、保留段、6to4/Teredo 等非公网地址 |
 
 ## 浏览器侧加速（分片拉取器）
 
