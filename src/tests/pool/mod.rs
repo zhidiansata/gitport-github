@@ -3,23 +3,8 @@
 use super::*;
 use crate::base::LogFn;
 use crate::robot::{cursor_note, cursor_of};
-use crate::resolver::{self as route, build_node, encode_routes, load, parse_routes, seed_db};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::resolver::{self as route, node_from_valid, encode_routes, load, parse_routes, seed_db};
 use std::sync::{Arc, Mutex};
-
-static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-fn tmpdir() -> PathBuf {
-    let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-    let d = std::env::temp_dir().join(format!("gitport_test_{}_{n}", std::process::id()));
-    // 清理旧目录防残留干扰。
-    let _ = std::fs::remove_dir_all(&d);
-    if let Err(e) = std::fs::create_dir_all(&d) {
-        panic!("测试临时目录创建失败 {d:?}: {e}");
-    }
-    d
-}
 
 /// 写入夹具种子并走真实装载路径。
 fn write_seed_routes(dir: &std::path::Path) {
@@ -47,8 +32,8 @@ fn info(host: &str) -> crate::resolver::RouteInfo {
 #[test]
 fn bad_ip_value_loads_verbatim() {
     // 语义坏值照常装载，不改动原文件。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{
   "ips": [
@@ -73,8 +58,8 @@ fn bad_ip_value_loads_verbatim() {
 /// 旧数组格式 routes 整表拒绝。
 #[test]
 fn old_format_routes_rejected_not_rebuilt() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     crate::resolver::install_test(Vec::new(), Vec::new());
     let old = r#"{
   "routes": [
@@ -92,7 +77,7 @@ fn old_format_routes_rejected_not_rebuilt() {
 #[test]
 fn former_direct_domains_now_pooled() {
     // 受管且有路由 IP 的域进入连接池。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&TEST_LOCK);
     crate::resolver::install_seed_routes();
     for host in [
         "objects-origin.githubusercontent.com",
@@ -109,8 +94,8 @@ fn former_direct_domains_now_pooled() {
 #[test]
 fn healthy_start_reads_disk_only() {
     // 只使用磁盘路由表，不修改文件。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     let raw = r#"{
   "ips": [{"ip": "9.9.9.9", "hosts": ["*.githubusercontent.com"]}],
   "routes": {"content": []}
@@ -141,8 +126,8 @@ fn healthy_start_reads_disk_only() {
 #[test]
 fn invalid_routes_rejected_and_leave_file_untouched() {
     // 文件缺失或损坏时直接报错拒绝，不装载也不写盘。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     crate::resolver::install_test(Vec::new(), Vec::new());
     let err = load(&dir, None).unwrap_err();
     assert!(err.contains("文件不存在"), "{err}");
@@ -166,7 +151,7 @@ fn invalid_routes_rejected_and_leave_file_untouched() {
 /// 分诊表真源在 routes.json，非法行整表拒绝。
 #[test]
 fn intent_table_lives_in_routes_json() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&TEST_LOCK);
     let seed = crate::resolver::seed_db();
     assert_eq!(seed.intent_table.len(), 4, "种子应带四键分诊表");
     assert_eq!(seed.intent_table[0].intent, "intercept");
@@ -203,7 +188,7 @@ fn intent_table_lives_in_routes_json() {
 
 #[test]
 fn encode_routes_roundtrip() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&TEST_LOCK);
     let nodes: Vec<route::IpNode> = [
         r#"{"ip":"1.2.3.4","sni":"baidu.com","hosts":["github.com"]}"#,
         r#"{"ip":"5.6.7.8","sni":"baidu.com","hosts":["github.com"]}"#,
@@ -212,7 +197,7 @@ fn encode_routes_roundtrip() {
     .iter()
     .map(|j| {
         let spec: route::IpSpec = serde_json::from_str(j).unwrap();
-        build_node(spec)
+        node_from_valid(spec)
     })
     .collect();
     route::install(nodes, seed_db().content);
@@ -301,8 +286,8 @@ fn encode_routes_roundtrip() {
 #[test]
 fn legacy_routes_array_rejects_whole_file() {
     // 旧数组格式 routes 段不合法，整份拒绝。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
@@ -322,8 +307,8 @@ fn legacy_routes_array_rejects_whole_file() {
 #[test]
 fn grouped_routes_format_readable_and_content_classed() {
     // content 标内容域竞速，其余串发。
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     let raw = r#"{
   "ips": [{"ip": "9.9.9.9", "hosts": ["github.com", "codeload.github.com"]}],
   "routes": {
@@ -349,10 +334,10 @@ fn grouped_routes_format_readable_and_content_classed() {
 
 #[test]
 fn cursor_park_is_memory_only_and_freezes_order() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     write_seed_routes(&dir);
-    serial_load_noop(dir.as_path());
+    load(dir.as_path(), None).unwrap();
     crate::robot::cursor::init(&dir).unwrap();
     let route = info("github.com");
     let key = route.key.clone();
@@ -384,15 +369,46 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     );
 }
 
-/// 装载 routes 表（辅助名避免与 resolver::load 冲突）。
-fn serial_load_noop(dir: &std::path::Path) {
-    load(dir, None).unwrap();
+/// 串行实测前置：绑定 127.0.0.2 起假上游端口，装载两 IP 单 host 路由表；绑不了返回 None（测试跳过）。
+async fn setup_serial_two_ip(
+    host: &str,
+    content: bool,
+) -> Option<(tokio::net::TcpListener, std::path::PathBuf, route::RouteInfo)> {
+    let Ok(ln) = tokio::net::TcpListener::bind("127.0.0.2:0").await else {
+        eprintln!("跳过: 本机绑不了 127.0.0.2(回环 /8 行为不同), 串发实测留给真机");
+        return None;
+    };
+    let port = ln.local_addr().unwrap().port();
+    crate::robot::hands::set_dial_port(port);
+    let dir = crate::base::tests::test_tmpdir("pool");
+    let routes_line = if content {
+        format!("\"routes\": {{\"content\": [\"{host}\"]}}")
+    } else {
+        "\"routes\": {\"content\": []}".to_string()
+    };
+    std::fs::write(
+        dir.join("routes.json"),
+        format!(
+            r#"{{
+  "ips": [
+    {{"ip": "127.0.0.1", "hosts": ["{host}"]}},
+    {{"ip": "127.0.0.2", "hosts": ["{host}"]}}
+  ],
+  {routes_line}
+}}"#
+        ),
+    )
+    .unwrap();
+    load(&dir, None).unwrap();
+    crate::robot::cursor::init(&dir).unwrap();
+    let route = info(host);
+    Some((ln, dir, route))
 }
 
 #[tokio::test]
 async fn cursor_cleared_on_failure_then_park_on_success() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     write_seed_routes(&dir);
     load(&dir, None).unwrap();
     crate::robot::cursor::init(&dir).unwrap();
@@ -456,8 +472,8 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
 /// 内容域成功不落游标。
 #[test]
 fn content_host_success_never_parks_cursor() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = tmpdir();
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("pool");
     write_seed_routes(&dir);
     load(&dir, None).unwrap();
     crate::robot::cursor::init(&dir).unwrap();
@@ -477,29 +493,10 @@ fn content_host_success_never_parks_cursor() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn serial_dial_rotates_on_failure_and_parks_on_success() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    // 仅 127.0.0.2 监听，127.0.0.1 会被拒绝。
-    let Ok(ln) = tokio::net::TcpListener::bind("127.0.0.2:0").await else {
-        eprintln!("跳过: 本机绑不了 127.0.0.2(回环 /8 行为不同), 串发实测留给真机");
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let Some((_ln, dir, route)) = setup_serial_two_ip("github.com", false).await else {
         return;
     };
-    let port = ln.local_addr().unwrap().port();
-    crate::robot::hands::set_dial_port(port);
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "ips": [
-    {"ip": "127.0.0.1", "hosts": ["github.com"]},
-    {"ip": "127.0.0.2", "hosts": ["github.com"]}
-  ],
-  "routes": {"content": []}
-}"#,
-    )
-    .unwrap();
-    load(&dir, None).unwrap();
-    crate::robot::cursor::init(&dir).unwrap();
-    let route = info("github.com");
     // 预置游标指向拒绝连接的地址：拨游标失败后清游标、报坏沉底，再按候选串发。
     cursor_note(&route, "127.0.0.1");
     assert_eq!(cursor_of(&route.key).as_deref(), Some("127.0.0.1"));
@@ -538,28 +535,10 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn content_domain_serial_dial_never_touches_cursor() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let Ok(ln) = tokio::net::TcpListener::bind("127.0.0.2:0").await else {
-        eprintln!("跳过: 本机绑不了 127.0.0.2");
+    let _guard = crate::base::lock(&TEST_LOCK);
+    let Some((_ln, dir, route)) = setup_serial_two_ip("raw.githubusercontent.com", true).await else {
         return;
     };
-    let port = ln.local_addr().unwrap().port();
-    crate::robot::hands::set_dial_port(port);
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "ips": [
-    {"ip": "127.0.0.1", "hosts": ["raw.githubusercontent.com"]},
-    {"ip": "127.0.0.2", "hosts": ["raw.githubusercontent.com"]}
-  ],
-  "routes": {"content": ["raw.githubusercontent.com"]}
-}"#,
-    )
-    .unwrap();
-    load(&dir, None).unwrap();
-    crate::robot::cursor::init(&dir).unwrap();
-    let route = info("raw.githubusercontent.com");
     assert!(route.content);
     let (conn, ip, _ech) =
         crate::robot::serial_leg("raw.githubusercontent.com", &route, false, None).await
@@ -609,7 +588,7 @@ fn seeds_are_new_routes_format() {
 /// 种子表一 IP 一节点，codeload 单独成行。
 #[test]
 fn codeload_route_isolated_to_verified_ips() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&TEST_LOCK);
     let seeds = seed_db();
     assert!(
         seeds.ips.iter().all(|n| !n.ip.contains('-')),
@@ -626,11 +605,11 @@ fn codeload_route_isolated_to_verified_ips() {
     assert!(verified.iter().all(|ip| declared.contains(ip)));
 
     // 加载路径须保留独立的 codeload 行。
-    let first = tmpdir();
+    let first = crate::base::tests::test_tmpdir("pool");
     write_seed_routes(&first);
     let mut dirs = vec![first];
     if let Ok(raw) = std::fs::read_to_string("dist/routes.json") {
-        let d = tmpdir();
+        let d = crate::base::tests::test_tmpdir("pool2");
         std::fs::write(d.join("routes.json"), raw).unwrap();
         dirs.push(d);
     }
@@ -653,7 +632,7 @@ fn codeload_route_isolated_to_verified_ips() {
 /// 镜像链不回写，落盘仅含 ips 与 routes。
 #[test]
 fn mirror_chains_no_disk_write() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&TEST_LOCK);
     // 镜像只存在 settings 注册表。
     crate::resolver::install_seed_routes();
     let encoded = encode_routes();

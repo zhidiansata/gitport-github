@@ -1,4 +1,19 @@
 use super::*;
+use std::path::PathBuf;
+
+/// 测试临时目录：进程号+原子序号防撞，tag 区分用途；先清残留再建。
+pub(crate) fn test_tmpdir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("gitport_test_{}_{tag}_{n}", std::process::id()));
+    // 清理旧目录防残留干扰。
+    let _ = std::fs::remove_dir_all(&d);
+    if let Err(e) = std::fs::create_dir_all(&d) {
+        panic!("测试临时目录创建失败 {d:?}: {e}");
+    }
+    d
+}
 
 fn no_tmp_left(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)

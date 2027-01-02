@@ -250,7 +250,7 @@ pub(crate) fn intent_rows() -> Vec<IntentRow> {
     lock(&INTENTS).clone()
 }
 
-fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
+pub(crate) fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
     route::IpNode {
         ip: spec.ip,
         hosts: spec.hosts,
@@ -259,17 +259,11 @@ fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
     }
 }
 
-/// 测试专用：转换 IpSpec。
-#[cfg(test)]
-pub(crate) fn build_node(spec: route::IpSpec) -> route::IpNode {
-    node_from_valid(spec)
-}
-
 /// 测试专用：装载种子路由表（含分诊表快照；总机分诊表由调用方自行安装）。
 #[cfg(test)]
 pub(crate) fn install_seed_routes() {
     let seeds = seed_db();
-    let nodes: Vec<route::IpNode> = seeds.ips.iter().cloned().map(build_node).collect();
+    let nodes: Vec<route::IpNode> = seeds.ips.iter().cloned().map(node_from_valid).collect();
     route::install(nodes, seeds.content);
     *lock(&INTENTS) = seeds.intent_table;
 }

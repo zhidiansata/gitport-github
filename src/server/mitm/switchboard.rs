@@ -109,7 +109,7 @@ pub(super) async fn direct_full(
     Ok(resp)
 }
 
-const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
+const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500);
 
 /// 响应头预算：内容域 2s，会话域 2.5s。
 fn request_budget(content: bool) -> Duration {

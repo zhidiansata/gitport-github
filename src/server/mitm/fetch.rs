@@ -93,7 +93,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     // 请求与响应观察共用同一编码。
-    let accept = background_accept(encoding);
+    let accept = encoding.accept_value(true, true, true, true);
     // 构造整包请求，按包内压缩标记申请编码。
     let mut b = hyper::Request::builder()
         .uri(url)
@@ -114,11 +114,6 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 按包内压缩标记申请后台编码，未知时发送全部常见编码。
-fn background_accept(encoding: Encoding) -> Option<String> {
-    encoding.accept_value(true, true, true, true)
-}
-
 /// 整单拉取：初片探大小，再按需开段合并。
 pub(in crate::server::mitm) async fn fetch_bytes(
     up: &crate::server::pool::H2Upstream,
@@ -129,7 +124,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
     referer: Option<&str>,
     conds: &[(&'static str, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let accept = background_accept(encoding);
+    let accept = encoding.accept_value(true, true, true, true);
     // 初片请求申请首段 Range，防盗链域带 Referer。
     let req2 = range_request(
         url,

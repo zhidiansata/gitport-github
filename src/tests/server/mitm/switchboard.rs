@@ -23,7 +23,7 @@ fn shard_gate_only_plain_get() {
 /// github.com 首页剥查询串后命中缓存。
 #[test]
 fn home_row_limit_is_literal() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open("github.com", "/"));
@@ -36,7 +36,7 @@ fn home_row_limit_is_literal() {
 /// worker 资产前缀进缓存。
 #[test]
 fn worker_row_limit_is_prefix() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open(
@@ -55,7 +55,7 @@ fn worker_row_limit_is_prefix() {
 /// viewscreen 资产后缀进缓存，端点不进。
 #[test]
 fn viewscreen_row_limit_is_asset_suffix() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open(
@@ -86,7 +86,7 @@ fn viewscreen_row_limit_is_asset_suffix() {
 #[test]
 fn image_domains_are_shard_not_cache() {
     use crate::server::mitm::intent::{intent_of, Intent};
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(!cache_row_open("camo.githubusercontent.com", "/anything/noext"));

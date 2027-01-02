@@ -62,24 +62,14 @@ fn expand(rows: &[IntentRow]) -> Vec<(Intent, Vec<String>)> {
         .collect()
 }
 
-struct Table {
-    expanded: Vec<(Intent, Vec<String>)>,
-}
-
 /// 分诊表真源，由 routes.json 装载。
-static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
-    Mutex::new(Table {
-        expanded: Vec::new(),
-    })
-});
+static TABLE: LazyLock<Mutex<Vec<(Intent, Vec<String>)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// 装载分诊表。
 pub(crate) fn install_rows(rows: Vec<IntentRow>) {
-    let expanded = expand(&rows);
-    *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = Table { expanded };
+    *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = expand(&rows);
 }
-
-/// 分诊表唯一真源为 routes.json，缺失或损坏时为空表。
 
 /// 通配匹配：`*` 匹配任意串。
 fn glob_match(pat: &str, text: &str) -> bool {
@@ -103,7 +93,7 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
     }
     let url = format!("{h}{clean}");
     let table = TABLE.lock().unwrap_or_else(|p| p.into_inner());
-    for (intent, pats) in table.expanded.iter() {
+    for (intent, pats) in table.iter() {
         for pat in pats {
             // 含 `/` 或 `*` 按整条 host+path 通配匹配，纯域名走精确相等。
             let hit = if pat.contains('/') || pat.contains('*') {

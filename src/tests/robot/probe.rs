@@ -4,7 +4,7 @@ use std::sync::Arc;
 // 空路由表立即返回并复位防重入标志。
 #[tokio::test]
 async fn probe_resets_running_flag_when_table_empty() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install(vec![], Vec::new());
     assert!(crate::resolver::probe_targets().is_empty(), "空表时无测速目标");
     let log: LogFn = Arc::new(|_| {});
@@ -20,12 +20,8 @@ async fn probe_resets_running_flag_when_table_empty() {
 // 测速收尾：延迟写回 routes.json，独立游标文件清空。
 #[test]
 fn save_results_persists_latency_and_clears_cursor_file() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_probe_save_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("probe_save");
     std::fs::write(
         dir.join("routes.json"),
         r#"{
@@ -71,12 +67,8 @@ fn save_results_persists_latency_and_clears_cursor_file() {
 // 失败只返回不通结果，清零旧延迟，保存时不写 latency 键。
 #[tokio::test]
 async fn probe_failure_clears_latency_and_omits_saved_key() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_probe_fail_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("probe_fail");
     std::fs::write(
         dir.join("routes.json"),
         r#"{
@@ -127,7 +119,7 @@ async fn probe_failure_clears_latency_and_omits_saved_key() {
 // 测速权获取、释放与守卫复位。
 #[test]
 fn probe_begin_guard_roundtrip() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     assert!(probe_begin(), "首次应获得执行权");
     assert!(!probe_begin(), "进行中再取应失败（防重入）");
     drop(crate::robot::probe::ProbeGuard);

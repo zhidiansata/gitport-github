@@ -130,9 +130,7 @@ fn insert_matches_bitmap_randomly() {
 }
 
 fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let root = std::env::temp_dir().join(format!("gitport_cov_{}_{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::base::tests::test_tmpdir(&format!("cov_{name}"));
     (root.join("part.tmp"), root.join("out"))
 }
 

@@ -104,45 +104,39 @@ pub(crate) fn parse_entry(raw: &str) -> Option<CursorEntry> {
     })
 }
 
-/// 解析游标表：根必须是 JSON 对象，值必须是字符串。
-fn parse_cursor_file(raw: &str) -> Result<HashMap<String, CursorEntry>, String> {
+/// 解析字符串对象表：根必须是 JSON 对象，值必须是字符串，label 用于报错文案。
+fn parse_string_object(raw: &str, label: &str) -> Result<Vec<(String, String)>, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
     let obj = root
         .as_object()
         .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
-    let mut out = HashMap::new();
+    let mut out = Vec::new();
     for (key, val) in obj {
         let value = val
             .as_str()
-            .ok_or_else(|| format!("游标值类型不合法({key}): 必须是字符串"))?;
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(entry) = parse_entry(value) {
-            out.insert(key.clone(), entry);
+            .ok_or_else(|| format!("{label}类型不合法({key}): 必须是字符串"))?;
+        if !key.is_empty() {
+            out.push((key.clone(), value.to_string()));
         }
     }
     Ok(out)
 }
 
-/// 解析压缩表：根必须是 JSON 对象，值必须是字符串。
+/// 解析游标表。
+fn parse_cursor_file(raw: &str) -> Result<HashMap<String, CursorEntry>, String> {
+    Ok(parse_string_object(raw, "游标值")?
+        .into_iter()
+        .filter_map(|(k, v)| parse_entry(&v).map(|e| (k, e)))
+        .collect())
+}
+
+/// 解析压缩表，键统一小写。
 fn parse_encoding_file(raw: &str) -> Result<HashMap<String, String>, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
-    let mut out = HashMap::new();
-    for (key, val) in obj {
-        let value = val
-            .as_str()
-            .ok_or_else(|| format!("压缩值类型不合法({key}): 必须是字符串"))?;
-        if !key.is_empty() {
-            out.insert(key.to_ascii_lowercase(), value.to_string());
-        }
-    }
-    Ok(out)
+    Ok(parse_string_object(raw, "压缩值")?
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect())
 }
 
 /// 按可记游标的串发路由键过滤并排序；路由表未装载时保留全部空值外条目。
@@ -167,21 +161,16 @@ fn canonicalize(
         .collect()
 }
 
+/// 按传入顺序渲染两格缩进 JSON 对象，便于人工查看缓存文件。
 fn render_object(rows: &[(String, String)]) -> String {
-    if rows.is_empty() {
-        return "{}\n".to_string();
+    let mut map = serde_json::Map::new();
+    for (k, v) in rows {
+        map.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
-    let mut out = String::from("{\n");
-    for (i, (k, v)) in rows.iter().enumerate() {
-        if i > 0 {
-            out.push_str(",\n");
-        }
-        let ks = serde_json::to_string(k).expect("JSON 序列化不会失败");
-        let vs = serde_json::to_string(v).expect("JSON 序列化不会失败");
-        out.push_str(&format!("  {ks}: {vs}"));
-    }
-    out.push_str("\n}\n");
-    out
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&map).expect("JSON 序列化不会失败")
+    )
 }
 
 fn render_cursors(st: &RuntimeState) -> String {
@@ -326,7 +315,7 @@ pub fn cursor_note(route: &RouteInfo, ip: &str) {
         return;
     }
     if ip.is_empty() {
-        cursor_clear_key(&route.key);
+        cursor_remove(&route.key);
         return;
     }
     {
@@ -372,11 +361,6 @@ pub(crate) fn cursor_remove(route_key: &str) {
     if removed {
         schedule_save(true, false);
     }
-}
-
-/// 清游标（内容域不处理），供外部按路由键清除。
-pub fn cursor_clear_key(route_key: &str) {
-    cursor_remove(route_key);
 }
 
 /// 清空内存游标并标记待写游标文件，压缩能力表与文件原样保留（测速收尾调用）。

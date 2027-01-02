@@ -262,7 +262,6 @@ $('dlOpen').onclick = async () => {
     else msg.textContent = '';
   } catch (e) { msg.textContent = '打开失败: ' + e; }
 };
-$('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
 function fmtBytes(n) {
   if (n < 1024) return n + 'B';
   if (n < 1048576) return (n / 1024).toFixed(1) + 'KB';
@@ -361,7 +360,6 @@ async function refreshClone() {
   try { s = await (await fetch('/api/clone')).json(); } catch (e) { return; }
   renderClone(s);
 }
-$('cloneUrlClear').onclick = () => { $('cloneUrl').value = ''; $('cloneUrl').focus(); };
 $('cloneCancel').onclick = async () => {
   try {
     const r = await postJSON('/api/clone/cancel', {});

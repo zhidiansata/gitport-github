@@ -258,7 +258,6 @@ async fn h2_from_dialed(
 ) -> Result<DialedConn, String> {
     let (send, conn) = crate::robot::h2client::h2_handshake(conn_io, host).await?;
     let session = !route.content;
-    // 表内域名带节点声明的全部 host。
     let hosts = resolver::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()]);
     Ok(DialedConn {
         ip: ip.to_string(),
@@ -290,7 +289,6 @@ struct RaceLeg {
     dc: DialedConn,
 }
 
-/// 竞速总时限 8s。
 const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：每 IP 一腿并发，首胜即收（未决腿随丢弃即时取消）。
@@ -406,13 +404,7 @@ async fn build(host: &str, route: &RouteInfo, log: &LogFn) -> Result<DialedConn,
         return race_build(host, route, log).await;
     }
     // 串发建连，同 IP 全局仅一条腿。
-    let host = host.to_string();
-    let route = route.clone();
-    let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &route, &log2).await });
-    handle
-        .await
-        .map_err(|e| format!("串发任务异常: {e}"))?
+    h2_dial(host, route, log).await
 }
 
 /// 供通道池调用的拨号入口：候选全被其他 host 认领时原地等 50ms 重查。

@@ -74,7 +74,7 @@ fn run() {
             return;
         }
     }
-    // 工作目录切到 exe 所在目录。
+    // 配置与缓存按相对路径使用，工作目录须落在 exe 目录。
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -97,7 +97,7 @@ fn run() {
     if let Err(e) = crate::runtime::init(&exe_dir) {
         fail_startup(headless, "运行缓存", &e);
     }
-    if let Err(e) = settings::heal_on_start() {
+    if let Err(e) = settings::sysproxy::heal_stale_proxy() {
         fail_startup(headless, "settings.json", &e);
     }
     let t_routes = t0.elapsed();

@@ -1,6 +1,6 @@
 # 配置文件格式（settings.json / routes.json）
 
-两个文件都放 exe 同目录，可手改。代码出处：`src/settings/`（`mod.rs`、`sysproxy.rs`、`autostart.rs`）、`src/robot/route_store.rs`、`src/robot/route.rs`。
+两个文件都放 exe 同目录，可手改。代码出处：`src/settings/`（`mod.rs`、`sysproxy.rs`、`autostart.rs`）、`src/resolver/store.rs`、`src/resolver/route.rs`。
 
 ## 启动校验规则
 

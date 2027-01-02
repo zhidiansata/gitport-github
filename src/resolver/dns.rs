@@ -44,8 +44,8 @@ pub fn invalidate(name: &str) {
 /// DoH 查询与收体超时。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
-/// DoH JSON 单源查询，返回响应体。
-async fn doh_json_query(ip: &str, sni: &str, path: &str, name: &str, rr: u16) -> Result<String, String> {
+/// DoH JSON 单源查询，返回响应体（固定查 HTTPS type65）。
+async fn doh_json_query(ip: &str, sni: &str, path: &str, name: &str) -> Result<String, String> {
     let mut ssl = crate::tls::client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
         .map_err(|e| format!("DoH {ip} SNI 失败: {e}"))?;
@@ -72,7 +72,7 @@ async fn doh_json_query(ip: &str, sni: &str, path: &str, name: &str, rr: u16) ->
     });
     let req = hyper::Request::builder()
         .method(http::Method::GET)
-        .uri(format!("https://{sni}{path}?name={name}&type={rr}"))
+        .uri(format!("https://{sni}{path}?name={name}&type=65"))
         .header("accept", "application/dns-json")
         .body(())
         .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
@@ -98,8 +98,8 @@ async fn doh_json_query(ip: &str, sni: &str, path: &str, name: &str, rr: u16) ->
         .map_err(|_| format!("DoH {ip} 应答超时"))?
 }
 
-/// 解析 DoH JSON 应答，按类型取记录。
-fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
+/// 解析 DoH JSON 应答，取 type65 记录。
+fn doh_answer_datas(body: &str) -> Result<Vec<String>, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
     if v.get("Status").and_then(|s| s.as_i64()) != Some(0) {
         return Err(format!("Status 非 0({:?})", v.get("Status")));
@@ -110,7 +110,7 @@ fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
         .ok_or("无 Answer 段(NODATA)")?;
     Ok(answers
         .iter()
-        .filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(i64::from(rr)))
+        .filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(65))
         .filter_map(|a| a.get("data").and_then(|d| d.as_str()).map(str::to_string))
         .collect())
 }
@@ -161,7 +161,7 @@ async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
 
 /// 从单个 DoH 查询 HTTPS 记录并解析 ECH 钥匙。
 async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result<Vec<u8>> {
-    let body = doh_json_query(ip, sni, path, name, 65)
+    let body = doh_json_query(ip, sni, path, name)
         .await
         .map_err(std::io::Error::other)?;
     ech_from_json(&body).map_err(|e| std::io::Error::other(format!("DoH 解析失败: {e}")))
@@ -169,7 +169,7 @@ async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result
 
 /// 从 DoH JSON 正文解析 ECH 公钥。
 fn ech_from_json(body: &str) -> Result<Vec<u8>, String> {
-    for data in doh_answer_datas(body, 65)? {
+    for data in doh_answer_datas(body)? {
         if let Some(cfg) = ech_from_record(&data)? {
             return Ok(cfg);
         }

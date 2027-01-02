@@ -98,6 +98,6 @@
 | 缓存删除条件 | 命中并完整交付后删除；无容量淘汰 | server/mitm/cache.rs |
 | MITM 请求体缓冲 | 上限 1MB，超限转流式 | server/mitm/mod.rs |
 | MITM 客户端握手 / 风控重试 | 15s / 最多试完该域候选 IP 数 | server/mitm/mod.rs、defuse.rs |
-| MITM 叶子证书缓存 | 512 张，365 天有效、358 天重签 | certgen.rs |
-| ECH 钥匙缓存 | 30 分钟，内层被拒即作废 | robot/resolve.rs |
-| DoH 预算 | 系统 DNS 5s；DoH 查询/收体各 2.5s | robot/resolve.rs |
+| MITM 叶子证书缓存 | 512 张，365 天有效、358 天重签 | server/cert.rs |
+| ECH 钥匙缓存 | 30 分钟，内层被拒即作废 | resolver/dns.rs |
+| DoH 预算 | 系统 DNS 5s；DoH 查询/收体各 2.5s | resolver/dns.rs |

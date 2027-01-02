@@ -3,18 +3,6 @@
 use super::*;
 use bytes::Bytes;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gitport_cache_{}_{}_{}",
-        tag,
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn js_hdrs() -> Vec<Vec<String>> {
     vec![vec![
         "content-type".to_string(),
@@ -57,7 +45,7 @@ fn hash_name_is_stable_and_distinct() {
 
 #[test]
 fn empty_dir_skips_lookup_and_corrupt_file_is_removed() {
-    let dir = temp_dir("empty");
+    let dir = crate::base::tests::test_tmpdir("empty");
     let url = "https://github.githubassets.com/x.js";
     assert!(lookup_in(&dir, url).is_none(), "空目录不应命中");
     let missing = dir.join("does-not-exist");
@@ -72,7 +60,7 @@ fn empty_dir_skips_lookup_and_corrupt_file_is_removed() {
 
 #[test]
 fn save_load_roundtrip_and_remove() {
-    let dir = temp_dir("roundtrip");
+    let dir = crate::base::tests::test_tmpdir("roundtrip");
     let url = "https://github.githubassets.com/app.js?v=1";
     let body = b"console.log('ok');";
     save_in(&dir, url, &js_hdrs(), body).unwrap();
@@ -123,7 +111,7 @@ async fn delivery_stream_marks_success_when_drained_and_failure_on_drop() {
 
 #[tokio::test]
 async fn hit_deletes_file_only_after_full_delivery() {
-    let dir = temp_dir("hit");
+    let dir = crate::base::tests::test_tmpdir("hit");
     let url = "https://github.githubassets.com/hit.js";
     let body = Bytes::from(vec![b'x'; 100 * 1024]);
     save_in(&dir, url, &js_hdrs(), &body).unwrap();
@@ -262,7 +250,7 @@ async fn shared_pull_one_success_one_abort_cleans_after_both_finish() {
 
 #[test]
 fn shared_pull_persists_full_body_only_once() {
-    let dir = temp_dir("once");
+    let dir = crate::base::tests::test_tmpdir("once");
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let url = format!("https://example.test/persist-{n}.js");
     let (_tx, rx) = watch::channel::<PullState>(None);

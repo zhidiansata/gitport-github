@@ -64,7 +64,7 @@ pub(crate) fn install_fixture() {
 
 #[test]
 fn intercept_hits() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
     assert_eq!(intent_of("alive.github.com", "/"), Some(Intent::Intercept));
@@ -79,7 +79,7 @@ fn intercept_hits() {
 
 #[test]
 fn download_hits() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     assert_eq!(
         intent_of("codeload.github.com", "/o/r/zip/main"),
@@ -102,7 +102,7 @@ fn download_hits() {
 
 #[test]
 fn cache_hits() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     // 首页精确匹配。
     assert_eq!(intent_of("github.com", "/"), Some(Intent::Cache));
@@ -131,7 +131,7 @@ fn cache_hits() {
 
 #[test]
 fn query_stripped_before_match() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     // 剥掉带凭据查询串后仍命中同一键。
     assert_eq!(
@@ -144,7 +144,7 @@ fn query_stripped_before_match() {
 
 #[test]
 fn shard_hits_github_images() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     // 图片域归分片，不进缓存。
     assert_eq!(intent_of("avatars.githubusercontent.com", "/u/1?s=40"), Some(Intent::Shard));
@@ -158,7 +158,7 @@ fn shard_hits_github_images() {
 
 #[test]
 fn shard_hits_pixiv_image_and_asset() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     // 图片 CDN 全域归分片。
     assert_eq!(intent_of("i.pximg.net", "/img-master/img/2024/01/01/x_p0.jpg"), Some(Intent::Shard));
@@ -172,7 +172,7 @@ fn shard_hits_pixiv_image_and_asset() {
 
 #[test]
 fn shard_spares_pixiv_pages_and_github() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     // pixiv 首页与接口直连。
     assert_eq!(intent_of("www.pixiv.net", "/"), None);
@@ -187,7 +187,7 @@ fn shard_spares_pixiv_pages_and_github() {
 
 #[test]
 fn miss_goes_direct() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     install_fixture();
     assert_eq!(intent_of("github.com", "/features"), None);
     assert_eq!(intent_of("example.com", "/"), None);
@@ -197,9 +197,7 @@ fn miss_goes_direct() {
 /// 分诊表从 routes.json 装载，换表即时生效。
 #[test]
 fn intent_follows_loaded_table() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     use crate::resolver::IntentRow;
     // 默认表将 collector 归拦截，release 下载优先转交。
     install_fixture();

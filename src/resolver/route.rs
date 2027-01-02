@@ -437,20 +437,14 @@ pub fn hosts_of_ip(ip: &str) -> Option<Vec<String>> {
 }
 
 /// 测速写入实测延迟，0 表示未测。
+#[cfg(test)]
 pub fn set_latency(ip: &str, ms: u64) {
-    let topo = match lock(&TABLE).as_ref() {
-        Some(t) => t.clone(),
-        None => return,
-    };
-    let Some(i) = topo.nodes.iter().position(|n| n.ip == ip) else {
-        return;
-    };
-    topo.nodes[i].latency.store(ms, Ordering::Relaxed);
+    apply_probe_results(&[(ip.to_string(), Some(ms))]);
 }
 
 /// 报坏某 IP：延迟清零沉底（仅改内存）。
 pub fn report_bad(ip: &str) {
-    set_latency(ip, 0);
+    apply_probe_results(&[(ip.to_string(), None)]);
 }
 
 /// 批量写入测速结果：Some(ms) 写实测延迟；None 清零沉底（落盘不写 latency 键）。

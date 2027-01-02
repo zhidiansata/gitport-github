@@ -387,7 +387,7 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
     (target.to_lowercase(), def)
 }
 
-/// 上游唯一入口：受管域走池，其余走系统 DNS。
+/// 上游唯一入口：受管域走机器人直连腿（内容域竞速、会话域串发），其余走系统 DNS。
 pub async fn connect_upstream(
     host: &str,
     port: u16,

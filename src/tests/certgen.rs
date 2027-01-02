@@ -1,13 +1,32 @@
 use super::*;
 
+/// 本机假 MITM 服务端：装 acceptor 并绑空闲端口。
+async fn bind_mitm_listener(a: &Arc<Authority>) -> (tokio::net::TcpListener, SslAcceptor) {
+    let acc = tls_acceptor_of(a);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    (listener, acc)
+}
+
+/// rustls 客户端连接器：信任给定 CA 证书，alpn 控制是否选拔 h2。
+fn rustls_connector(cert_der: &[u8], alpn: bool) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(cert_der.to_vec()))
+        .unwrap();
+    let mut cc = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    if alpn {
+        cc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
+    tokio_rustls::TlsConnector::from(Arc::new(cc))
+}
+
 #[test]
 fn ca_generate_and_leaf_ctx() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = std::env::temp_dir().join(format!("gitport_cert_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("cert");
     let a = load_or_generate(&dir).unwrap();
     assert!(!a.cert_der.is_empty());
     let c1 = a.leaf_ctx("github.com").unwrap();
@@ -22,12 +41,9 @@ fn ca_generate_and_leaf_ctx() {
 /// 叶子缓存超限时淘汰最旧项。
 #[test]
 fn leaf_cache_evicts_oldest_at_cap() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = std::env::temp_dir().join(format!("gitport_leafcap_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("leafcap");
     let a = load_or_generate(&dir).unwrap();
     let ctx = a.leaf_ctx("github.com").unwrap();
     {
@@ -59,8 +75,7 @@ fn leaf_cache_evicts_oldest_at_cap() {
 
 #[test]
 fn tls_acceptor_ok() {
-    let dir = std::env::temp_dir().join(format!("gitport_tls_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("tls");
     let a = load_or_generate(&dir).unwrap();
     let _acc = tls_acceptor_of(&a);
 }
@@ -69,16 +84,12 @@ fn tls_acceptor_ok() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_handshake_roundtrip() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     // 校验 rustls 客户端与服务端互操作。
-    let dir = std::env::temp_dir().join(format!("gitport_hs_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("hs");
     let a = load_or_generate(&dir).unwrap();
-    let acc = tls_acceptor_of(&a);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, acc) = bind_mitm_listener(&a).await;
     let addr = listener.local_addr().unwrap();
 
     let srv = tokio::spawn(async move {
@@ -91,15 +102,7 @@ async fn mitm_handshake_roundtrip() {
         );
     });
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls_pki_types::CertificateDer::from(a.cert_der.clone()))
-        .unwrap();
-    let mut cc = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(cc));
+    let connector = rustls_connector(&a.cert_der, true);
     let name = rustls_pki_types::ServerName::try_from("github.com".to_string()).unwrap();
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = connector.connect(name, stream).await.unwrap();
@@ -115,11 +118,9 @@ async fn mitm_handshake_roundtrip() {
 /// 非受管域 SNI 握手必须失败。
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_rejects_unmanaged_sni() {
-    let dir = std::env::temp_dir().join(format!("gitport_mitm_neg_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("mitm_neg");
     let a = load_or_generate(&dir).unwrap();
-    let acc = tls_acceptor_of(&a);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, acc) = bind_mitm_listener(&a).await;
     let addr = listener.local_addr().unwrap();
 
     let srv = tokio::spawn(async move {
@@ -127,14 +128,7 @@ async fn mitm_rejects_unmanaged_sni() {
         tokio_boring::accept(&acc, stream).await
     });
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls_pki_types::CertificateDer::from(a.cert_der.clone()))
-        .unwrap();
-    let cc = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(cc));
+    let connector = rustls_connector(&a.cert_der, false);
     let name = rustls_pki_types::ServerName::try_from("unmanaged.example".to_string()).unwrap();
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let got = connector.connect(name, stream).await;
@@ -145,13 +139,9 @@ async fn mitm_rejects_unmanaged_sni() {
 /// 并发首握手应共享同一上下文。
 #[test]
 fn leaf_ctx_concurrent_returns_same_context() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = std::env::temp_dir().join(format!("gitport_signonce_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("signonce");
     let a = load_or_generate(&dir).unwrap();
 
     let barrier = Arc::new(std::sync::Barrier::new(20));
@@ -183,9 +173,7 @@ fn leaf_ctx_concurrent_returns_same_context() {
 /// CA 私钥 ACL 仅含当前用户与 SYSTEM。
 #[test]
 fn ca_key_acl_only_current_user_and_system() {
-    let dir = std::env::temp_dir().join(format!("gitport_acl_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("acl");
     load_or_generate(&dir).unwrap();
     let key = dir.join("ca.key");
     assert!(key.exists(), "ca.key 应已写入");

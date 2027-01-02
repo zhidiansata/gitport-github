@@ -129,7 +129,6 @@ pub async fn dial_one_timed(ip: &str) -> std::io::Result<(Dialed, u64, u64)> {
 /// 按域名拨纯 TLS，SNI=host，仅接受协商出 h2。
 pub(super) async fn dial_host(host: &str) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
-    // 镜像拨号带 host 作 SNI。
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
@@ -143,4 +142,4 @@ pub(super) async fn dial_host(host: &str) -> std::io::Result<BoringTls> {
 
 #[cfg(test)]
 #[path = "../tests/robot/hands.rs"]
-pub(crate) mod tests; // 测试证书材料定位给 MITM 下载门的本机假上游复用
+mod tests;

@@ -253,7 +253,7 @@ fn clear_if_ours(key: &RegKey, cur: &str, state: &StateBlock) -> Result<(), Stri
     restore_or_clear(key, state)
 }
 
-pub(super) fn heal_stale_proxy() -> Result<(), String> {
+pub(crate) fn heal_stale_proxy() -> Result<(), String> {
     let _op = crate::base::lock(&PROXY_OP);
     let state = read_state()?;
     // 仅开关开启或有备份时才操作注册表。

@@ -16,7 +16,7 @@ fn request_log_only_keeps_failures() {
 
 #[test]
 fn telemetry_paths_intercepted_only() {
-    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     use crate::server::mitm::intent::{intent_of, Intent};
     crate::server::mitm::intent::intent_tests::install_fixture();
     let is_telemetry = |host: &str, path: &str| intent_of(host, path) == Some(Intent::Intercept);
@@ -144,9 +144,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
 /// 入口一次性装好路由身份、压缩标记与改写后的上游请求。
 #[test]
 fn prepare_upstream_builds_route_mark_and_encoding() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     crate::runtime::clear_encoding_table();
     crate::runtime::set_encoding_for_test("github.com", "gzip");

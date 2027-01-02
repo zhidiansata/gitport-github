@@ -23,16 +23,6 @@ fn parse_settings_err(raw: &str) -> String {
     }
 }
 
-fn test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gitport_settings_disk_{}_{tag}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 /// 模板解析往返不丢各分区。
 #[test]
 fn parse_keeps_mirrors() {
@@ -73,10 +63,8 @@ use super::*;
 
 #[test]
 fn save_emits_full_schema_in_canonical_order() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = test_dir("schema");
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("schema");
     init_exe_dir(&dir);
     let doc = SettingsDoc {
         config: ConfigBlock {
@@ -119,9 +107,7 @@ fn save_emits_full_schema_in_canonical_order() {
 
 #[test]
 fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_test(Vec::new(), Vec::new());
     // 任一区块不合法整份拒绝。
     let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"}}"#;
@@ -137,9 +123,7 @@ fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
 
 #[test]
 fn settings_invalid_section_rejects_whole_file() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{
             "config": {"mitm": true},
@@ -207,24 +191,30 @@ fn worker_mirrors_roundtrip() {
     assert!(parse_settings(r#"{"config":{"workerMirrors":"oops","mitm":true}}"#).is_err());
 }
 
-/// 开关缺键归零，显式 true 保留。
+/// 布尔开关契约：缺键归零、显式 false 归零、显式 true 保留、类型错报错（弹窗切页/亮色主题同型）。
 #[test]
-fn download_open_page_missing_is_off() {
-    assert!(!parse_config("{}").download_open_page);
-    assert!(!parse_config(r#"{"config":{"downloadOpenPage":false}}"#).download_open_page);
-    assert!(parse_config(r#"{"config":{"downloadOpenPage":true}}"#).download_open_page);
-    let err = parse_settings(r#"{"config":{"downloadOpenPage":"yes"}}"#).err().unwrap();
-    assert!(err.contains("invalid type"), "{err}");
-}
-
-/// 开关缺键归零（暗色），显式 true 保留。
-#[test]
-fn light_theme_missing_is_dark() {
-    assert!(!parse_config("{}").light_theme);
-    assert!(!parse_config(r#"{"config":{"lightTheme":false}}"#).light_theme);
-    assert!(parse_config(r#"{"config":{"lightTheme":true}}"#).light_theme);
-    let err = parse_settings(r#"{"config":{"lightTheme":"yes"}}"#).err().unwrap();
-    assert!(err.contains("invalid type"), "{err}");
+fn bool_switch_schema_missing_off_true_kept() {
+    for (key, get) in [
+        (
+            "downloadOpenPage",
+            (|c: &ConfigBlock| c.download_open_page) as fn(&ConfigBlock) -> bool,
+        ),
+        ("lightTheme", |c: &ConfigBlock| c.light_theme),
+    ] {
+        assert!(!get(&parse_config("{}")), "{key} 缺键应归零");
+        assert!(
+            !get(&parse_config(&format!(r##"{{"config":{{"{key}":false}}}}"##))),
+            "{key} 显式 false 应归零"
+        );
+        assert!(
+            get(&parse_config(&format!(r##"{{"config":{{"{key}":true}}}}"##))),
+            "{key} 显式 true 应保留"
+        );
+        let err = parse_settings(&format!(r##"{{"config":{{"{key}":"yes"}}}}"##))
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid type"), "{err}");
+    }
 }
 
 /// 镜像条目只验 JSON 类型，坏 URL 原样装载，省略 on 视为关闭。
@@ -262,10 +252,8 @@ fn bom_is_rejected_strictly() {
 /// 设置不常驻内存：缺文件默认值，外部改盘立刻可见，修改立即落盘且只写两块。
 #[test]
 fn settings_read_fresh_from_disk_and_write_immediately() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = test_dir("fresh");
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("fresh");
     init_exe_dir(&dir);
     assert!(!mitm().unwrap(), "缺文件按默认值");
     assert!(!close_to_tray().unwrap());
@@ -299,10 +287,8 @@ fn settings_read_fresh_from_disk_and_write_immediately() {
 /// 并发改不同字段不互相覆盖：写操作串行读改写。
 #[test]
 fn concurrent_updates_preserve_each_other() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = test_dir("concurrent");
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("concurrent");
     init_exe_dir(&dir);
     let a = std::thread::spawn(|| set_mitm(true));
     let b = std::thread::spawn(|| set_close_to_tray(true));
@@ -318,10 +304,8 @@ fn concurrent_updates_preserve_each_other() {
 /// 坏设置文件直接报错，悄悄用默认值顶替是不允许的。
 #[test]
 fn bad_settings_file_returns_error() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = test_dir("bad");
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("bad");
     init_exe_dir(&dir);
     let path = dir.join("settings.json");
     std::fs::write(&path, "{ broken").unwrap();

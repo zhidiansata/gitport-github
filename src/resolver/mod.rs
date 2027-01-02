@@ -13,8 +13,6 @@ pub use route::{
 };
 #[cfg(test)]
 pub use route::set_latency;
-#[allow(unused_imports)]
-pub use route::NodeIp;
 #[cfg(test)]
 pub use route::is_content;
 pub use store::{load, save_routes_now};
@@ -30,7 +28,7 @@ pub(crate) use route::{candidate_calls, dial_targets_raw, reset_candidate_calls}
 
 #[cfg(test)]
 pub(crate) use store::{
-    build_node, encode_routes, install_seed_routes, parse_routes, seed_db,
+    node_from_valid, encode_routes, install_seed_routes, parse_routes, seed_db,
 };
 #[cfg(test)]
 pub(crate) use route::{install, install_test, route_for, IpNode, IpSpec};

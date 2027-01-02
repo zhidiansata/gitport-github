@@ -103,13 +103,6 @@ cargo build --release
 cargo test
 ```
 
-仅 Windows + BoringSSL 本地编译，换机器须核对 `.cargo/config.toml`：
-
-- `[env]` 四个 `CC`/`CXX` 指向本机 clang-cl.exe（原生 cl.exe 会报 D8050/LNK1104）
-- `INCLUDE`/`LIB` 指向 MSVC v143 与 Windows SDK
-- `CMAKE_GENERATOR = "Ninja"`，`ninja.exe`/`nasm.exe` 在 PATH
-- `[profile.dev.package.boring-sys]` 的 `opt-level = 1` + `debug = 0` 修 /MDd 链接错，勿删
-
-工具安装与环境变量逐项排错见 [docs/BUILD.md](docs/BUILD.md)。
+仅 Windows + BoringSSL 本地编译，换机器须核对 `.cargo/config.toml` 的本机路径与固化坑，逐项见 [docs/BUILD.md](docs/BUILD.md)。
 
 缓存见 [docs/CACHE.md](docs/CACHE.md)，下载器见 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)，术语见 [docs/GLOSSARY.md](docs/GLOSSARY.md)。

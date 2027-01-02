@@ -2,26 +2,19 @@
 
 use super::*;
 
-fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "gitport_runtime_file_{}_{tag}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 fn cursors_file(dir: &Path) -> PathBuf {
     dir.join(".cache").join("cursors.json")
 }
 
 fn encoding_file(dir: &Path) -> PathBuf {
     dir.join(".cache").join("encoding.json")
+}
+
+/// 两个解析入口共用的严格形状：坏 JSON、根非对象、值非字符串。
+fn assert_strict_shape(f: &dyn Fn(&str) -> Result<(), String>) {
+    assert!(f("not json").unwrap_err().contains("不是合法 JSON"));
+    assert!(f("[]").unwrap_err().contains("根必须是 JSON 对象"));
+    assert!(f(r#"{"github.com":123}"#).unwrap_err().contains("必须是字符串"));
 }
 
 #[test]
@@ -62,11 +55,7 @@ fn parse_entry_accepts_ip_and_ech_suffix() {
 
 #[test]
 fn parse_cursor_file_is_strict_about_shape() {
-    assert!(parse_cursor_file("not json").unwrap_err().contains("不是合法 JSON"));
-    assert!(parse_cursor_file("[]").unwrap_err().contains("根必须是 JSON 对象"));
-    assert!(parse_cursor_file(r#"{"github.com":123}"#)
-        .unwrap_err()
-        .contains("必须是字符串"));
+    assert_strict_shape(&|raw| parse_cursor_file(raw).map(|_| ()));
     let ok = parse_cursor_file(
         r#"{"github.com":"140.82.114.6","pixiv":"1.2.3.4|ech:ech.example","empty":"  "}"#,
     )
@@ -78,11 +67,7 @@ fn parse_cursor_file_is_strict_about_shape() {
 
 #[test]
 fn parse_encoding_file_is_strict_about_shape() {
-    assert!(parse_encoding_file("not json").unwrap_err().contains("不是合法 JSON"));
-    assert!(parse_encoding_file("[]").unwrap_err().contains("根必须是 JSON 对象"));
-    assert!(parse_encoding_file(r#"{"github.com":123}"#)
-        .unwrap_err()
-        .contains("必须是字符串"));
+    assert_strict_shape(&|raw| parse_encoding_file(raw).map(|_| ()));
     let ok = parse_encoding_file(r#"{"GITHUB.COM":"gzip","x.example":"br"}"#).unwrap();
     assert_eq!(ok.len(), 2);
     assert_eq!(ok["github.com"], "gzip", "压缩表域名字母转小写");
@@ -91,13 +76,13 @@ fn parse_encoding_file_is_strict_about_shape() {
 
 #[test]
 fn init_filters_stale_and_content_keys_and_writes_only_cursor_file() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     let keys = crate::resolver::cursor_keys();
     assert!(keys.len() >= 2, "种子表应有多个串发路由键");
     let first = keys[0].clone();
     let last = keys[keys.len() - 1].clone();
-    let dir = tmpdir("canonical");
+    let dir = crate::base::tests::test_tmpdir("canonical");
     let cursor_raw = format!(
         r#"{{"stale/key":"9.9.9.9","raw.githubusercontent.com":"185.199.108.133","{last}":"1.1.1.1","{first}":"140.82.114.6|ech:ech.example"}}"#
     );
@@ -173,9 +158,9 @@ fn init_filters_stale_and_content_keys_and_writes_only_cursor_file() {
 
 #[test]
 fn init_without_files_starts_empty_and_writes_nothing() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("empty");
+    let dir = crate::base::tests::test_tmpdir("empty");
     init(&dir).unwrap();
     assert_eq!(cursor_of("github.com"), None);
     assert_eq!(encoding_of("github.com"), Encoding::Any);
@@ -206,9 +191,9 @@ fn init_without_files_starts_empty_and_writes_nothing() {
 
 #[test]
 fn init_loads_each_file_independently() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("only-encoding");
+    let dir = crate::base::tests::test_tmpdir("only-encoding");
     std::fs::create_dir_all(dir.join(".cache")).unwrap();
     std::fs::write(encoding_file(&dir), r#"{"x.example":"br"}"#).unwrap();
     init(&dir).unwrap();
@@ -217,7 +202,7 @@ fn init_loads_each_file_independently() {
     assert!(!cursors_file(&dir).exists(), "缺游标文件不主动创建");
     let _ = std::fs::remove_dir_all(&dir);
 
-    let dir = tmpdir("only-cursors");
+    let dir = crate::base::tests::test_tmpdir("only-cursors");
     std::fs::create_dir_all(dir.join(".cache")).unwrap();
     std::fs::write(cursors_file(&dir), r#"{"github.com":"140.82.114.6"}"#).unwrap();
     init(&dir).unwrap();
@@ -229,9 +214,9 @@ fn init_loads_each_file_independently() {
 
 #[test]
 fn init_reports_bad_runtime_file() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("bad");
+    let dir = crate::base::tests::test_tmpdir("bad");
     std::fs::create_dir_all(dir.join(".cache")).unwrap();
     std::fs::write(cursors_file(&dir), "{ 这不是 JSON").unwrap();
 
@@ -257,9 +242,9 @@ fn init_reports_bad_runtime_file() {
 
 #[test]
 fn save_marks_dirty_extends_deadline_and_flush_writes_both_tables() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("debounce-state");
+    let dir = crate::base::tests::test_tmpdir("debounce-state");
     init(&dir).unwrap();
     let route = crate::resolver::route_info("github.com").expect("github.com 在表内");
     cursor_note(&route, "140.82.114.6");
@@ -293,9 +278,9 @@ fn save_marks_dirty_extends_deadline_and_flush_writes_both_tables() {
 
 #[test]
 fn save_worker_writes_dirty_tables_after_one_second_idle() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("debounce-worker");
+    let dir = crate::base::tests::test_tmpdir("debounce-worker");
     init(&dir).unwrap();
     let route = crate::resolver::route_info("github.com").expect("github.com 在表内");
     cursor_note(&route, "140.82.114.6");
@@ -328,7 +313,7 @@ fn save_worker_writes_dirty_tables_after_one_second_idle() {
 
 #[test]
 fn encoding_table_states_and_unknown() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     clear_encoding_table();
     assert_eq!(encoding_of("unknown.example"), Encoding::Any);
     set_encoding_for_test("a.example", "br");
@@ -350,9 +335,9 @@ fn encoding_table_states_and_unknown() {
 
 #[test]
 fn note_encoding_records_once_and_keeps_cursor_file_untouched() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = tmpdir("encoding");
+    let dir = crate::base::tests::test_tmpdir("encoding");
     init(&dir).unwrap();
     let route = crate::resolver::route_info("github.com").expect("github.com 在表内");
     cursor_note(&route, "140.82.114.6");
@@ -382,7 +367,7 @@ fn note_encoding_records_once_and_keeps_cursor_file_untouched() {
 
 #[test]
 fn note_encoding_in_memory_never_overwrites() {
-    let _g = lock();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     clear_encoding_table();
     assert!(note_encoding_in_memory("x.example", Encoding::Br));
     assert!(!note_encoding_in_memory("x.example", Encoding::Gzip));

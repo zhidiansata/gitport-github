@@ -294,19 +294,25 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
 }
 
 /// 管理界面设置页一次读完所需字段。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingsView {
+    pub autostart: bool,
     pub close_to_tray: bool,
+    #[serde(rename = "githubPAC")]
     pub github_pac: bool,
     pub download_path: String,
     pub download_done_hide_window: bool,
     pub download_open_page: bool,
     pub worker_mirrors: Vec<WorkerMirror>,
+    /// 亮色主题（纸质白）。
     pub light_theme: bool,
 }
 
 pub fn settings_view() -> Result<SettingsView, String> {
     let doc = read_doc()?;
     Ok(SettingsView {
+        autostart: autostart::autostart_enabled(),
         close_to_tray: doc.config.close_to_tray,
         github_pac: doc.state.github_pac,
         download_path: doc.config.download_path,
@@ -315,11 +321,6 @@ pub fn settings_view() -> Result<SettingsView, String> {
         worker_mirrors: doc.config.worker_mirrors,
         light_theme: doc.config.light_theme,
     })
-}
-
-/// 启动钩子：配置校验通过后自愈系统代理残留。
-pub fn heal_on_start() -> Result<(), String> {
-    sysproxy::heal_stale_proxy()
 }
 
 #[cfg(test)]

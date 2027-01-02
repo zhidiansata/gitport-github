@@ -177,8 +177,8 @@ fn parse_intent_table_ordered_and_types_only() {
 
 /// 节点转换不修改字段，latency 缺省 0。
 #[test]
-fn build_node_keeps_fields_verbatim() {
-    let node: IpNode = build_node(spec(
+fn node_from_valid_keeps_fields_verbatim() {
+    let node: IpNode = node_from_valid(spec(
         "1.1.1.1",
         &["githubassets.com", "*.github.com(api,docs)"],
         Some(42),
@@ -189,31 +189,27 @@ fn build_node_keeps_fields_verbatim() {
     assert_eq!(node.latency.load(Ordering::Relaxed), 42);
     assert_eq!(node.ech.as_deref(), Some("cloudflare-ech.com"));
 
-    let node = build_node(spec("8.8.8.8", &["x.example"], None, None));
+    let node = node_from_valid(spec("8.8.8.8", &["x.example"], None, None));
     assert_eq!(node.latency.load(Ordering::Relaxed), 0);
     assert_eq!(node.ech, None);
 }
 
 /// 非法语义值不修正，原样进入内存节点。
 #[test]
-fn build_node_keeps_bad_values_verbatim() {
+fn node_from_valid_keeps_bad_values_verbatim() {
     for bad_ip in ["", " 1.1.1.1", "1.2.3.4,5.6.7.8", "1.2.3.4/24", "256.1.1.1", "localhost"] {
-        let node = build_node(spec(bad_ip, &["a.example"], None, None));
+        let node = node_from_valid(spec(bad_ip, &["a.example"], None, None));
         assert_eq!(node.ip, bad_ip);
     }
-    let node = build_node(spec("1.1.1.1", &["API.GitHub.com", "API.GitHub.com"], None, None));
+    let node = node_from_valid(spec("1.1.1.1", &["API.GitHub.com", "API.GitHub.com"], None, None));
     assert_eq!(node.hosts, vec!["API.GitHub.com", "API.GitHub.com"]);
 }
 
 /// 坏值照常装载且不写盘；缺文件或类型错误拒绝装载。
 #[test]
 fn serial_load_loads_bad_values_and_rejects_bad_shape() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_strict_routes_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("strict_routes");
     let path = dir.join("routes.json");
 
     let bad_value = r#"{
@@ -270,12 +266,8 @@ fn serial_load_loads_bad_values_and_rejects_bad_shape() {
 /// 合法文件原样装载且不写盘。
 #[test]
 fn serial_load_valid_file_leaves_disk_untouched() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_strict_routes_ok_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("strict_routes_ok");
     let raw = r#"{
   "ips": [{"ip": "9.9.9.9", "hosts": ["github.com", "*.githubusercontent.com"]}],
   "routes": {"content": ["*.githubusercontent.com"]}
@@ -297,12 +289,8 @@ fn serial_load_valid_file_leaves_disk_untouched() {
 /// 任一区块类型错整份拒绝。
 #[test]
 fn serial_load_bad_shape_rejects_whole_file() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_sections_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
+    let dir = crate::base::tests::test_tmpdir("sections");
     let path = dir.join("routes.json");
 
     let raw = r#"{

@@ -36,12 +36,9 @@ fn split_target_parses_and_defaults() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn plain_http_post_body_forwarded_intact() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     // 路由表指向本机假上游。
-    let dir = std::env::temp_dir().join(format!("gitport_srv_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::base::tests::test_tmpdir("srv_test");
     std::fs::write(
         dir.join("routes.json"),
         r#"{"ips":[{"ip":"127.0.0.1","hosts":["github.com"]}]}"#,

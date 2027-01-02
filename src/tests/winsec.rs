@@ -4,8 +4,7 @@ use std::process::Command;
 /// 收紧后仅剩当前用户与 SYSTEM，无继承标记。
 #[test]
 fn acl_keeps_only_user_and_system() {
-    let dir = std::env::temp_dir().join(format!("gitport_acl_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("acl");
     let f = dir.join("ca.key");
     std::fs::write(&f, b"x").unwrap();
     let p = f.to_string_lossy().to_string();

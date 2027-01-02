@@ -7,65 +7,55 @@ use http_body_util::BodyExt;
 use std::sync::Arc;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
+fn req(uri: &str, ae: Option<&str>) -> hyper::Request<()> {
+    let mut b = hyper::Request::builder().uri(uri);
+    if let Some(ae) = ae {
+        b = b.header("accept-encoding", ae);
+    }
+    b.body(()).unwrap()
+}
+
 /// gzip;q=0 明确拒绝。
 #[test]
 fn accepts_gzip_respects_explicit_reject() {
-    let mk = |ae: &str| {
-        hyper::Request::builder()
-            .header("accept-encoding", ae)
-            .body(())
-            .unwrap()
-    };
-    assert!(accepts_token(&mk("gzip, deflate"), "gzip"));
-    assert!(accepts_token(&mk("GZIP"), "gzip"));
-    assert!(accepts_token(&mk("br, gzip;q=1"), "gzip"));
-    assert!(!accepts_token(&mk("gzip;q=0"), "gzip"));
-    assert!(!accepts_token(&mk("br"), "gzip"));
+    assert!(accepts_token(&req("/", Some("gzip, deflate")), "gzip"));
+    assert!(accepts_token(&req("/", Some("GZIP")), "gzip"));
+    assert!(accepts_token(&req("/", Some("br, gzip;q=1")), "gzip"));
+    assert!(!accepts_token(&req("/", Some("gzip;q=0")), "gzip"));
+    assert!(!accepts_token(&req("/", Some("br")), "gzip"));
     // 分号与等号空白合法，仍为明确拒绝。
-    assert!(!accepts_token(&mk("gzip; q=0"), "gzip"));
-    assert!(!accepts_token(&mk("gzip ; q=0"), "gzip"));
-    assert!(!accepts_token(&mk("br, gzip;q=0"), "gzip"));
+    assert!(!accepts_token(&req("/", Some("gzip; q=0")), "gzip"));
+    assert!(!accepts_token(&req("/", Some("gzip ; q=0")), "gzip"));
+    assert!(!accepts_token(&req("/", Some("br, gzip;q=0")), "gzip"));
 }
 
 /// br 的 q 值解析与 gzip 一致。
 #[test]
 fn accepts_brotli_respects_explicit_reject() {
-    let mk = |ae: &str| {
-        hyper::Request::builder()
-            .header("accept-encoding", ae)
-            .body(())
-            .unwrap()
-    };
-    assert!(accepts_token(&mk("br, gzip"), "br"));
-    assert!(accepts_token(&mk("BR"), "br"));
-    assert!(accepts_token(&mk("gzip;q=1, br"), "br"));
-    assert!(!accepts_token(&mk("br;q=0"), "br"));
-    assert!(!accepts_token(&mk("gzip"), "br"));
+    assert!(accepts_token(&req("/", Some("br, gzip")), "br"));
+    assert!(accepts_token(&req("/", Some("BR")), "br"));
+    assert!(accepts_token(&req("/", Some("gzip;q=1, br")), "br"));
+    assert!(!accepts_token(&req("/", Some("br;q=0")), "br"));
+    assert!(!accepts_token(&req("/", Some("gzip")), "br"));
     // 分号与等号空白合法，仍为明确拒绝。
-    assert!(!accepts_token(&mk("br; q=0"), "br"));
-    assert!(!accepts_token(&mk("br ; q=0"), "br"));
-    assert!(!accepts_token(&mk("gzip, br;q=0"), "br"));
+    assert!(!accepts_token(&req("/", Some("br; q=0")), "br"));
+    assert!(!accepts_token(&req("/", Some("br ; q=0")), "br"));
+    assert!(!accepts_token(&req("/", Some("gzip, br;q=0")), "br"));
 }
 
 /// zstd 与 deflate 的 q 值解析一致。
 #[test]
 fn accepts_zstd_and_deflate_respect_explicit_reject() {
-    let mk = |ae: &str| {
-        hyper::Request::builder()
-            .header("accept-encoding", ae)
-            .body(())
-            .unwrap()
-    };
-    assert!(accepts_token(&mk("gzip, deflate, br, zstd"), "zstd"));
-    assert!(accepts_token(&mk("ZSTD"), "zstd"));
-    assert!(!accepts_token(&mk("gzip, deflate, br"), "zstd"));
-    assert!(!accepts_token(&mk("zstd;q=0"), "zstd"));
-    assert!(!accepts_token(&mk("zstd ; q=0"), "zstd"));
-    assert!(accepts_token(&mk("gzip, deflate"), "deflate"));
-    assert!(accepts_token(&mk("DEFLATE"), "deflate"));
-    assert!(!accepts_token(&mk("gzip, br"), "deflate"));
-    assert!(!accepts_token(&mk("deflate;q=0"), "deflate"));
-    assert!(!accepts_token(&mk("deflate ; q=0"), "deflate"));
+    assert!(accepts_token(&req("/", Some("gzip, deflate, br, zstd")), "zstd"));
+    assert!(accepts_token(&req("/", Some("ZSTD")), "zstd"));
+    assert!(!accepts_token(&req("/", Some("gzip, deflate, br")), "zstd"));
+    assert!(!accepts_token(&req("/", Some("zstd;q=0")), "zstd"));
+    assert!(!accepts_token(&req("/", Some("zstd ; q=0")), "zstd"));
+    assert!(accepts_token(&req("/", Some("gzip, deflate")), "deflate"));
+    assert!(accepts_token(&req("/", Some("DEFLATE")), "deflate"));
+    assert!(!accepts_token(&req("/", Some("gzip, br")), "deflate"));
+    assert!(!accepts_token(&req("/", Some("deflate;q=0")), "deflate"));
+    assert!(!accepts_token(&req("/", Some("deflate ; q=0")), "deflate"));
 }
 
 /// 上行请求体 2MB 须完整送达。
@@ -132,46 +122,32 @@ async fn h2_body_pump_delivers_every_byte() {
 
 #[test]
 fn forced_encoding_prefers_full_negotiation() {
-    let req = hyper::Request::builder()
-        .uri("https://github.com/a")
-        .header("accept-encoding", "gzip, deflate, br, zstd")
-        .body(())
-        .unwrap();
-    let out = upstream_request(&req, "github.com", crate::server::encoding::Encoding::Any).unwrap();
+    let r = req("https://github.com/a", Some("gzip, deflate, br, zstd"));
+    let out = upstream_request(&r, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.headers().get("accept-encoding").unwrap(),
         "br, zstd, gzip, deflate",
         "全能力客户端强制四档：服务器按自身能力选，不吃 br/zstd 时自动落 gzip"
     );
 
-    let req_gz = hyper::Request::builder()
-        .uri("https://github.com/a")
-        .header("accept-encoding", "gzip, deflate")
-        .body(())
-        .unwrap();
-    let out_gz = upstream_request(&req_gz, "github.com", crate::server::encoding::Encoding::Any).unwrap();
+    let r_gz = req("https://github.com/a", Some("gzip, deflate"));
+    let out_gz = upstream_request(&r_gz, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out_gz.headers().get("accept-encoding").unwrap(),
         "gzip, deflate",
         "只收 gzip/deflate 的客户端发这两档"
     );
 
-    let req2 = hyper::Request::builder()
-        .uri("https://github.com/a")
-        .body(())
-        .unwrap();
-    let out2 = upstream_request(&req2, "github.com", crate::server::encoding::Encoding::Any).unwrap();
+    let r2 = req("https://github.com/a", None);
+    let out2 = upstream_request(&r2, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert!(
         out2.headers().get("accept-encoding").is_none(),
         "未声明的客户端应回身份编码"
     );
 
-    let req3 = hyper::Request::builder()
-        .uri("https://raw.githubusercontent.com/a")
-        .body(())
-        .unwrap();
+    let r3 = req("https://raw.githubusercontent.com/a", None);
     let out3 = upstream_request(
-        &req3,
+        &r3,
         "raw.githubusercontent.com",
         crate::server::encoding::Encoding::Any,
     )
@@ -238,34 +214,24 @@ fn infer_encoding_only_when_br_offered() {
 /// 按压缩标记生成 accept-encoding。
 #[test]
 fn upstream_request_uses_encoding_mark() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::runtime::clear_encoding_table();
-    let req = hyper::Request::builder()
-        .uri("https://githubassets.example/a.js")
-        .header("accept-encoding", "gzip, deflate, br, zstd")
-        .body(())
-        .unwrap();
+    let r = req("https://githubassets.example/a.js", Some("gzip, deflate, br, zstd"));
     // 未知且客户端全收时发送四档。
-    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Any).unwrap();
+    let out = upstream_request(&r, "githubassets.example", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.headers().get("accept-encoding").unwrap(),
         "br, zstd, gzip, deflate"
     );
     // 标记 gzip 时单发 gzip。
-    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Gzip).unwrap();
+    let out = upstream_request(&r, "githubassets.example", crate::server::encoding::Encoding::Gzip).unwrap();
     assert_eq!(out.headers().get("accept-encoding").unwrap(), "gzip");
     // 标记 zstd 时单发 zstd。
-    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Zstd).unwrap();
+    let out = upstream_request(&r, "githubassets.example", crate::server::encoding::Encoding::Zstd).unwrap();
     assert_eq!(out.headers().get("accept-encoding").unwrap(), "zstd");
     // 无交集时不写 accept-encoding。
-    let req_gz = hyper::Request::builder()
-        .uri("https://githubassets.example/a.js")
-        .header("accept-encoding", "gzip")
-        .body(())
-        .unwrap();
-    let out = upstream_request(&req_gz, "githubassets.example", crate::server::encoding::Encoding::Br).unwrap();
+    let r_gz = req("https://githubassets.example/a.js", Some("gzip"));
+    let out = upstream_request(&r_gz, "githubassets.example", crate::server::encoding::Encoding::Br).unwrap();
     assert!(out.headers().get("accept-encoding").is_none());
     crate::runtime::clear_encoding_table();
 }

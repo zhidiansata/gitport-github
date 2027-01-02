@@ -318,7 +318,6 @@ async fn stream_passthrough(
     let host = &packet.host;
     let path = &packet.path;
     let t0 = Instant::now();
-    let mut body = Some(body);
     let (fut, send, guard, up) = 'conn: {
         let cached = crate::server::pool::cached_for_host(host);
         if let Some(up) = cached {
@@ -346,9 +345,7 @@ async fn stream_passthrough(
         (log)(&format!("[流式] {host}{path} 两条连接腿均失败, 放弃"));
         return plain_502();
     };
-    let pump = body
-        .take()
-        .map(|b| h2client::h2_spawn_pump(send, b, log.clone()));
+    let pump = h2client::h2_spawn_pump(send, body, log.clone());
     let timed = tokio::time::timeout(
         std::time::Duration::from_secs(upstream::STREAM_HEAD_BUDGET_SECS),
         h2client::h2_recv_response(fut, guard),
@@ -356,7 +353,6 @@ async fn stream_passthrough(
     .await;
     match timed {
         Ok(Ok(resp)) => {
-            *packet.info.lock().unwrap() = (up.ip.clone(), up.id);
             crate::robot::cursor_note(&packet.route, &up.ip);
             (log)(&format!(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
@@ -366,16 +362,12 @@ async fn stream_passthrough(
             write_upstream(log, resp, "stream", host, path)
         }
         Ok(Err(e)) => {
-            if let Some(h) = &pump {
-                h.abort();
-            }
+            pump.abort();
             (log)(&format!("[流式] {host}{path} 上游响应失败: {e}"));
             plain_502()
         }
         Err(_) => {
-            if let Some(h) = &pump {
-                h.abort();
-            }
+            pump.abort();
             (log)(&format!(
                 "[流式] {host}{path} 响应头预算({}s)超时",
                 upstream::STREAM_HEAD_BUDGET_SECS

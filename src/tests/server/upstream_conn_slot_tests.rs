@@ -6,26 +6,34 @@ use crate::robot::h2client::{empty_body, h2_send};
 use crate::base::lock;
 use std::sync::atomic::AtomicU32;
 
-/// 用本机 duplex 构造 H2Upstream。
-async fn mk_up(ip: &str) -> H2Upstream {
-    let (client_io, server_io) = tokio::io::duplex(4096);
-    tokio::spawn(async move {
-        let _ = h2::server::handshake(server_io).await;
-    });
-    let (send, conn) = h2::client::handshake(client_io).await.expect("duplex 握手");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
-}
-
-/// 构造回显 :authority 的活连接。
-async fn live_conn(ip: &str) -> H2Upstream {
+/// duplex 双工上建 h2：serve 为服务端行为（裸握手/回显/空转），返回上游与连接驱动句柄。
+async fn duplex_h2(
+    ip: &str,
+    serve: impl FnOnce(h2::server::Connection<tokio::io::DuplexStream, Bytes>)
+        -> futures_util::future::BoxFuture<'static, ()>
+    + Send
+    + 'static,
+) -> (H2Upstream, crate::robot::h2client::H2Conn) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let Ok(mut conn) = h2::server::handshake(server_io).await else {
-            return;
-        };
+        if let Ok(conn) = h2::server::handshake(server_io).await {
+            serve(conn).await;
+        }
+    });
+    let (send, conn) = crate::robot::h2client::h2_handshake(client_io, "test")
+        .await
+        .expect("duplex 握手");
+    (
+        H2Upstream::new(ip.to_string(), vec![ip.to_string()], send),
+        conn,
+    )
+}
+
+/// 服务端回显 :authority 的服务循环。
+fn echo_server(
+    mut conn: h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
         while let Some(Ok((req, mut respond))) = conn.accept().await {
             let auth = req
                 .uri()
@@ -41,21 +49,41 @@ async fn live_conn(ip: &str) -> H2Upstream {
                 let _ = send.send_data(Bytes::from_static(b"ok"), true);
             }
         }
-    });
-    let (send, conn) = h2::client::handshake(client_io).await.expect("client 握手");
+    })
+}
+
+/// 服务端只 accept 不应答的空转循环。
+fn bare_server(
+    mut conn: h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        while let Some(Ok((_req, _respond))) = conn.accept().await {}
+    })
+}
+
+/// 用本机 duplex 构造 H2Upstream（服务端只握手不服务）。
+async fn mk_up(ip: &str) -> H2Upstream {
+    let (up, conn) = duplex_h2(ip, |_| Box::pin(async {})).await;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    H2Upstream::new(ip.to_string(), vec![ip.to_string()], send)
+    up
+}
+
+/// 构造回显 :authority 的活连接。
+async fn live_conn(ip: &str) -> H2Upstream {
+    let (up, conn) = duplex_h2(ip, echo_server).await;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    up
 }
 
 /// 池按通道 id 存储，互不覆盖。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn one_channel_one_slot_by_id() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     let ip = "9.9.9.1";
     let first = mk_up(ip).await;
     let first_id = first.id;
@@ -110,9 +138,7 @@ async fn inflight_count_follows_response_body_lifecycle() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn shared_conn_keeps_target_authority_across_hosts() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     let ip = "9.9.6.1";
     let donor = live_conn(ip).await;
     let donor_id = donor.id;
@@ -149,9 +175,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 async fn conn_end_removes_itself_from_pool() {
     use std::time::Duration;
 
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
 
     let ip = "9.9.9.5";
 
@@ -205,9 +229,7 @@ async fn conn_end_removes_itself_from_pool() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn get_or_build_rides_pool_channel_without_dialing() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     // IP 须在路由表候选中。
     let ip = crate::resolver::candidates("github.com")
@@ -232,9 +254,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn cached_for_host_matches_bracketed_host_rule() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     // 清场只留本次通道。
     lock(conn_pool()).clear();
     crate::resolver::install_seed_routes();
@@ -264,17 +284,10 @@ async fn cached_for_host_matches_bracketed_host_rule() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn drop_and_mark_clears_cursor_and_sinks_ip() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     // 清场复位游标与延迟。
     crate::resolver::install_seed_routes();
-    let dir = std::env::temp_dir().join(format!(
-        "gitport_slot_cursor_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("slot_cursor");
     crate::robot::cursor_install_test(&dir, &[]);
     let route = crate::resolver::route_info("github.com").expect("路由行存在");
     let targets = crate::resolver::candidates("github.com").expect("种子表必有 github.com");
@@ -308,31 +321,13 @@ async fn drop_and_mark_clears_cursor_and_sinks_ip() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn idle_sweep_retires_only_idle_connections() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     // 服务端持续在线的一对 h2 连接。
-    async fn live(ip: &str) -> (H2Upstream, crate::robot::h2client::H2Conn) {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            let Ok(mut conn) = h2::server::handshake(server_io).await else {
-                return;
-            };
-            while let Some(Ok((_req, _respond))) = conn.accept().await {}
-        });
-        let (send, conn) = crate::robot::h2client::h2_handshake(client_io, "test")
-            .await
-            .expect("duplex 握手");
-        (
-            H2Upstream::new(ip.to_string(), vec![ip.to_string()], send),
-            conn,
-        )
-    }
     let order = std::sync::atomic::Ordering::Relaxed;
 
     // 闲置 21s、在途 0 → 一拍摘除。
     let idle_ip = "9.9.9.6";
-    let (up, conn) = live(idle_ip).await;
+    let (up, conn) = duplex_h2(idle_ip, bare_server).await;
     let id = up.id;
     store_h2(up);
     crate::robot::h2client::spawn_h2_driver(
@@ -351,7 +346,7 @@ async fn idle_sweep_retires_only_idle_connections() {
 
     // 同样闲置 21s，但在途 1 → 不摘。
     let busy_ip = "9.9.9.7";
-    let (up, conn) = live(busy_ip).await;
+    let (up, conn) = duplex_h2(busy_ip, bare_server).await;
     let id = up.id;
     let inflight = up.inflight.clone();
     store_h2(up);

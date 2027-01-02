@@ -5,9 +5,7 @@ use crate::resolver::is_content;
 /// 内容域归竞速，会话域走串发。
 #[test]
 fn host_classes_split_race_and_session() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _g = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
 
     assert!(!is_content("github.com"));
@@ -53,9 +51,7 @@ fn host_classes_split_race_and_session() {
 /// 解析器给出的候选每项带 ECH 名；机器人记游标时把 IP 与 ECH 名一起写进文件。
 #[test]
 fn cursor_keeps_ech_name_from_resolver() {
-    let _guard = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
     assert_eq!(
         crate::resolver::ech_in_route("www.pixiv.net", "172.64.145.17").as_deref(),
@@ -78,12 +74,7 @@ fn cursor_keeps_ech_name_from_resolver() {
     );
 
     // 经机器人回执记游标：IP 与 ECH 名一起进内存与 `.cache/cursors.json`。
-    let dir = std::env::temp_dir().join(format!(
-        "gitport_cursor_ech_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("cursor_ech");
     crate::robot::cursor_install_test(&dir, &[]);
     let route = crate::resolver::route_info("www.pixiv.net").expect("会话域");
     crate::robot::cursor_note(&route, "172.64.145.17");
@@ -102,16 +93,9 @@ fn cursor_keeps_ech_name_from_resolver() {
 /// 内容域不记游标，回执直接忽略。
 #[test]
 fn content_route_never_records_cursor() {
-    let _guard = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _guard = crate::base::lock(&crate::server::pool::TEST_LOCK);
     crate::resolver::install_seed_routes();
-    let dir = std::env::temp_dir().join(format!(
-        "gitport_cursor_content_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::base::tests::test_tmpdir("cursor_content");
     crate::robot::cursor_install_test(&dir, &[]);
     let route = crate::resolver::route_info("avatars.githubusercontent.com").expect("内容域");
     assert!(route.content);

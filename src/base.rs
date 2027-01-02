@@ -92,4 +92,4 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[path = "tests/base.rs"]
-mod tests;
+pub(crate) mod tests;

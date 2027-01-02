@@ -362,34 +362,9 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
     ok_json()
 }
 
-#[derive(Serialize)]
-// 键名使用 camelCase。
-#[serde(rename_all = "camelCase")]
-struct SettingsResp {
-    autostart: bool,
-    close_to_tray: bool,
-    #[serde(rename = "githubPAC")]
-    github_pac: bool,
-    download_path: String,
-    download_done_hide_window: bool,
-    download_open_page: bool,
-    worker_mirrors: Vec<crate::settings::WorkerMirror>,
-    /// 亮色主题（纸质白）。
-    light_theme: bool,
-}
-
 async fn api_settings() -> Response {
     match settings::settings_view() {
-        Ok(v) => write_json(&SettingsResp {
-            autostart: settings::autostart::autostart_enabled(),
-            close_to_tray: v.close_to_tray,
-            github_pac: v.github_pac,
-            download_path: v.download_path,
-            download_done_hide_window: v.download_done_hide_window,
-            download_open_page: v.download_open_page,
-            worker_mirrors: v.worker_mirrors,
-            light_theme: v.light_theme,
-        }),
+        Ok(v) => write_json(&v),
         Err(e) => err_json(e),
     }
 }
