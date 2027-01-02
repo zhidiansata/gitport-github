@@ -1,6 +1,8 @@
 //! 分片拉取器：按 URL 拉取完整内容，纯拉取不查缓存、不落盘。
-use crate::robot::h2client::{self, BoxBody, Incoming};
+use super::packet::Packet;
+use crate::robot::h2client::{self, BoxBody};
 use crate::server::upstream;
+use crate::encoding::Encoding;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
@@ -40,15 +42,16 @@ fn ensure_first_len(first: &[u8], want: u64) -> Result<(), String> {
 
 /// 分片整包交付，失败记录日志并返回 502。
 pub(in crate::server::mitm) async fn deliver(
-    log: &LogFn,
-    req: &hyper::Request<Incoming>,
-    host: &str,
-    path: &str,
+    packet: &Packet<'_>,
 ) -> Result<
     (axum::response::Response<BoxBody>, &'static str),
     axum::response::Response<BoxBody>,
 > {
+    let log = packet.log;
+    let host = &packet.host;
+    let path = &packet.path;
     let url = format!("https://{host}{path}");
+    let req = &packet.out;
     let referer = req
         .headers()
         .get("referer")
@@ -64,8 +67,9 @@ pub(in crate::server::mitm) async fn deliver(
         })
         .collect();
     let pulled = async {
-        let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
-        fetch_bytes(&up, host, log, &url, referer.as_deref(), &conds).await
+        let (up, _fresh) =
+            crate::pool::get_or_build(host, &packet.route, log).await?;
+        fetch_bytes(&up, host, packet.encoding, log, &url, referer.as_deref(), &conds).await
     }
     .await;
     match pulled {
@@ -85,11 +89,12 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::H2Upstream,
     url: &str,
     host: &str,
+    encoding: Encoding,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     // 请求与响应观察共用同一编码。
-    let accept = background_accept(host);
-    // 构造整包请求，按域名压缩标记申请编码。
+    let accept = background_accept(encoding);
+    // 构造整包请求，按包内压缩标记申请编码。
     let mut b = hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
@@ -109,22 +114,22 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 按域名压缩标记申请后台编码，未知时发送全部常见编码。
-fn background_accept(host: &str) -> Option<String> {
-    crate::settings::encoding_of(host).accept_value(true, true, true, true)
+/// 按包内压缩标记申请后台编码，未知时发送全部常见编码。
+fn background_accept(encoding: Encoding) -> Option<String> {
+    encoding.accept_value(true, true, true, true)
 }
 
 /// 整单拉取：初片探大小，再按需开段合并。
 pub(in crate::server::mitm) async fn fetch_bytes(
     up: &crate::pool::H2Upstream,
     host: &str,
+    encoding: Encoding,
     log: &LogFn,
     url: &str,
     referer: Option<&str>,
     conds: &[(&'static str, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    // 初片请求与响应观察共用同一编码。
-    let accept = background_accept(host);
+    let accept = background_accept(encoding);
     // 初片请求申请首段 Range，防盗链域带 Referer。
     let req2 = range_request(
         url,

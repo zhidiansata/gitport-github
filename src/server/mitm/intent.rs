@@ -1,6 +1,6 @@
 //! 分诊表：按剥掉查询串的 URL 查 routes.json 的 intentTable 决定去向，支持域名、精确网址、通配和后缀字典。
 
-use crate::robot::route_store::IntentRow;
+use crate::resolver::IntentRow;
 use std::sync::{LazyLock, Mutex};
 
 /// 分诊去向。
@@ -63,14 +63,12 @@ fn expand(rows: &[IntentRow]) -> Vec<(Intent, Vec<String>)> {
 }
 
 struct Table {
-    rows: Vec<IntentRow>,
     expanded: Vec<(Intent, Vec<String>)>,
 }
 
 /// 分诊表真源，由 routes.json 装载。
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
     Mutex::new(Table {
-        rows: Vec::new(),
         expanded: Vec::new(),
     })
 });
@@ -78,12 +76,7 @@ static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
 /// 装载分诊表。
 pub(crate) fn install_rows(rows: Vec<IntentRow>) {
     let expanded = expand(&rows);
-    *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = Table { rows, expanded };
-}
-
-/// 返回原始行快照供写回。
-pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
-    TABLE.lock().unwrap_or_else(|p| p.into_inner()).rows.clone()
+    *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = Table { expanded };
 }
 
 /// 分诊表唯一真源为 routes.json，缺失或损坏时为空表。

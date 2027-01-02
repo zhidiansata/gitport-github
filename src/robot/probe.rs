@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use super::hands as dial;
 use super::clear_cursors;
-use crate::robot::route;
+use crate::resolver;
 use crate::base::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -35,7 +35,7 @@ pub fn probe_begin() -> bool {
 /// 串发测速并落盘延迟，调用前须持有测速权。
 pub async fn probe_serial_domains(log: &LogFn) -> String {
     // ECH 节点跳过，避免无 SNI 连接被 Cloudflare 拒绝。
-    let all = route::probe_targets();
+    let all = resolver::probe_targets();
     let skipped = all.iter().filter(|t| t.ech.is_some()).count();
     let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
     if targets.is_empty() {
@@ -63,14 +63,14 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                         t.ip
                     ));
                 }
-                route::set_latency(&t.ip, ms);
+                resolver::set_latency(&t.ip, ms);
                 ok += 1;
                 let line = format!("{} 通，{}ms", t.ip, ms);
                 rows.push(line.clone());
                 (log)(&format!("[IP 测速] {line}"));
             }
             Err(e) => {
-                route::set_latency(&t.ip, 0);
+                resolver::set_latency(&t.ip, 0);
                 fail += 1;
                 let line = format!("{} 不通（{e}）", t.ip);
                 rows.push(line.clone());
@@ -91,8 +91,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
 /// 延迟写回 routes.json 并清空游标。
 fn save_results() {
     clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘
-    crate::robot::route_store::save_routes_now();
-    crate::settings::set_last_ips(Vec::new());
+    resolver::save_routes_now();
 }
 
 #[cfg(test)]

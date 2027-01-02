@@ -1,6 +1,8 @@
-//! DNS 解析：提供系统 DNS 与 DoH 的 ECH 钥匙查询。
+//! DNS 来源：系统解析与 DoH 查询（HTTPS type65 取 ECH 钥匙，缓存半小时）。
+//! DoH 查询的 TLS 底座走共享的 crate::tls，不引用机器人模块。
 
 use crate::base::TCP_CONNECT_TIMEOUT_MS;
+use crate::tls::{require_alpn, tls_handshake, BoxIo};
 use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -10,9 +12,19 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-use super::hands::{client_ssl, tls_handshake};
+// 系统 DNS 来源
 
-// 入口
+/// 系统 DNS 解析，5s 超时；结果原样返回，不做内网或保留地址过滤。
+pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let addr = format!("{host}:{port}");
+    let lookup =
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&addr)).await;
+    match lookup {
+        Err(_) => Err(std::io::Error::other(format!("系统 DNS 解析超时: {host}"))),
+        Ok(Err(e)) => Err(std::io::Error::other(format!("系统 DNS 解析失败: {host}: {e}"))),
+        Ok(Ok(it)) => Ok(it.collect()),
+    }
+}
 
 /// 获取 ECH 公钥，优先缓存，未命中走 DoH。
 pub(crate) async fn ech(name: &str) -> std::io::Result<Vec<u8>> {
@@ -29,34 +41,12 @@ pub fn invalidate(name: &str) {
     lock_cache().remove(name);
 }
 
-/// 系统 DNS 解析，5s 超时。
-pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-    let addr = format!("{host}:{port}");
-    let lookup =
-        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&addr)).await;
-    match lookup {
-        Err(_) => Err(std::io::Error::other(format!("系统 DNS 解析超时: {host}"))),
-        Ok(Err(e)) => Err(std::io::Error::other(format!("系统 DNS 解析失败: {host}: {e}"))),
-        Ok(Ok(it)) => Ok(it.collect()),
-    }
-}
-
-// DoH JSON 查询
-
 /// DoH 查询与收体超时。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
 /// DoH JSON 单源查询，返回响应体。
-async fn doh_json_query(
-    ip: &str,
-    sni: &str,
-    path: &str,
-    name: &str,
-    rr: u16,
-) -> Result<String, String> {
-    use crate::robot::h2client::{empty_body, h2_send, spawn_h2_driver, H2Conn, H2ConnHandle};
-    use http_body_util::BodyExt;
-    let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
+async fn doh_json_query(ip: &str, sni: &str, path: &str, name: &str, rr: u16) -> Result<String, String> {
+    let mut ssl = crate::tls::client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
         .map_err(|e| format!("DoH {ip} SNI 失败: {e}"))?;
     let tcp = tokio::time::timeout(
@@ -67,42 +57,50 @@ async fn doh_json_query(
     .map_err(|_| format!("DoH {ip} 连接超时"))?
     .map_err(|e| format!("DoH {ip} 连接失败: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let tls = tls_handshake(ssl, tcp, "")
+    let tls = tls_handshake(ssl, tcp, &format!("DoH {ip} "))
         .await
-        .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
-    // 服务端选 h2 时按 h2 解析；IO 装箱成固定连接类型。
-    let io: crate::robot::h2client::BoxIo = Box::new(tls);
-    let (send, conn): (_, H2Conn) =
+        .map_err(|e| format!("DoH {ip}: {e}"))?;
+    require_alpn(&tls, b"h2", &format!("DoH {ip} ")).map_err(|e| format!("DoH {ip}: {e}"))?;
+    let io: BoxIo = Box::new(tls);
+    let (send, conn): (h2::client::SendRequest<bytes::Bytes>, _) =
         tokio::time::timeout(DOH_BUDGET, h2::client::Builder::new().handshake(io))
             .await
             .map_err(|_| format!("DoH {ip} h2 握手超时"))?
             .map_err(|e| format!("DoH {ip} h2 握手失败: {e}"))?;
-    let up = H2ConnHandle::new(ip.to_string(), Vec::new(), send);
-    // 看护交给连接驱动工具：对端关闭或主动关闭即退出。
-    spawn_h2_driver(conn, up.close.clone(), |_| {});
-    // h2 从 URI 取 :authority 和 :path。
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
     let req = hyper::Request::builder()
         .method(http::Method::GET)
         .uri(format!("https://{sni}{path}?name={name}&type={rr}"))
         .header("accept", "application/dns-json")
-        .body(empty_body())
+        .body(())
         .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
-    let resp = tokio::time::timeout(DOH_BUDGET, h2_send(&up, None, &req, &None))
+    let call = async {
+        let mut ready = send.ready().await.map_err(|e| format!("DoH {ip} 流配额: {e}"))?;
+        let (resp_fut, _stream) = ready
+            .send_request(req, true)
+            .map_err(|e| format!("DoH {ip} 发送失败: {e}"))?;
+        let mut recv = resp_fut
+            .await
+            .map_err(|e| format!("DoH {ip} 请求失败: {e}"))?
+            .into_body();
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = recv.data().await {
+            let chunk = chunk.map_err(|e| format!("DoH {ip} 收体失败: {e}"))?;
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<String, String>(String::from_utf8_lossy(&body).into_owned())
+    };
+    tokio::time::timeout(DOH_BUDGET, call)
         .await
         .map_err(|_| format!("DoH {ip} 应答超时"))?
-        .map_err(|e| format!("DoH {ip} 请求失败: {e}"))?;
-    let body = tokio::time::timeout(DOH_BUDGET, resp.into_body().collect())
-        .await
-        .map_err(|_| format!("DoH {ip} 收体超时"))?
-        .map_err(|e| format!("DoH {ip} 收体失败: {e}"))?
-        .to_bytes();
-    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// 解析 DoH JSON 应答，按类型取记录。
 fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
-    let v: Value =
-        serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
     if v.get("Status").and_then(|s| s.as_i64()) != Some(0) {
         return Err(format!("Status 非 0({:?})", v.get("Status")));
     }
@@ -117,11 +115,11 @@ fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
         .collect())
 }
 
-// ECH 钥匙：解析 HTTPS(type65) 记录并缓存半小时
+// ECH 钥匙缓存半小时。
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// 返回 (IP, TLS SNI, DoH 路径)，均不在污染名单。
+/// 返回 (IP, TLS SNI, DoH 路径)。
 const SERVERS: [(&str, &str, &str); 2] = [
     ("223.5.5.5", "dns.alidns.com", "/resolve"),
     ("120.53.53.53", "dopub.dnspod.cn", "/dns-query"),
@@ -198,5 +196,5 @@ fn ech_from_record(data: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/robot/resolve_ech.rs"]
+#[path = "../tests/resolver/doh.rs"]
 mod resolve_ech_tests;

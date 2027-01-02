@@ -1,8 +1,8 @@
 //! 嗅探 GitHub 风控页并通过换 IP 化解。
+use super::packet::Packet;
 use super::switchboard::get_direct;
-use super::{PeekRaw, UpstreamInfo};
+use super::PeekRaw;
 use crate::robot::h2client::BoxBody;
-use crate::base::LogFn;
 use bytes::Bytes;
 
 /// 解压后取前 4KB 以识别风控页。
@@ -102,17 +102,16 @@ fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
 }
 
 pub(super) async fn gh_defuse(
-    log: &LogFn,
-    host: &str,
-    info: &UpstreamInfo,
-    out: &hyper::Request<BoxBody>,
-    body: &Option<Bytes>,
+    packet: &Packet<'_>,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    let mut resp = get_direct(log, out, host, info, body).await?;
+    let log = packet.log;
+    let host = &packet.host;
+    let info = &packet.info;
+    let mut resp = get_direct(packet).await?;
     let mut tried = 0; // 已重试候选数（仅日志）
     let mut seen: Vec<String> = Vec::new(); // 本轮已试 IP（仅日志链）
-    // 上限为该 host 候选池全试完一遍。
-    let max_tries = crate::robot::route::dial_targets(host).map_or(0, |v| v.len());
+    // 上限为该路由候选池全试完一遍。
+    let max_tries = crate::resolver::route_ip_count(&packet.route.key);
     loop {
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
@@ -123,7 +122,7 @@ pub(super) async fn gh_defuse(
             return Err("内部状态异常: 上游归属未回填".to_string());
         }
         crate::pool::drop_h2_id(id);
-        crate::robot::mark_ip_bad(host, &ip); // 摘命中风控页的通道，再清游标并沉底
+        crate::robot::mark_ip_bad(&packet.route, &ip); // 摘命中风控页的通道，再清游标并沉底
         tried += 1;
         seen.push(ip.to_string());
         // 候选池摸完一遍仍未换到干净 IP，认输。
@@ -136,7 +135,7 @@ pub(super) async fn gh_defuse(
             return Ok(resp);
         }
         // 静默重试，换 IP 由拨号日志记录。
-        resp = get_direct(log, out, host, info, body).await?;
+        resp = get_direct(packet).await?;
     }
 }
 

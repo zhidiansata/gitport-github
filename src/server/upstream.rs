@@ -64,6 +64,7 @@ pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
+    mark: crate::encoding::Encoding,
 ) -> Result<hyper::Request<BoxBody>, String> {
     let method = req.method().clone();
     let path = req
@@ -83,7 +84,6 @@ pub fn upstream_request<B>(
         }
         out = out.header(k, v);
     }
-    let mark = crate::settings::encoding_of(host);
     if let Some(enc) = mark.accept_value(
         accepts_token(req, "br"),
         accepts_token(req, "zstd"),

@@ -5,8 +5,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn probe_resets_running_flag_when_table_empty() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    route::install(vec![], Vec::new());
-    assert!(route::probe_targets().is_empty(), "空表时无测速目标");
+    crate::resolver::install(vec![], Vec::new());
+    assert!(crate::resolver::probe_targets().is_empty(), "空表时无测速目标");
     let log: LogFn = Arc::new(|_| {});
     let report = probe_serial_domains(&log).await;
     assert!(report.contains("路由表未装载"), "{report}");
@@ -14,7 +14,55 @@ async fn probe_resets_running_flag_when_table_empty() {
         !PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
         "提前返回也必须复位防重入标志"
     );
-    route::install(vec![], Vec::new()); // 清场
+    crate::resolver::install(vec![], Vec::new()); // 清场
+}
+
+// 测速收尾：延迟写回 routes.json，独立游标文件清空。
+#[test]
+fn save_results_persists_latency_and_clears_cursor_file() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_probe_save_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("routes.json"),
+        r#"{
+  "ips": [{"ip": "127.0.0.1", "hosts": ["github.com"]}],
+  "routes": {"content": []}
+}"#,
+    )
+    .unwrap();
+    crate::resolver::load(&dir, None).unwrap();
+    crate::robot::cursor::init(&dir).unwrap();
+    let route = crate::resolver::route_info("github.com").expect("github.com 在表内");
+    crate::robot::cursor_note(&route, "127.0.0.1");
+    assert_eq!(crate::robot::cursor_of("github.com").as_deref(), Some("127.0.0.1"));
+
+    crate::resolver::set_latency("127.0.0.1", 77);
+    save_results();
+
+    assert_eq!(
+        crate::robot::cursor_of("github.com"),
+        None,
+        "测速收尾必须清掉内存游标"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".cache").join("cursor.json")).unwrap(),
+        "{\n}\n",
+        "测速收尾游标文件落盘为空"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("routes.json")).unwrap()).unwrap();
+    let hit = saved["ips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["ip"] == "127.0.0.1")
+        .expect("IP 仍在表内");
+    assert_eq!(hit["latency"], 77, "实测延迟应随测速写回 routes.json");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // 测速权获取、释放与守卫复位。

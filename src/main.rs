@@ -8,9 +8,11 @@ mod encoding;
 mod gitclone;
 mod logger;
 mod pool;
+mod resolver;
 mod robot;
 mod server;
 mod settings;
+mod tls;
 mod webui;
 mod winsec;
 
@@ -95,10 +97,12 @@ fn run() {
 
     let logs = Arc::new(logger::Logger::new(headless));
     let log_fn: base::LogFn = logs.log_fn();
-    if let Err(e) =
-        crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()))
-    {
+    if let Err(e) = crate::resolver::load(&exe_dir, Some(log_fn.clone())) {
         fail_startup(headless, "routes.json", &e);
+    }
+    crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
+    if let Err(e) = crate::robot::cursor::init(&exe_dir) {
+        fail_startup(headless, ".cache\\cursor.json", &e);
     }
     settings::heal_on_start();
     let t_routes = t0.elapsed();

@@ -134,11 +134,56 @@ fn codeload_alias_rewrites_host_keeps_path() {
         .body(h2client::empty_body())
         .unwrap();
     let alias = codeload_alias_host("github.com", req.uri().path()).unwrap();
-    let out = upstream::upstream_request(&req, alias).unwrap();
+    let out = upstream::upstream_request(&req, alias, crate::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.uri().to_string(),
         "https://codeload.github.com/zhidian-cmd/gitport-github/zip/refs/heads/main"
     );
+}
+
+/// 入口一次性装好路由身份、压缩标记与改写后的上游请求。
+#[test]
+fn prepare_upstream_builds_route_mark_and_encoding() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::resolver::install_seed_routes();
+    crate::settings::clear_encoding_table();
+    crate::settings::set_encoding_for_test("github.com", "gzip");
+
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri("https://github.com/org/repo?tab=1")
+        .header("accept-encoding", "br, gzip, zstd")
+        .body(())
+        .unwrap();
+    let (route, enc, out) = prepare_upstream(&req, "github.com").unwrap();
+    assert_eq!(route.key, "github.com");
+    assert!(!route.content, "主站是会话域");
+    assert_eq!(enc, crate::encoding::Encoding::Gzip, "入口读出现有压缩标记");
+    assert_eq!(out.uri().to_string(), "https://github.com/org/repo?tab=1");
+    assert_eq!(
+        out.headers().get("accept-encoding").unwrap(),
+        "gzip",
+        "已按压缩标记改写为单档 gzip"
+    );
+
+    // 内容域标记与未知编码照常装包；未声明压缩能力的客户端不加头。
+    let req2 = hyper::Request::builder()
+        .method("HEAD")
+        .uri("https://raw.githubusercontent.com/o/r/main.c")
+        .body(())
+        .unwrap();
+    let (route2, enc2, out2) =
+        prepare_upstream(&req2, "raw.githubusercontent.com").unwrap();
+    assert!(route2.content, "raw 是内容域");
+    assert_eq!(enc2, crate::encoding::Encoding::Any);
+    assert!(out2.headers().get("accept-encoding").is_none());
+    assert_eq!(out2.method(), http::Method::HEAD);
+
+    // 表外域名入口就拒绝，不构造上游请求。
+    assert!(prepare_upstream(&req2, "not-managed.example").is_err());
+    crate::settings::clear_encoding_table();
 }
 
 /// 出口不改写 cache-control，上游策略原样透传。

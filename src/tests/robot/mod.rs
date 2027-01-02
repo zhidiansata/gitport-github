@@ -1,7 +1,6 @@
-//! 机器人测试：内容域判定与尝试顺序。
+//! 机器人测试：内容域判定、候选 ECH 与游标记法。
 
-use super::route::is_content;
-use super::{dial_order, route};
+use crate::resolver::is_content;
 
 /// 内容域归竞速，会话域走串发。
 #[test]
@@ -9,7 +8,7 @@ fn host_classes_split_race_and_session() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
 
     assert!(!is_content("github.com"));
     assert!(!is_content("api.github.com"), "api 也是会话域");
@@ -51,50 +50,71 @@ fn host_classes_split_race_and_session() {
     assert!(is_content("raw.githubusercontent.com"));
 }
 
-/// 按延迟升序拨号，未测垫底。
+/// 解析器给出的候选每项带 ECH 名；机器人记游标时把 IP 与 ECH 名一起写进文件。
 #[test]
-fn dial_order_is_pure_latency_asc() {
+fn cursor_keeps_ech_name_from_resolver() {
     let _guard = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let mk = |ip: &str, latency: u64| route::NodeIp {
-        ip: ip.into(),
-        latency,
-        ech: None,
-    };
-    let circle = vec![
-        mk("1.1.1.1", 0),
-        mk("2.2.2.2", 300),
-        mk("3.3.3.3", 200),
-        mk("4.4.4.4", 100),
-    ];
-    assert_eq!(dial_order(&circle), vec![3, 2, 1, 0]);
-}
-
-/// 游标 IP 的 ECH 名须从候选表里取到：ECH 节点第一段拨号也要走双信封。
-#[test]
-fn cursor_ech_looks_up_node_in_candidate_table() {
-    let _guard = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     assert_eq!(
-        super::cursor_ech("www.pixiv.net", "172.64.145.17").as_deref(),
+        crate::resolver::ech_in_route("www.pixiv.net", "172.64.145.17").as_deref(),
         Some("cloudflare-ech.com"),
-        "ECH 节点的游标必须带上 ech"
+        "ECH 节点的候选必须带 ech"
     );
     assert_eq!(
-        super::cursor_ech("www.nodeseek.com", "104.18.42.239").as_deref(),
+        crate::resolver::ech_in_route("www.nodeseek.com", "104.18.42.239").as_deref(),
         Some("cloudflare-ech.com")
     );
     assert_eq!(
-        super::cursor_ech("github.com", "140.82.114.6"),
+        crate::resolver::ech_in_route("github.com", "140.82.114.6"),
         None,
         "普通节点没有 ech"
     );
     assert_eq!(
-        super::cursor_ech("www.pixiv.net", "1.2.3.4"),
+        crate::resolver::ech_in_route("www.pixiv.net", "1.2.3.4"),
         None,
         "表外 IP 取不到 ech"
     );
+
+    // 经机器人回执记游标：IP 与 ECH 名一起进内存与 `.cache/cursor.json`。
+    let dir = std::env::temp_dir().join(format!(
+        "gitport_cursor_ech_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::robot::cursor_install_test(&dir, &[]);
+    let route = crate::resolver::route_info("www.pixiv.net").expect("会话域");
+    crate::robot::cursor_note(&route, "172.64.145.17");
+    let entry = crate::robot::cursor_entry_of(&route.key).expect("应记游标");
+    assert_eq!(entry.ip, "172.64.145.17");
+    assert_eq!(entry.ech.as_deref(), Some("cloudflare-ech.com"));
+    let saved = std::fs::read_to_string(dir.join(".cache").join("cursor.json")).unwrap();
+    assert!(
+        saved.contains("\"www.pixiv.net\": \"172.64.145.17|ech:cloudflare-ech.com\""),
+        "游标文件应写 IP|ech:铺域名: {saved}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内容域不记游标，回执直接忽略。
+#[test]
+fn content_route_never_records_cursor() {
+    let _guard = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::resolver::install_seed_routes();
+    let dir = std::env::temp_dir().join(format!(
+        "gitport_cursor_content_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::robot::cursor_install_test(&dir, &[]);
+    let route = crate::resolver::route_info("avatars.githubusercontent.com").expect("内容域");
+    assert!(route.content);
+    crate::robot::cursor_note(&route, "185.199.108.133");
+    assert_eq!(crate::robot::cursor_entry_of(&route.key), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

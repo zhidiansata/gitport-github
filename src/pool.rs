@@ -63,7 +63,7 @@ pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
     let mut g = lock(conn_pool());
     let now = now_secs();
     for c in g.values_mut() {
-        if c.up.hosts.iter().any(|h| crate::robot::route::rule_matches_host(h, host)) {
+        if c.up.hosts.iter().any(|h| crate::resolver::rule_matches_host(h, host)) {
             c.last_used = now;
             return Some(c.up.clone());
         }
@@ -152,7 +152,11 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// 取通道唯一入口：有现成的直接给；否则排 per-host 队（守卫析构即放锁，不设超时），
 /// 轮到自己再查一次，仍没有就调机器人拨号，新连接入账并起纯看护。fresh 仅用于失败归因。
-pub async fn get_or_build(host: &str, log: &LogFn) -> Result<(H2Upstream, bool), String> {
+pub(crate) async fn get_or_build(
+    host: &str,
+    route: &crate::resolver::RouteInfo,
+    log: &LogFn,
+) -> Result<(H2Upstream, bool), String> {
     ensure_idle_sweeper();
     if let Some(up) = cached_for_host(host) {
         return Ok((up, false));
@@ -162,7 +166,7 @@ pub async fn get_or_build(host: &str, log: &LogFn) -> Result<(H2Upstream, bool),
     if let Some(up) = cached_for_host(host) {
         return Ok((up, false));
     }
-    let dc = crate::robot::dial_channel(host, log).await?;
+    let dc = crate::robot::dial_channel(host, route, log).await?;
     let up = store_h2(H2Upstream::new(dc.ip, dc.hosts, dc.send));
     let (id, ip, session) = (up.id, up.ip.clone(), dc.session);
     let log = log.clone();

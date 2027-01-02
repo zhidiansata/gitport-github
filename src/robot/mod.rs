@@ -1,32 +1,21 @@
-//! 通道搭建机器人：拨号调度与 h2 握手；只产出新连接，不碰通道池。
+//! 通道搭建机器人：只管拨号动作、姿势与游标；只产出新连接，不碰通道池。
 
 pub mod cursor;
 pub mod hands;
 pub mod h2client;
 pub mod probe;
-pub mod resolve;
-pub mod route;
-pub mod route_store;
 
-pub use cursor::{clear_cursors, cursor_clear, cursor_note};
-pub(crate) use cursor::{cursor_commit, cursor_for, serial_install};
+pub use cursor::{clear_cursors, cursor_note};
 #[cfg(test)]
-pub(crate) use cursor::cursor_of;
+pub(crate) use cursor::{cursor_entry_of, cursor_of, install_test as cursor_install_test};
 
-/// 该 IP 不可信：清该 host 游标并把它延迟清零沉底。
-pub fn mark_ip_bad(host: &str, ip: &str) {
-    cursor_clear(host);
-    route::set_latency(ip, 0);
-}
-
+use crate::resolver::{self, Candidate, RouteInfo};
 use crate::robot::h2client::H2ConnHandle;
-use crate::settings;
 use crate::base::{lock, LogFn};
 use hands::Dialed;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-
 
 /// 候选全被其他 host 认领，调用方稍后重查。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
@@ -56,20 +45,12 @@ pub(crate) fn claim_dial(ip: &str) -> Option<DialClaim> {
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
-/// 候选按延迟升序排列，未测垫底。
-fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..circle.len()).collect();
-    order.sort_by_key(|&i| {
-        let l = circle[i].latency;
-        (if l == 0 { u64::MAX } else { l }, i)
-    });
-    order
-}
-
-/// 串发请求描述：拨哪个 host、怎么拨。
-pub struct DialSkip<'a> {
-    pub host: &'a str,
-    pub tls_handshake: bool,
+/// 该 IP 不可信：清该路由键游标（内容域不处理）并把延迟清零沉底。
+pub fn mark_ip_bad(route: &RouteInfo, ip: &str) {
+    if !route.content {
+        cursor::cursor_remove(&route.key);
+    }
+    resolver::report_bad(ip);
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -127,38 +108,27 @@ async fn try_leg(
     Some((result, t0.elapsed()))
 }
 
-/// 游标 IP 在当前候选表里声明的 ECH 名，没有或已不在表内返回 None。
-fn cursor_ech(host: &str, ip: &str) -> Option<String> {
-    route::dial_targets(host)
-        .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
-}
-
-/// 两段式建通道：先试游标 IP，失败再按延迟串发候选。
-pub async fn serial_dial_skip(
-    req: DialSkip<'_>,
+/// 串发核心：先试游标，失败再按延迟串发候选；返回连接、命中 IP、以及是否走 ECH 双信封。
+pub(crate) async fn serial_leg(
+    host: &str,
+    route: &RouteInfo,
+    tls_handshake: bool,
     log: Option<&LogFn>,
-) -> Result<(Dialed, String), String> {
-    let DialSkip {
-        host,
-        tls_handshake,
-    } = req;
-    let Some(row) = route::route_for(host) else {
-        return Err(format!("域名不在路由表({host})"));
-    };
-    let key = row.key.clone();
+) -> Result<(Dialed, String, bool), String> {
+    let key = route.key.as_str();
     // 内容域不记游标。
-    let track = !row.content;
+    let track = !route.content;
 
-    // 第一段：只拨游标 IP，ECH 按候选表取（ECH 节点无 SNI 必被拒）。
+    // 第一段：只拨游标（ECH 名随游标保存）；成功即止，不向解析器要候选。
     if track {
-        if let Some(cursor_ip) = cursor_for(&key) {
-            let ech = cursor_ech(host, &cursor_ip);
+        if let Some(cur) = cursor::cursor_for(key) {
+            let cursor_ip = cur.ip;
             if let Some((result, dt)) =
-                try_leg(&cursor_ip, host, tls_handshake, ech.as_deref()).await
+                try_leg(&cursor_ip, host, tls_handshake, cur.ech.as_deref()).await
             {
                 match result {
                     Ok(conn) => {
-                        return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
+                        return Ok((conn, cursor_ip, cur.ech.is_some()));
                     }
                     Err(e) => {
                         if let Some(log) = log {
@@ -170,25 +140,24 @@ pub async fn serial_dial_skip(
                                 ));
                             }
                         }
-                        // 游标失败则清游标并沉底延迟，转入第二段。
-                        mark_ip_bad(host, &cursor_ip);
+                        // 三清：清游标（连 ECH）、该 IP 报坏沉底，再向解析器要重排候选。
+                        cursor::cursor_remove(key);
+                        resolver::report_bad(&cursor_ip);
                     }
                 }
             }
         }
     }
 
-    // 第二段：按延迟从低到高串发候选。
-    let circle = route::dial_targets(host).unwrap_or_default();
+    // 第二段：向解析器要有序候选，按序串发。
+    let circle: Vec<Candidate> = resolver::candidates(host).unwrap_or_default();
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
-    let order = dial_order(&circle);
 
     let mut last_err: Option<String> = None;
     let mut tried = 0usize;
-    for &ci in order.iter() {
-        let p = &circle[ci];
+    for p in circle.iter() {
         // ECH 候选走双信封拨号。
         let Some((result, dt)) = try_leg(&p.ip, host, tls_handshake, p.ech.as_deref()).await
         else {
@@ -203,18 +172,23 @@ pub async fn serial_dial_skip(
                     p.ip,
                     brief_err(&e.to_string()),
                     dt.as_millis(),
-                    order.len()
+                    circle.len()
                 ));
             }
         }
         match result {
             Ok(conn) => {
-                // 成功则驻留游标并落盘 settings.last_ip。
+                // 成功则为该路由键记新游标（连同 ECH 名）并落盘。
                 if track {
-                    let snap = cursor_commit(&key, &p.ip);
-                    settings::set_last_ips(snap);
+                    cursor::cursor_commit(
+                        key,
+                        &cursor::CursorEntry {
+                            ip: p.ip.clone(),
+                            ech: p.ech.clone(),
+                        },
+                    );
                 }
-                return Ok((conn, p.ip.clone()));
+                return Ok((conn, p.ip.clone(), p.ech.is_some()));
             }
             Err(e) => {
                 last_err = Some(e.to_string());
@@ -244,7 +218,7 @@ pub async fn serial_dial_skip(
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     use futures_util::future::select_ok;
     use hands::dial_one;
-    let cands = route::dial_targets(host).unwrap_or_default();
+    let cands = resolver::candidates(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
@@ -276,15 +250,16 @@ pub(crate) struct DialedConn {
 }
 
 /// 完成 h2 握手，产出新连接（看护与入账由调用方负责）。
-async fn h2_from_dialed(host: &str, conn_io: Dialed, ip: &str) -> Result<DialedConn, String> {
+async fn h2_from_dialed(
+    host: &str,
+    conn_io: Dialed,
+    ip: &str,
+    route: &RouteInfo,
+) -> Result<DialedConn, String> {
     let (send, conn) = crate::robot::h2client::h2_handshake(conn_io, host).await?;
-    let session = !route::is_content(host);
-    // 表内域名带节点声明的全部 host，表外只有当前 host。
-    let hosts = if route::route_for(host).is_some() {
-        route::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()])
-    } else {
-        vec![host.to_string()]
-    };
+    let session = !route.content;
+    // 表内域名带节点声明的全部 host。
+    let hosts = resolver::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()]);
     Ok(DialedConn {
         ip: ip.to_string(),
         hosts,
@@ -297,20 +272,11 @@ async fn h2_from_dialed(host: &str, conn_io: Dialed, ip: &str) -> Result<DialedC
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
 /// 单通道拨号，产出新连接（不入池）。
-async fn h2_dial(host: &str, log: &LogFn) -> Result<DialedConn, String> {
+async fn h2_dial(host: &str, route: &RouteInfo, log: &LogFn) -> Result<DialedConn, String> {
     let t_dial = std::time::Instant::now();
-    let (conn_io, ip) = serial_dial_skip(
-        DialSkip {
-            host,
-            tls_handshake: true,
-        },
-        Some(log),
-    )
-    .await?;
+    let (conn_io, ip, via_ech) = serial_leg(host, route, true, Some(log)).await?;
     let dial_ms = t_dial.elapsed().as_millis();
-    let dc = h2_from_dialed(host, conn_io, &ip).await?;
-    // ECH 腿按实际候选打标。
-    let via_ech = cursor_ech(host, &ip).is_some();
+    let dc = h2_from_dialed(host, conn_io, &ip, route).await?;
     (log)(&format!(
         "[建连] {host} <- {ip} {}拨{dial_ms}ms",
         if via_ech { "(ECH 双信封) " } else { "" }
@@ -329,12 +295,15 @@ const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：每 IP 一腿并发，首胜即收（未决腿随丢弃即时取消）。
 /// 竞速窗口固定 8s。
-async fn race_build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
+async fn race_build(host: &str, route: &RouteInfo, log: &LogFn) -> Result<DialedConn, String> {
     use hands::dial_one;
-    let cands = route::dial_targets(host).unwrap_or_default();
+    let cands = resolver::candidates(host).unwrap_or_default();
+    if cands.is_empty() {
+        return Err(format!("{host} 表内没有可用候选 IP"));
+    }
     if cands.len() < 2 {
         // 候选不足两条时退回串发。
-        return h2_dial(host, log).await;
+        return h2_dial(host, route, log).await;
     }
     // 每腿自带认领守卫，取消或结束自动释放；不开任务，取消即中断拨号。
     type Leg =
@@ -347,6 +316,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
         };
         started += 1;
         let host2 = host.to_string();
+        let route2 = route.clone();
         legs.push(Box::pin(async move {
             let _claim = claim;
             let t0 = Instant::now();
@@ -354,7 +324,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
                 .await
                 .map_err(|e| format!("{} 拨号失败({e})", node.ip))?;
             let dial_ms = t0.elapsed().as_millis() as u64;
-            let dc = h2_from_dialed(&host2, conn, &node.ip)
+            let dc = h2_from_dialed(&host2, conn, &node.ip, &route2)
                 .await
                 .map_err(|e| format!("{} h2 失败({e})", node.ip))?;
             Ok(RaceLeg { dial_ms, dc })
@@ -391,7 +361,9 @@ pub(crate) async fn dial_source(
     let dc = if off_table {
         dial_off_table(host).await?
     } else {
-        build(host, log)
+        let route = resolver::route_info(host)
+            .ok_or_else(|| format!("直连建连({host}): 域名不在路由表({host})"))?;
+        build(host, &route, log)
             .await
             .map_err(|e| format!("直连建连({host}): {e}"))?
     };
@@ -428,29 +400,29 @@ fn unpooled_conn(dc: DialedConn, log: &LogFn) -> H2ConnHandle {
 }
 
 /// 拨号建连：产出新连接，不查池不入池。
-async fn build(host: &str, log: &LogFn) -> Result<DialedConn, String> {
-    let targets =
-        route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
-    if targets.is_empty() {
-        return Err(format!("{host} 表内没有可用候选 IP"));
-    }
+async fn build(host: &str, route: &RouteInfo, log: &LogFn) -> Result<DialedConn, String> {
     // 内容域走竞速。
-    if route::is_content(host) {
-        return race_build(host, log).await;
+    if route.content {
+        return race_build(host, route, log).await;
     }
     // 串发建连，同 IP 全局仅一条腿。
     let host = host.to_string();
+    let route = route.clone();
     let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
+    let handle = tokio::spawn(async move { h2_dial(&host, &route, &log2).await });
     handle
         .await
         .map_err(|e| format!("串发任务异常: {e}"))?
 }
 
 /// 供通道池调用的拨号入口：候选全被其他 host 认领时原地等 50ms 重查。
-pub(crate) async fn dial_channel(host: &str, log: &LogFn) -> Result<DialedConn, String> {
+pub(crate) async fn dial_channel(
+    host: &str,
+    route: &RouteInfo,
+    log: &LogFn,
+) -> Result<DialedConn, String> {
     loop {
-        match build(host, log).await {
+        match build(host, route, log).await {
             Err(e) if e == ERR_ALL_CLAIMED => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

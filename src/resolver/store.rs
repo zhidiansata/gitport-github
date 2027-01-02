@@ -1,12 +1,13 @@
 //! 路由表装载与落盘：解析 routes.json 并读写实测延迟。
+//! 不引用机器人、服务层与设置模块；分诊表快照原样保留供写回，由主程序取走安装。
 
 use crate::base::{lock, LogFn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 
-use crate::robot::route;
+use crate::resolver::route;
 
 /// 路由表文件名。
 const ROUTES_FILE: &str = "routes.json";
@@ -29,6 +30,7 @@ pub(crate) fn seed_db() -> TopoDoc {
 
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
+static INTENTS: Mutex<Vec<IntentRow>> = Mutex::new(Vec::new());
 
 /// 分诊表一项：去向键与网址模式清单。
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +136,7 @@ pub(crate) fn parse_routes(raw: &str) -> ParsedRoutes {
     }
 }
 
-/// 落盘 ips 实测数据与 content 名单。
+/// 落盘 ips 实测数据、content 名单与分诊表。
 pub(crate) fn encode_routes() -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -148,7 +150,7 @@ pub(crate) fn encode_routes() -> String {
                 format!("      \"ip\": {}", json_of(&n.ip)),
                 format!("      \"hosts\": [{}]", hosts.join(", ")),
             ];
-            let ms = n.latency.load(Ordering::Relaxed);
+            let ms = n.latency.load(std::sync::atomic::Ordering::Relaxed);
             if ms > 0 {
                 fields.push(format!("      \"latency\": {}", ms));
             }
@@ -170,8 +172,8 @@ pub(crate) fn encode_routes() -> String {
         ));
     }
 
-    // intentTable 写回内存当前表，空表不写键。
-    let intents = crate::server::mitm::intent::rows_snapshot();
+    // intentTable 写回装载时保存的快照，空表不写键。
+    let intents = intent_rows();
     if !intents.is_empty() {
         let rows: Vec<String> = intents
             .iter()
@@ -216,7 +218,8 @@ pub fn save_routes_now() {
     write_routes_file(&routes_path());
 }
 
-pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<LogFn>) -> Result<(), String> {
+/// 装载 routes.json：路由表进解析器，分诊表快照留给主程序取走安装。
+pub fn load(data_dir: &Path, log: Option<LogFn>) -> Result<(), String> {
     *lock(&SERIAL_DIR) = Some(data_dir.to_path_buf());
     *lock(&SERIAL_LOG) = log;
     let path = routes_path();
@@ -238,9 +241,13 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     } = parsed.doc;
     let nodes: Vec<route::IpNode> = ips.into_iter().map(node_from_valid).collect();
     route::install(nodes, content);
-    crate::server::mitm::intent::install_rows(intent_table);
-    crate::robot::serial_install(&last_ip);
+    *lock(&INTENTS) = intent_table;
     Ok(())
+}
+
+/// 装载时解析出的分诊表快照，主程序取走装进总机分诊模块。
+pub(crate) fn intent_rows() -> Vec<IntentRow> {
+    lock(&INTENTS).clone()
 }
 
 fn node_from_valid(spec: route::IpSpec) -> route::IpNode {
@@ -258,20 +265,15 @@ pub(crate) fn build_node(spec: route::IpSpec) -> route::IpNode {
     node_from_valid(spec)
 }
 
-/// 测试专用：装载种子路由表。
+/// 测试专用：装载种子路由表（含分诊表快照；总机分诊表由调用方自行安装）。
 #[cfg(test)]
 pub(crate) fn install_seed_routes() {
     let seeds = seed_db();
-    let nodes: Vec<route::IpNode> = seeds
-        .ips
-        .iter()
-        .cloned()
-        .map(build_node)
-        .collect();
+    let nodes: Vec<route::IpNode> = seeds.ips.iter().cloned().map(build_node).collect();
     route::install(nodes, seeds.content);
-    crate::server::mitm::intent::install_rows(seeds.intent_table);
+    *lock(&INTENTS) = seeds.intent_table;
 }
 
 #[cfg(test)]
-#[path = "../tests/robot/route_store.rs"]
+#[path = "../tests/resolver/store.rs"]
 mod tests;

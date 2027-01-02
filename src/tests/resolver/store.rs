@@ -1,7 +1,7 @@
 //! routes.json 解析与装载测试。
 
 use super::*;
-use crate::robot::route::{IpNode, IpSpec};
+use crate::resolver::route::{IpNode, IpSpec};
 use std::sync::atomic::Ordering;
 
 fn spec(ip: &str, hosts: &[&str], latency: Option<u64>, ech: Option<&str>) -> IpSpec {
@@ -223,9 +223,9 @@ fn serial_load_loads_bad_values_and_rejects_bad_shape() {
   ]
 }"#;
     std::fs::write(&path, bad_value).unwrap();
-    crate::robot::route::install_test(Vec::new(), Vec::new());
-    serial_load(&dir, Vec::new(), None).unwrap();
-    let ips: Vec<String> = crate::robot::route::dial_targets("github.com")
+    crate::resolver::route::install_test(Vec::new(), Vec::new());
+    load(&dir, None).unwrap();
+    let ips: Vec<String> = crate::resolver::route::dial_targets_raw("github.com")
         .unwrap()
         .into_iter()
         .map(|t| t.ip)
@@ -236,25 +236,25 @@ fn serial_load_loads_bad_values_and_rejects_bad_shape() {
 
     // 文件不存在拒绝。
     let _ = std::fs::remove_file(&path);
-    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    let err = load(&dir, None).unwrap_err();
     assert!(err.contains("文件不存在"), "{err}");
     assert!(!path.exists(), "失败不得写出文件");
 
     // 类型错误整份拒绝，不装载。
     let bad_shape = r#"{"ips":[{"ip":"9.9.9.9","hosts":"github.com"}]}"#;
     std::fs::write(&path, bad_shape).unwrap();
-    crate::robot::route::install_test(Vec::new(), Vec::new());
-    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    crate::resolver::route::install_test(Vec::new(), Vec::new());
+    let err = load(&dir, None).unwrap_err();
     assert!(err.contains("字段类型不合法"), "{err}");
-    assert!(crate::robot::route::route_for("github.com").is_none(), "类型错不得装载");
+    assert!(crate::resolver::route::route_for("github.com").is_none(), "类型错不得装载");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), bad_shape);
 
     // 合法文件原样装载。
     let ok = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}]}"#;
     std::fs::write(&path, ok).unwrap();
-    serial_load(&dir, Vec::new(), None).unwrap();
+    load(&dir, None).unwrap();
     assert_eq!(
-        crate::robot::route::dial_targets("github.com")
+        crate::resolver::route::dial_targets_raw("github.com")
             .unwrap()
             .into_iter()
             .map(|t| t.ip)
@@ -263,7 +263,7 @@ fn serial_load_loads_bad_values_and_rejects_bad_shape() {
     );
 
     // 装回种子表清场。
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -282,8 +282,8 @@ fn serial_load_valid_file_leaves_disk_untouched() {
 }"#;
     let path = dir.join("routes.json");
     std::fs::write(&path, raw).unwrap();
-    serial_load(&dir, Vec::new(), None).unwrap();
-    let targets: Vec<String> = crate::robot::route::dial_targets("github.com")
+    load(&dir, None).unwrap();
+    let targets: Vec<String> = crate::resolver::route::dial_targets_raw("github.com")
         .unwrap()
         .into_iter()
         .map(|t| t.ip)
@@ -311,14 +311,14 @@ fn serial_load_bad_shape_rejects_whole_file() {
       "intentTable": {"bogus": ["x.com"]}
     }"#;
     std::fs::write(&path, raw).unwrap();
-    crate::robot::route::install_test(Vec::new(), Vec::new());
-    let err = serial_load(&dir, Vec::new(), None).unwrap_err();
+    crate::resolver::route::install_test(Vec::new(), Vec::new());
+    let err = load(&dir, None).unwrap_err();
     assert!(err.contains("字段类型不合法"), "{err}");
     assert!(
-        crate::robot::route::route_for("github.com").is_none(),
+        crate::resolver::route::route_for("github.com").is_none(),
         "有坏分区的表不得装载"
     );
 
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let _ = std::fs::remove_dir_all(&dir);
 }

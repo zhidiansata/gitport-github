@@ -1,7 +1,8 @@
 //! 资产磁盘缓存与交付监测：按 URL 哈希读写单文件，浏览器未收到才落盘。
 
-use super::switchboard;
-use crate::robot::h2client::{BoxBody, Incoming};
+use super::packet::Packet;
+use crate::robot::h2client::BoxBody;
+use crate::encoding::Encoding;
 use crate::base::{lock, LogFn};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -186,16 +187,17 @@ pub(crate) struct Cached {
 
 /// 返回给总机的读入口：命中走磁盘文件交付；未命中调 fetch 拉取并监测交付。
 pub(in crate::server::mitm) async fn handle(
-    ctx: &switchboard::Ctx<'_>,
+    packet: &Packet<'_>,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    let switchboard::Ctx { log, req, host, path, .. } = *ctx;
+    let host = &packet.host;
+    let path = &packet.path;
     let url = format!("https://{host}{path}");
     if let Some(dir) = cache_dir() {
         if let Some(cached) = lookup_in(&dir, &url) {
             return Ok((serve_hit(cached, dir, url), "store"));
         }
     }
-    serve_miss(log, req, host, path, url).await
+    serve_miss(packet, url).await
 }
 
 
@@ -294,13 +296,15 @@ fn serve_hit(cached: Cached, dir: PathBuf, url: String) -> axum::response::Respo
 
 /// 未命中时共享拉取资产并交付，浏览器已关则落盘。
 async fn serve_miss(
-    log: &LogFn,
-    req: &hyper::Request<Incoming>,
-    host: &str,
-    path: &str,
+    packet: &Packet<'_>,
     url: String,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    let referer = req
+    let log = packet.log;
+    let host = &packet.host;
+    let path = &packet.path;
+    let encoding = packet.encoding;
+    let referer = packet
+        .out
         .headers()
         .get("referer")
         .and_then(|v| v.to_str().ok())
@@ -312,8 +316,17 @@ async fn serve_miss(
         let url_task = url.clone();
         let log_task = log.clone();
         let entry_task = entry.clone();
+        let route_task = packet.route.clone();
         tokio::spawn(async move {
-            let pulled = pull_asset(&host_s, &url_task, referer.as_deref(), &log_task).await;
+            let pulled = pull_asset(
+                &host_s,
+                &url_task,
+                referer.as_deref(),
+                encoding,
+                &route_task,
+                &log_task,
+            )
+            .await;
             complete_pull(&url_task, &entry_task, tx, pulled, &log_task);
         });
     }
@@ -351,21 +364,24 @@ fn with_immutable_cache(mut hdrs: Vec<Vec<String>>) -> Vec<Vec<String>> {
     hdrs
 }
 
-/// 拉取资产：viewscreen 整包 GET，其余分片拉取。
+/// 拉取资产：viewscreen 整包 GET，其余分片拉取。后台任务拷 host、压缩标记、路由身份与必要参数。
 async fn pull_asset(
     host: &str,
     url: &str,
     referer: Option<&str>,
+    encoding: Encoding,
+    route: &crate::resolver::RouteInfo,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _fresh) = crate::pool::get_or_build(host, log)
+    let (up, _fresh) = crate::pool::get_or_build(host, route, log)
         .await
         .map_err(|e| format!("取通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {
-        let (status, hdrs, body) = super::fetch::pull_whole_plain(up, url, host, log).await?;
+        let (status, hdrs, body) =
+            super::fetch::pull_whole_plain(up, url, host, encoding, log).await?;
         Ok((status, with_immutable_cache(hdrs), body))
     } else {
-        super::fetch::fetch_bytes(&up, host, log, url, referer, &[]).await
+        super::fetch::fetch_bytes(&up, host, encoding, log, url, referer, &[]).await
     }
 }
 

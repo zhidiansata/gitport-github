@@ -1,7 +1,7 @@
 ﻿//! 分诊表测试与固定夹具。
 
 use super::{intent_of, Intent};
-use crate::robot::route_store::IntentRow;
+use crate::resolver::IntentRow;
 
 /// 测试固定分诊表行。
 pub(crate) fn fixture_rows() -> Vec<IntentRow> {
@@ -200,7 +200,7 @@ fn intent_follows_loaded_table() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    use crate::robot::route_store::IntentRow;
+    use crate::resolver::IntentRow;
     // 默认表将 collector 归拦截，release 下载优先转交。
     install_fixture();
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));

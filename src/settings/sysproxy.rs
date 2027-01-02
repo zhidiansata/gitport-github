@@ -281,7 +281,7 @@ pub(super) fn heal_stale_proxy() {
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 pub(crate) fn pac_script() -> String {
-    let proxy_hosts = crate::robot::route::pac_lists();
+    let proxy_hosts = crate::resolver::pac_lists();
     let domains = if github_pac() {
         proxy_hosts
     } else {

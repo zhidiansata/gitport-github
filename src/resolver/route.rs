@@ -1,4 +1,4 @@
-//! 路由表：由 ips 节点与 content 名单派生出路由行。
+//! 路由表：由 ips 节点与 content 名单派生出路由行，按延迟给出有序候选。
 
 use crate::base::lock;
 use serde::Deserialize;
@@ -45,7 +45,7 @@ impl Clone for IpNode {
     }
 }
 
-/// 拨号候选：IP 与实测毫秒。
+/// 节点快照：IP、实测毫秒与 ECH 名（仅解析器内部及静态查询使用）。
 #[derive(Clone, Debug)]
 pub struct NodeIp {
     pub ip: String,
@@ -53,6 +53,20 @@ pub struct NodeIp {
     pub latency: u64,
     /// ECH 钥匙铺域名。
     pub ech: Option<String>,
+}
+
+/// 拨号候选：解析器已按延迟排好序，只带 IP 与 ECH 名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub ip: String,
+    pub ech: Option<String>,
+}
+
+/// 路由身份：路由键与内容域标记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteInfo {
+    pub key: String,
+    pub content: bool,
 }
 
 /// 拆分 `domain(ex,other)` 为裸键与排除项，排除项支持前导或尾随 `*`。
@@ -75,7 +89,6 @@ pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     };
     (base, excludes)
 }
-
 
 /// 判断 host 紧邻子域是否命中排除列表。
 fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
@@ -104,7 +117,7 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
 }
 
 /// 按规则原文判断 host 是否命中，含括号排除。
-pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
+pub fn rule_matches_host(raw: &str, host: &str) -> bool {
     let (key, excludes) = split_rule(raw);
     let Ok(row) = RouteRow::build(key, false, excludes) else {
         return false;
@@ -283,6 +296,20 @@ impl Topology {
 
 static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 
+/// 测试期观测候选查询次数，用于断言游标命中时不叫解析器。
+#[cfg(test)]
+static CANDIDATE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn candidate_calls() -> u64 {
+    CANDIDATE_CALLS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_candidate_calls() {
+    CANDIDATE_CALLS.store(0, Ordering::Relaxed);
+}
+
 /// 装载路由表并派生路由行。
 pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
     let content_raw = content_keys.clone();
@@ -326,6 +353,14 @@ pub fn route_for(host: &str) -> Option<Hit> {
     Some(Hit { topo, idx })
 }
 
+/// host 的路由身份（路由键 + 内容域标记）。
+pub fn route_info(host: &str) -> Option<RouteInfo> {
+    route_for(host).map(|r| RouteInfo {
+        key: r.key.clone(),
+        content: r.content,
+    })
+}
+
 /// 展开并去重节点 IP。
 fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
     let mut out: Vec<NodeIp> = Vec::new();
@@ -343,8 +378,8 @@ fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
     out
 }
 
-/// 查询 host 的候选 IP，None 表示不在表。
-pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
+/// 原始顺序的候选（未排序、带延迟），仅内部与测试用。
+pub(crate) fn dial_targets_raw(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = find_row(&topo, host)?;
     let key = &topo.rows[row_idx].key;
@@ -357,6 +392,54 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     Some(collect_nodes(nodes))
 }
 
+/// 查询 host 的有序候选：延迟低在前，未测/清零垫底，同分保持原顺序。
+/// 返回的每项只含 IP 与 ECH 名，延迟留在解析器内部。None 表示不在表。
+pub fn candidates(host: &str) -> Option<Vec<Candidate>> {
+    #[cfg(test)]
+    CANDIDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let raw = dial_targets_raw(host)?;
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    order.sort_by_key(|&i| {
+        let l = raw[i].latency;
+        (if l == 0 { u64::MAX } else { l }, i)
+    });
+    Some(
+        order
+            .into_iter()
+            .map(|i| Candidate {
+                ip: raw[i].ip.clone(),
+                ech: raw[i].ech.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// 路由键下的候选数量（去重 IP）。
+pub fn route_ip_count(route_key: &str) -> usize {
+    let g = lock(&TABLE);
+    let Some(t) = g.as_ref() else {
+        return 0;
+    };
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for &ni in t.host_index.get(route_key).into_iter().flatten() {
+        seen.insert(t.nodes[ni].ip.as_str());
+    }
+    seen.len()
+}
+
+/// 路由键下某 IP 的 ECH 名，静态查表。
+pub fn ech_in_route(route_key: &str, ip: &str) -> Option<String> {
+    let g = lock(&TABLE);
+    let t = g.as_ref()?;
+    for &ni in t.host_index.get(route_key).into_iter().flatten() {
+        let n = &t.nodes[ni];
+        if n.ip == ip {
+            return n.ech.clone();
+        }
+    }
+    None
+}
+
 /// 反查 IP 声明的全部路由键。
 pub fn hosts_of_ip(ip: &str) -> Option<Vec<String>> {
     let topo = lock(&TABLE).as_ref()?.clone();
@@ -364,7 +447,7 @@ pub fn hosts_of_ip(ip: &str) -> Option<Vec<String>> {
     Some(node.hosts.clone())
 }
 
-/// 写入实测延迟，0 表示未测。
+/// 测速写入实测延迟，0 表示未测。
 pub fn set_latency(ip: &str, ms: u64) {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -376,7 +459,12 @@ pub fn set_latency(ip: &str, ms: u64) {
     topo.nodes[i].latency.store(ms, Ordering::Relaxed);
 }
 
-/// 返回测速目标 IP 列表。
+/// 报坏某 IP：延迟清零沉底（仅改内存）。
+pub fn report_bad(ip: &str) {
+    set_latency(ip, 0);
+}
+
+/// 返回测速目标列表（含 ECH 名供测速跳过判断）。
 pub fn probe_targets() -> Vec<NodeIp> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -390,6 +478,7 @@ pub fn is_managed(host: &str) -> bool {
     route_for(host).is_some()
 }
 
+#[cfg(test)]
 pub fn is_content(host: &str) -> bool {
     route_for(host).is_some_and(|r| r.content)
 }
@@ -456,5 +545,5 @@ pub fn ip_count() -> usize {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/route.rs"]
+#[path = "../tests/resolver/route.rs"]
 mod tests;

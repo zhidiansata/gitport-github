@@ -225,8 +225,8 @@ struct StatusResp {
 }
 
 async fn api_status(State(st): State<Arc<App>>) -> Response {
-    let domain_count = crate::robot::route::route_count();
-    let pool_total: usize = crate::robot::route::ip_count();
+    let domain_count = crate::resolver::route_count();
+    let pool_total: usize = crate::resolver::ip_count();
     write_json(&StatusResp {
         version: st.version.to_string(),
         running: crate::server::running(),

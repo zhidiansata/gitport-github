@@ -48,12 +48,7 @@ pub fn full_body(b: Bytes) -> BoxBody {
 
 /* ---------- 连接握手与看护工具 ---------- */
 
-/// 已握手连接 IO 的能力合集（异步读写 + 可取消 + 线程安全）。
-pub trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> IoStream for T {}
-
-/// 已握手的连接 IO（统一装箱，便于跨模块交付看护任务）。
-pub type BoxIo = Box<dyn IoStream>;
+use crate::tls::BoxIo;
 
 /// h2 客户端连接任务对象。
 pub type H2Conn = h2::client::Connection<BoxIo, Bytes>;

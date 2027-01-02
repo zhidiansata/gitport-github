@@ -168,9 +168,6 @@ pub fn set_light_theme(on: bool) -> Result<(), String> {
     update(|g| &mut g.config.light_theme, on)
 }
 
-/// 串发游标表由 robot::cursor 持有，这里转出供设置层与测试使用。
-pub(crate) use crate::robot::cursor::LastIpTable;
-
 /// 清洗并校验镜像地址。
 fn sanitize_mirror_url(raw: &str) -> Option<String> {
     let u = raw.trim().trim_end_matches('/');
@@ -208,13 +205,12 @@ struct StateBlock {
 
 type EncodingTable = HashMap<String, String>;
 
-/// 四分区常驻内存，启动时由 parse_settings 反序列化后装载。
+/// 三分区常驻内存（游标已拆出独立文件），启动时由 parse_settings 反序列化后装载。
 #[derive(Default)]
 struct SettingsState {
     saved_value: Option<serde_json::Value>,
     config: ConfigBlock,
     state: StateBlock,
-    last_ip: LastIpTable,
     encoding_table: EncodingTable,
 }
 
@@ -229,7 +225,7 @@ fn parse_settings_block<T: serde::de::DeserializeOwned + Default>(
     serde_json::from_value(v).map_err(|e| format!("区块 {key} 不合法: {e}"))
 }
 
-/// 解析整份 settings.json：四分区反序列化成功才返回。
+/// 解析整份 settings.json：已知区块反序列化成功才返回。
 fn parse_settings(raw: &str) -> Result<SettingsState, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
@@ -239,13 +235,11 @@ fn parse_settings(raw: &str) -> Result<SettingsState, String> {
     };
     let config = parse_settings_block(&mut map, "config")?;
     let state = parse_settings_block(&mut map, "state")?;
-    let last_ip = parse_settings_block(&mut map, "lastIp")?;
     let encoding_table = parse_settings_block(&mut map, "encodingTable")?;
     Ok(SettingsState {
         saved_value: None,
         config,
         state,
-        last_ip,
         encoding_table,
     })
 }
@@ -254,20 +248,13 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 落盘视图：四区块按固定顺序输出。
+/// 落盘视图：三区块按固定顺序输出。
 #[derive(Serialize)]
 struct SettingsDoc {
     config: serde_json::Value,
     state: serde_json::Value,
-    #[serde(rename = "lastIp")]
-    last_ip: serde_json::Value,
     #[serde(rename = "encodingTable")]
     encoding_table: serde_json::Value,
-}
-
-#[cfg(test)]
-fn empty_obj() -> serde_json::Value {
-    serde_json::Value::Object(Default::default())
 }
 
 fn build_doc(g: &SettingsState) -> SettingsDoc {
@@ -279,7 +266,6 @@ fn build_doc(g: &SettingsState) -> SettingsDoc {
     SettingsDoc {
         config: serde_json::to_value(&g.config).expect("JSON 序列化不会失败"),
         state: serde_json::to_value(&g.state).expect("JSON 序列化不会失败"),
-        last_ip: serde_json::to_value(&g.last_ip).expect("JSON 序列化不会失败"),
         encoding_table: serde_json::to_value(sorted).expect("JSON 序列化不会失败"),
     }
 }
@@ -370,24 +356,6 @@ fn save_if_changed_locked() -> Result<(), String> {
     let _ = crate::winsec::restrict_to_current_user(&p.to_string_lossy());
     g.saved_value = Some(current);
     Ok(())
-}
-
-pub fn last_ips() -> Vec<(String, String)> {
-    settings().last_ip.0.clone()
-}
-
-/// 记录驻留 IP 并落盘。
-pub fn set_last_ips(marks: Vec<(String, String)>) {
-    let next = LastIpTable::from_marks(marks);
-    {
-        let mut g = settings();
-        let st = &mut g.last_ip;
-        if st == &next {
-            return;
-        }
-        *st = next;
-    }
-    schedule_save();
 }
 
 pub fn worker_mirrors() -> Vec<WorkerMirror> {

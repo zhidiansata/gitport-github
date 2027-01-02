@@ -110,4 +110,6 @@ cargo test
 - `CMAKE_GENERATOR = "Ninja"`，`ninja.exe`/`nasm.exe` 在 PATH
 - `[profile.dev.package.boring-sys]` 的 `opt-level = 1` + `debug = 0` 修 /MDd 链接错，勿删
 
+工具安装与环境变量逐项排错见 [docs/BUILD.md](docs/BUILD.md)。
+
 缓存见 [docs/CACHE.md](docs/CACHE.md)，下载器见 [docs/DOWNLOAD.md](docs/DOWNLOAD.md)，术语见 [docs/GLOSSARY.md](docs/GLOSSARY.md)。

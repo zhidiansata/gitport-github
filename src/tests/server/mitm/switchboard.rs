@@ -24,7 +24,8 @@ fn shard_gate_only_plain_get() {
 #[test]
 fn home_row_limit_is_literal() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
+    crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open("github.com", "/"));
     // 剥掉查询串后仍是首页。
     assert!(cache_row_open("github.com", "/?tab=repos"));
@@ -36,7 +37,8 @@ fn home_row_limit_is_literal() {
 #[test]
 fn worker_row_limit_is_prefix() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
+    crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open(
         "github.com",
         "/assets-cdn/worker/chunk-11852-7a9b1ab3dfff51fa.js"
@@ -54,7 +56,8 @@ fn worker_row_limit_is_prefix() {
 #[test]
 fn viewscreen_row_limit_is_asset_suffix() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
+    crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(cache_row_open(
         "viewscreen.githubusercontent.com",
         "/static/assets/mermaidMarkdown-20b4b27c.js"
@@ -84,7 +87,8 @@ fn viewscreen_row_limit_is_asset_suffix() {
 fn image_domains_are_shard_not_cache() {
     use crate::server::mitm::intent::{intent_of, Intent};
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
+    crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     assert!(!cache_row_open("camo.githubusercontent.com", "/anything/noext"));
     assert_eq!(
         intent_of("camo.githubusercontent.com", "/anything/noext"),

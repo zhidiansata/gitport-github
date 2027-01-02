@@ -208,9 +208,9 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     // IP 须在路由表候选中。
-    let ip = crate::robot::route::dial_targets("github.com")
+    let ip = crate::resolver::candidates("github.com")
         .expect("种子表必有 github.com 行")[0]
         .ip
         .clone();
@@ -219,7 +219,8 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let id = up.id;
     store_h2(up);
     let log: LogFn = Arc::new(|_| {});
-    let (got, fresh) = crate::pool::get_or_build("github.com", &log)
+    let route = crate::resolver::route_info("github.com").expect("种子表必有 github.com 行");
+    let (got, fresh) = crate::pool::get_or_build("github.com", &route, &log)
         .await
         .expect("池里有通道应直接返回");
     assert_eq!(got.id, id, "应骑池里现成的那条");
@@ -236,8 +237,8 @@ async fn cached_for_host_matches_bracketed_host_rule() {
         .unwrap_or_else(|p| p.into_inner());
     // 清场只留本次通道。
     lock(conn_pool()).clear();
-    crate::robot::route_store::install_seed_routes();
-    let raw = crate::robot::route_store::seed_db()
+    crate::resolver::install_seed_routes();
+    let raw = crate::resolver::seed_db()
         .content
         .into_iter()
         .find(|k| k.contains('('))
@@ -267,28 +268,32 @@ async fn drop_and_mark_clears_cursor_and_sinks_ip() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 清场复位游标与延迟。
-    crate::robot::route_store::install_seed_routes();
-    crate::robot::serial_install(&[]);
-    let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
+    crate::resolver::install_seed_routes();
+    let dir = std::env::temp_dir().join(format!(
+        "gitport_slot_cursor_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::robot::cursor_install_test(&dir, &[]);
+    let route = crate::resolver::route_info("github.com").expect("路由行存在");
+    let targets = crate::resolver::candidates("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
-    let key = crate::robot::route::route_for("github.com")
-        .expect("路由行存在")
-        .key
-        .clone();
+    let key = route.key.clone();
     // 先驻留 head 并赋予非零延迟。
-    crate::robot::cursor_note("github.com", &head);
-    crate::robot::route::set_latency(&head, 500);
+    crate::robot::cursor_note(&route, &head);
+    crate::resolver::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
     crate::pool::drop_h2_id(up.id);
-    crate::robot::mark_ip_bad("github.com", &up.ip);
+    crate::robot::mark_ip_bad(&route, &up.ip);
     assert_eq!(
         crate::robot::cursor_of(&key),
         None,
         "失败后游标应删除，下次按延迟重选"
     );
-    let latency = crate::robot::route::dial_targets("github.com")
+    let latency = crate::resolver::dial_targets_raw("github.com")
         .unwrap()
         .into_iter()
         .find(|n| n.ip == head)
@@ -296,6 +301,7 @@ async fn drop_and_mark_clears_cursor_and_sinks_ip() {
         .latency;
     assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
     let _ = lock(conn_pool()).remove(&up.id);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 闲置达标且无在途流的通道被巡检摘除；有在途流的不动。

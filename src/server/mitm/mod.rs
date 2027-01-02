@@ -16,14 +16,16 @@ pub(crate) mod fetch;
 pub(crate) mod download;
 mod defuse;
 pub(crate) mod intent;
+mod packet;
 mod switchboard;
 use defuse::gh_defuse;
+use packet::Packet;
 
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
     if authority.is_none() || !crate::settings::mitm() {
         return false;
     }
-    crate::robot::route::is_managed(host)
+    crate::resolver::is_managed(host)
 }
 pub async fn handle_connect_mitm<S>(
     srv: &crate::server::ProxyServer,
@@ -98,6 +100,25 @@ pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
+/// 入口静态准备：取路由身份、读一次压缩标记并改写上游请求。
+pub(super) fn prepare_upstream<B>(
+    req: &hyper::Request<B>,
+    host: &str,
+) -> Result<
+    (
+        crate::resolver::RouteInfo,
+        crate::encoding::Encoding,
+        hyper::Request<BoxBody>,
+    ),
+    String,
+> {
+    let route = crate::resolver::route_info(host)
+        .ok_or_else(|| format!("域名不在路由表({host})"))?;
+    let encoding = crate::settings::encoding_of(host);
+    let out = upstream::upstream_request(req, host, encoding)?;
+    Ok((route, encoding, out))
+}
+
 /// 代理主体：TLS 解密后的请求收发与流式直通。
 async fn proxy_http(
     log: LogFn,
@@ -117,7 +138,7 @@ async fn proxy_http(
         }
     };
     // 隧道内 host 自报，必须复核。
-    if !crate::robot::route::is_managed(&host) {
+    if !crate::resolver::is_managed(&host) {
         (log)(&format!("[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"));
         return plain_502();
     }
@@ -129,8 +150,15 @@ async fn proxy_http(
         }
     }
     let info = UpstreamInfo::default();
-    let Ok(out) = upstream::upstream_request(&req, &host) else {
-        return mitm_unavailable(&req, &host, "上游请求构造失败, 代理正在按表自动重试。");
+    let (route, encoding, out) = match prepare_upstream(&req, &host) {
+        Ok(v) => v,
+        Err(_) => {
+            return mitm_unavailable(
+                req.method(),
+                &host,
+                "上游请求构造失败, 代理正在按表自动重试。",
+            )
+        }
     };
 
     let path = path_of(req.uri());
@@ -157,39 +185,47 @@ async fn proxy_http(
         }
     }
     if let Some(reason) = streaming_reason {
+        let packet = Packet {
+            log: &log,
+            host,
+            path,
+            route,
+            encoding,
+            out,
+            info,
+            replay: None,
+        };
         let body = match overflow_prefix {
             Some(prefix) => {
                 upstream::prepend_body(vec![Bytes::from(prefix)], incoming_to_body(req.into_body()))
             }
             None => incoming_to_body(req.into_body()),
         };
-        return stream_passthrough(&log, &out, &host, &info, body, reason).await;
+        return stream_passthrough(&packet, body, reason).await;
     }
-    let out_body = match &replay {
-        Some(b) => out.map(|_| h2client::full_body(b.clone())),
-        None => out,
-    };
-    // 统一附加路由诊断头。
-    let ctx = switchboard::Ctx {
+    let packet = Packet {
         log: &log,
-        req: &req,
-        out: &out_body,
-        host: &host,
-        path: &path,
-        info: &info,
-        replay: &replay,
+        host,
+        path,
+        route,
+        encoding,
+        out,
+        info,
+        replay,
     };
-    let (resp, route) = match switchboard::dispatch(&ctx).await {
+    let (resp, route_name) = match switchboard::dispatch(&packet).await {
             Ok(v) => v,
             Err(bail) => {
                 (log)(&format!(
-                    "[请求] {host}{path} -> {} (不可用兜底)",
+                    "[请求] {}{} -> {} (不可用兜底)",
+                    packet.host,
+                    packet.path,
                     bail.status()
                 ));
                 return bail;
             }
         };
-    write_upstream(&log, resp, route, &host, &path)
+    write_upstream(&log, resp, route_name, &packet.host, &packet.path)
 }
 /// github.com 的 codeload 死路径改由 codeload 应答。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
@@ -249,14 +285,14 @@ pub(super) fn snapshot_headers(
 }
 /// 流式直通响应体，泵失败不覆盖已交付响应。
 async fn stream_passthrough(
-    log: &LogFn,
-    out: &hyper::Request<BoxBody>,
-    host: &str,
-    info: &UpstreamInfo,
+    packet: &Packet<'_>,
     body: BoxBody,
     reason: &str,
 ) -> axum::response::Response<BoxBody> {
-    let path = path_of(out.uri());
+    let log = packet.log;
+    let out = &packet.out;
+    let host = &packet.host;
+    let path = &packet.path;
     let t0 = Instant::now();
     let mut body = Some(body);
     let (fut, send, guard, up) = 'conn: {
@@ -266,18 +302,18 @@ async fn stream_passthrough(
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
                     crate::pool::drop_h2_id(up.id);
-                    crate::robot::mark_ip_bad(host, &up.ip);
+                    crate::robot::mark_ip_bad(&packet.route, &up.ip);
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
         }
         // 缓存腿开流失败必须全新拨号。
-        match crate::pool::get_or_build(host, log).await {
+        match crate::pool::get_or_build(host, &packet.route, log).await {
             Ok((up, _)) => match h2client::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
                     crate::pool::drop_h2_id(up.id);
-                    crate::robot::mark_ip_bad(host, &up.ip);
+                    crate::robot::mark_ip_bad(&packet.route, &up.ip);
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },
@@ -296,14 +332,14 @@ async fn stream_passthrough(
     .await;
     match timed {
         Ok(Ok(resp)) => {
-            *info.lock().unwrap() = (up.ip.clone(), up.id);
-            crate::robot::cursor_note(host, &up.ip);
+            *packet.info.lock().unwrap() = (up.ip.clone(), up.id);
+            crate::robot::cursor_note(&packet.route, &up.ip);
             (log)(&format!(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
                 t0.elapsed().as_millis()
             ));
             // git 智能协议 POST 请求侧流式，不参与断开诊断。
-            write_upstream(&log, resp, "stream", host, &path)
+            write_upstream(log, resp, "stream", host, path)
         }
         Ok(Err(e)) => {
             if let Some(h) = &pump {
@@ -369,11 +405,11 @@ fn write_upstream(
 }
 
 fn mitm_unavailable(
-    req: &hyper::Request<Incoming>,
+    method: &Method,
     host: &str,
     reason: &str,
 ) -> axum::response::Response<BoxBody> {
-    if req.method() != Method::GET {
+    if method != Method::GET {
         return plain_502();
     }
     let ui_port = base::webui_port();

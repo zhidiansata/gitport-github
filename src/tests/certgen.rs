@@ -5,7 +5,7 @@ fn ca_generate_and_leaf_ctx() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let dir = std::env::temp_dir().join(format!("gitport_cert_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = load_or_generate(&dir).unwrap();
@@ -25,7 +25,7 @@ fn leaf_cache_evicts_oldest_at_cap() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let dir = std::env::temp_dir().join(format!("gitport_leafcap_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = load_or_generate(&dir).unwrap();
@@ -72,7 +72,7 @@ async fn mitm_handshake_roundtrip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     // 校验 rustls 客户端与服务端互操作。
     let dir = std::env::temp_dir().join(format!("gitport_hs_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -148,7 +148,7 @@ fn leaf_ctx_concurrent_returns_same_context() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let dir = std::env::temp_dir().join(format!("gitport_signonce_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

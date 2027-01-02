@@ -167,7 +167,12 @@ impl ProxyServer {
             mitm::handle_connect_mitm(self, client, &host).await;
             return;
         }
-        let (mut upstream, ip) = match connect_upstream(&host, port).await {
+        let route = if port == 443 {
+            crate::resolver::route_info(&host)
+        } else {
+            None
+        };
+        let (mut upstream, ip) = match connect_upstream(&host, port, route.as_ref()).await {
             Ok(v) => v,
             Err(why) => {
                 reject(&mut client, &self.log, &host, &why).await;
@@ -190,17 +195,19 @@ impl ProxyServer {
             cancel,
         )
         .await;
-        if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
-            if recv > 0 {
-                crate::robot::cursor_note(&host, &ip);
-            } else {
-                crate::robot::mark_ip_bad(&host, &ip);
-            }
-            if recv == 0 {
-                // 透传不猜风控响应。
-                (self.log)(&format!(
-                    "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
-                ));
+        if let Some(route) = &route {
+            if ip != "system-dns" && sent > 0 {
+                if recv > 0 {
+                    crate::robot::cursor_note(route, &ip);
+                } else {
+                    crate::robot::mark_ip_bad(route, &ip);
+                }
+                if recv == 0 {
+                    // 透传不猜风控响应。
+                    (self.log)(&format!(
+                        "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
+                    ));
+                }
             }
         }
     }
@@ -233,7 +240,8 @@ impl ProxyServer {
             deny(&mut client, DENY_501).await;
             return;
         }
-        let (mut upstream, ip) = match connect_upstream(&host, port).await {
+        let route = crate::resolver::route_info(&host);
+        let (mut upstream, ip) = match connect_upstream(&host, port, route.as_ref()).await {
             Ok(v) => v,
             Err(why) => {
                 reject(&mut client, &self.log, &host, &why).await;
@@ -273,11 +281,13 @@ impl ProxyServer {
             0
         };
         // system-dns 腿不记游标。
-        if ip != "system-dns" {
-            if recv > 0 {
-                crate::robot::cursor_note(&host, &ip);
-            } else {
-                crate::robot::mark_ip_bad(&host, &ip);
+        if let Some(route) = &route {
+            if ip != "system-dns" {
+                if recv > 0 {
+                    crate::robot::cursor_note(route, &ip);
+                } else {
+                    crate::robot::mark_ip_bad(route, &ip);
+                }
             }
         }
     }
@@ -366,25 +376,25 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
 }
 
 /// 上游唯一入口：受管域走池，其余走系统 DNS。
-pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
+pub async fn connect_upstream(
+    host: &str,
+    port: u16,
+    route: Option<&crate::resolver::RouteInfo>,
+) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 路由表。
-    if port == 443 && crate::robot::route::is_managed(host) {
-        // 按分类选择竞速或串发。
-        return if crate::robot::route::is_content(host) {
-            crate::robot::tcp_race_connect(host).await
-        } else {
-            crate::robot::serial_dial_skip(
-                crate::robot::DialSkip {
-                    host,
-                    tls_handshake: false,
-                },
-                None,
-            )
-            .await
-        };
+    if port == 443 {
+        if let Some(route) = route {
+            // 按分类选择竞速或串发。
+            return if route.content {
+                crate::robot::tcp_race_connect(host).await
+            } else {
+                let (conn, ip, _ech) = crate::robot::serial_leg(host, route, false, None).await?;
+                Ok((conn, ip))
+            };
+        }
     }
     // 表外或非 443 走系统 DNS。
-    let addrs = crate::robot::resolve::system(host, port)
+    let addrs = crate::resolver::system(host, port)
         .await
         .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(

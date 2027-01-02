@@ -1,110 +1,14 @@
 //! 握手执行器：造 Chrome 指纹 TLS 连接，按需带 SNI 或 ECH。
 
-use crate::base::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
-use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
+use crate::base::TCP_CONNECT_TIMEOUT_MS;
+use crate::tls::{apply_cached_session, client_ssl, require_alpn, tls_handshake, BoringTls};
 use foreign_types::{ForeignType, ForeignTypeRef};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_util::either::Either;
 
-pub type BoringTls = tokio_boring::SslStream<TcpStream>;
-
 pub type Dialed = Either<TcpStream, BoringTls>;
-
-/// 内存 TLS 会话恢复缓存，仅 1-RTT。
-fn session_cache() -> &'static std::sync::Mutex<HashMap<String, SslSession>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SslSession>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
-    // 无 SNI 时传空键，恒走完整握手。
-    let ticket = session_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(mode)
-        .cloned();
-    if let Some(s) = ticket {
-        // SAFETY: 握手前注入；SslSession 是 Send+Sync。
-        unsafe {
-            let _ = ssl.set_session(&s);
-        }
-    }
-}
-
-fn build_ssl_context() -> std::io::Result<boring::ssl::SslContext> {
-    let mut ctx_b = SslContextBuilder::new(SslMethod::tls())
-        .map_err(|e| std::io::Error::other(format!("BoringSSL 上下文初始化失败: {e}")))?;
-    // 不校验证书，TLS 仅负责加密。
-    ctx_b.set_verify(SslVerifyMode::NONE);
-    ctx_b.set_grease_enabled(true);
-    // 声明 ALPN h2 与 http/1.1。
-    ctx_b
-        .set_alpn_protos(b"\x02h2\x08http/1.1")
-        .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
-    // 会话注入由 apply_cached_session 显式完成。
-    ctx_b.set_session_cache_mode(boring::ssl::SslSessionCacheMode::CLIENT);
-    ctx_b.set_new_session_callback(|ssl, session| {
-        if let Some(sni) = ssl.servername(NameType::HOST_NAME) {
-            if !sni.is_empty() {
-                session_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(sni.to_owned(), session);
-            }
-        }
-    });
-    Ok(ctx_b.build())
-}
-
-fn default_ssl_context() -> std::io::Result<&'static boring::ssl::SslContext> {
-    static CTX: std::sync::OnceLock<boring::ssl::SslContext> = std::sync::OnceLock::new();
-    if let Some(ctx) = CTX.get() {
-        return Ok(ctx);
-    }
-    let built = build_ssl_context()?;
-    let _ = CTX.set(built);
-    Ok(CTX.get().expect("上下文刚已写入"))
-}
-
-/// 创建不校验证书的握手上下文。
-pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
-    Ssl::new(default_ssl_context()?).map_err(|e| std::io::Error::other(format!("Ssl 初始化失败: {e}")))
-}
-
-/// 限时完成 TLS 握手，label 用于错误归因。
-pub(crate) async fn tls_handshake(
-    ssl: Ssl,
-    tcp: TcpStream,
-    label: &str,
-) -> std::io::Result<BoringTls> {
-    tokio::time::timeout(
-        Duration::from_millis(TLS_HANDSHAKE_TIMEOUT_MS),
-        tokio_boring::SslStreamBuilder::new(ssl, tcp).connect(),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{label}TLS 握手超时")))?
-    .map_err(|e| std::io::Error::other(format!("{label}TLS 握手失败: {e}")))
-}
-
-/// 核对协商出的 ALPN，不符即失败。
-fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if proto == expected {
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!(
-            "{who}未协商出 {}(得到 {:?})",
-            String::from_utf8_lossy(expected),
-            String::from_utf8_lossy(proto)
-        ),
-    ))
-}
 
 /// 无 SNI 的 h2 握手。
 async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
@@ -196,7 +100,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("ECH 真名设置失败: {e}")))?;
     // 获取 ECH 钥匙，命中缓存直接返回。
-    let cfg = super::resolve::ech(ech_name).await?;
+    let cfg = crate::resolver::ech(ech_name).await?;
     // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
     unsafe {
         if boring_sys::SSL_set1_ech_config_list(ssl.as_ptr(), cfg.as_ptr(), cfg.len()) != 1 {
@@ -206,7 +110,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     let tls = tls_handshake(ssl, tcp, "ECH ").await?;
     // 内层被拒说明连接用了外层身份，必须失败。
     if unsafe { boring_sys::SSL_ech_accepted(tls.ssl().as_ptr()) } != 1 {
-        super::resolve::invalidate(ech_name);
+        crate::resolver::invalidate_ech(ech_name);
         return Err(std::io::Error::other("ECH 内层未被接受(公钥可能过期)".to_string()));
     }
     Ok(Either::Right(tls))
@@ -229,7 +133,7 @@ pub(super) async fn dial_host(host: &str) -> std::io::Result<BoringTls> {
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
-    let addrs = super::resolve::system(host, 443).await?;
+    let addrs = crate::resolver::system(host, 443).await?;
     let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
     let tls = tls_handshake(ssl, tcp, "镜像 ").await?;
     require_alpn(&tls, b"h2", "镜像")?;

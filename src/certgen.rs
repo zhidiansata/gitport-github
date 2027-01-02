@@ -55,7 +55,7 @@ impl Authority {
             }
         }
         // SNI 由客户端自报，须锁回受管域。
-        if !crate::robot::route::is_managed(host) {
+        if !crate::resolver::is_managed(host) {
             return Err(format!("拒绝为受管域名之外的 {host} 签发证书"));
         }
         // 锁外签发，避免阻塞。

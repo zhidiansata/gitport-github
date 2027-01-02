@@ -6,16 +6,16 @@ fn install_nodes(jsons: &[&str]) {
         .iter()
         .map(|j| {
             let spec: IpSpec = serde_json::from_str(j).expect("节点应可解析");
-            crate::robot::route_store::build_node(spec)
+            crate::resolver::build_node(spec)
         })
         .collect();
-    install(nodes, crate::robot::route_store::seed_db().content);
+    install(nodes, crate::resolver::seed_db().content);
 }
 
 /// 种子 content 名单须通过键校验。
 #[test]
 fn route_table_rows_all_valid() {
-    let keys = crate::robot::route_store::seed_db().content;
+    let keys = crate::resolver::seed_db().content;
     let rows: Vec<RouteRow> = keys.iter().filter_map(|k| RouteRow::new(k, true).ok()).collect();
     assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
     assert_eq!(
@@ -40,8 +40,8 @@ fn content_wildcard_must_have_node_declaration() {
     install_nodes(&[
         r#"{"ip":"9.9.9.9","hosts":["githubassets.com","*.githubassets.com"]}"#,
     ]);
-    let naked = dial_targets("githubassets.com").expect("裸域应命中");
-    let sub = dial_targets("github.githubassets.com").expect("子域应命中通配行");
+    let naked = dial_targets_raw("githubassets.com").expect("裸域应命中");
+    let sub = dial_targets_raw("github.githubassets.com").expect("子域应命中通配行");
     assert_eq!(naked[0].ip, "9.9.9.9", "裸域必须有出口");
     assert_eq!(sub[0].ip, "9.9.9.9", "子域命中通配行也必须有出口");
     assert!(!sub.is_empty(), "通配行拨号不能为空(否则 CSS 资源拉不下来)");
@@ -58,16 +58,16 @@ fn wildcard_exclusion_lets_detail_win() {
         r#"{"ip":"1.1.1.1","hosts":["api.github.com"]}"#,
     ]);
     assert_eq!(
-        dial_targets("api.github.com").expect("精确键应命中")[0].ip,
+        dial_targets_raw("api.github.com").expect("精确键应命中")[0].ip,
         "1.1.1.1",
         "通配括号排除 api，只剩精确行命中"
     );
     assert_eq!(
-        dial_targets("www.github.com").expect("通配兜底")[0].ip,
+        dial_targets_raw("www.github.com").expect("通配兜底")[0].ip,
         "2.2.2.2"
     );
     assert_eq!(
-        dial_targets("github.com").expect("裸域命中")[0].ip,
+        dial_targets_raw("github.com").expect("裸域命中")[0].ip,
         "2.2.2.2"
     );
     // 裸键只认自身。
@@ -86,12 +86,12 @@ fn star_row_wins_subdomains_on_tie() {
         r#"{"ip":"1.1.1.1","hosts":["*.github.com"]}"#,
     ]);
     assert_eq!(
-        dial_targets("maintainers.github.com").expect("子域应命中")[0].ip,
+        dial_targets_raw("maintainers.github.com").expect("子域应命中")[0].ip,
         "1.1.1.1",
         "子域只命中 *.，裸键不罩子域"
     );
     assert_eq!(
-        dial_targets("github.com").expect("裸域应命中")[0].ip,
+        dial_targets_raw("github.com").expect("裸域应命中")[0].ip,
         "2.2.2.2"
     );
 }
@@ -102,7 +102,7 @@ fn key_covers_self_and_subdomains() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     assert!(route_for("github.com").is_some(), "裸域");
     assert!(route_for("www.github.com").is_some(), "一级子域");
     assert!(route_for("a.b.github.com").is_some(), "多级子域");
@@ -124,7 +124,7 @@ fn detail_key_beats_parent_wildcard() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     assert!(
         !is_content("render.githubusercontent.com"),
         "资产域明细行压过内容通配"
@@ -153,7 +153,7 @@ fn wildcard_exclusion_keeps_detail_rows_session() {
     // 排除子域落到自己的显式行。
     assert!(!is_content("experiments.githubusercontent.com"));
     assert_eq!(
-        dial_targets("experiments.githubusercontent.com").expect("应有显式行")[0].ip,
+        dial_targets_raw("experiments.githubusercontent.com").expect("应有显式行")[0].ip,
         "1.1.1.1"
     );
     // copilot-proxy 命中排除，落到通配自身 IP。
@@ -168,7 +168,7 @@ fn host_and_key_case_insensitive() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     assert!(route_for("api.GITHUB.com").is_some());
     assert!(route_for("GitHub.COM").is_some());
 }
@@ -179,7 +179,7 @@ fn classification_is_hardcoded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     assert!(is_content("a.githubusercontent.com"));
     assert!(is_content("githubassets.com"));
     assert!(!is_content("docs.github.com"), "docs 家族压过 session 通配");
@@ -192,7 +192,7 @@ fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let proxy = pac_lists();
     assert!(
         proxy.contains(&"githubusercontent.com".to_string()),
@@ -207,7 +207,7 @@ fn cursor_keys_follow_routes() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let keys = cursor_keys();
     assert!(
         !keys.contains(&"codeload.github.com".to_string()),
@@ -229,11 +229,14 @@ fn serial_install_keeps_only_non_empty_known_cursors() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     let key = cursor_keys()[0].clone();
-    crate::robot::serial_install(&[(key.clone(), String::new())]);
+    crate::robot::cursor_install_test(std::path::Path::new("."), &[(key.clone(), String::new())]);
     assert_eq!(crate::robot::cursor_of(&key), None);
-    crate::robot::serial_install(&[(key.clone(), "1.1.1.1".to_string())]);
+    crate::robot::cursor_install_test(
+        std::path::Path::new("."),
+        &[(key.clone(), "1.1.1.1".to_string())],
+    );
     assert_eq!(
         crate::robot::cursor_of(&key).as_deref(),
         Some("1.1.1.1")
@@ -258,12 +261,12 @@ fn invalid_rows_are_rejected() {
 #[test]
 fn latency_note_and_sink_semantics() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    install(vec![crate::robot::route_store::build_node(
+    install(vec![crate::resolver::build_node(
         serde_json::from_str::<IpSpec>(
             r#"{"ip":"9.9.9.9","hosts":["github.com"]}"#,
         )
         .unwrap(),
-    )], crate::robot::route_store::seed_db().content);
+    )], crate::resolver::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     let lat = |ip: &str| {
@@ -284,7 +287,7 @@ fn latency_note_and_sink_semantics() {
 fn build_node_keeps_non_single_ip_verbatim() {
     let spec = |ip: &str| serde_json::from_str::<IpSpec>(&format!(r#"{{"ip":"{ip}","hosts":["github.com"]}}"#)).unwrap();
     for ip in ["1.2.3.4", "1.2.3.9-7", "1.2.3.0-999", "999.1.1.1"] {
-        assert_eq!(crate::robot::route_store::build_node(spec(ip)).ip, ip);
+        assert_eq!(crate::resolver::build_node(spec(ip)).ip, ip);
     }
 }
 
@@ -299,7 +302,7 @@ fn dial_targets_dedup() {
         r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
         r#"{"ip":"2.2.2.2","hosts":["github.com"]}"#,
     ]);
-    let t = dial_targets("github.com").expect("应命中");
+    let t = dial_targets_raw("github.com").expect("应命中");
     assert_eq!(t.len(), 2, "同 IP 去重");
     assert_eq!(t[0].ip, "1.1.1.1");
     assert_eq!(t[1].ip, "2.2.2.2");
@@ -312,8 +315,8 @@ fn dial_targets_none_for_offtable_host() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
-    assert!(dial_targets("github.com").is_some(), "在表内应有候选");
-    assert!(dial_targets("other.example").is_none(), "表外 = None");
+    assert!(dial_targets_raw("github.com").is_some(), "在表内应有候选");
+    assert!(dial_targets_raw("other.example").is_none(), "表外 = None");
 }
 
 /// 渲染族六域必须拨 k8s 边缘。
@@ -322,7 +325,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
+    crate::resolver::install_seed_routes();
     const FAMILY: [&str; 5] = [
         "render.githubusercontent.com",
         "cloud-camo.githubusercontent.com",
@@ -333,7 +336,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
     for h in FAMILY {
         let row = route_for(h).expect("渲染族应有显式行");
         assert!(!row.content, "{h} 脱离内容竞速池");
-        let targets = dial_targets(h).expect("渲染族应有拨号边");
+        let targets = dial_targets_raw(h).expect("渲染族应有拨号边");
         assert!(!targets.is_empty(), "{h} 拨号边不应为空");
         for t in &targets {
             assert!(
@@ -350,7 +353,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     ] {
-        let targets = dial_targets(h).expect("Fastly 族应有拨号边");
+        let targets = dial_targets_raw(h).expect("Fastly 族应有拨号边");
         assert!(
             targets.iter().any(|t| t.ip.starts_with("185.199.")),
             "{h} 应仍走 Fastly 池"
@@ -366,7 +369,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
         "objects-origin.githubusercontent.com",
         "notebooks.githubusercontent.com",
     ] {
-        let targets = dial_targets(h).expect("既有渲染域应有拨号边");
+        let targets = dial_targets_raw(h).expect("既有渲染域应有拨号边");
         assert!(
             targets.iter().any(|t| t.ip.starts_with("140.82.")),
             "{h} 应仍拨 k8s 边缘"
@@ -385,7 +388,7 @@ fn ech_flag_flows_to_targets_and_survives_save() {
         r#"{"ip":"104.18.42.239","hosts":["www.pixiv.net"]}"#,
         r#"{"ip":"3.3.3.3","hosts":["www.pixiv.net"]}"#,
     ]);
-    let targets = dial_targets("www.pixiv.net").expect("应命中");
+    let targets = dial_targets_raw("www.pixiv.net").expect("应命中");
     assert_eq!(targets.len(), 3);
     assert_eq!(
         targets.iter().find(|t| t.ip == "172.64.145.17").unwrap().ech,
@@ -403,7 +406,52 @@ fn ech_flag_flows_to_targets_and_survives_save() {
         "缺 ech 键归 None"
     );
     // 回写保留 ech 键。
-    let saved = crate::robot::route_store::encode_routes();
+    let saved = crate::resolver::encode_routes();
     assert!(saved.contains("\"ech\": \"cloudflare-ech.com\""), "回写应带 ech 键: {saved}");
     assert!(!saved.contains("\"ech\": \"\""), "空 ech 不应写盘: {saved}");
+}
+
+/// 候选按延迟升序排列，未测/清零垫底，同分保持原顺序；每项只带 IP 与 ECH 名。
+#[test]
+fn candidates_are_latency_sorted_with_ech_only() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
+        r#"{"ip":"2.2.2.2","hosts":["github.com"],"latency":300}"#,
+        r#"{"ip":"3.3.3.3","hosts":["github.com"],"latency":200,"ech":"cloudflare-ech.com"}"#,
+        r#"{"ip":"4.4.4.4","hosts":["github.com"],"latency":100}"#,
+        r#"{"ip":"5.5.5.5","hosts":["github.com"],"latency":100}"#,
+    ]);
+    let got = candidates("github.com").expect("应命中");
+    let ips: Vec<&str> = got.iter().map(|c| c.ip.as_str()).collect();
+    assert_eq!(
+        ips,
+        vec!["4.4.4.4", "5.5.5.5", "3.3.3.3", "2.2.2.2", "1.1.1.1"],
+        "延迟低在前，同分保原序，未测垫底"
+    );
+    let ech = got.iter().find(|c| c.ip == "3.3.3.3").unwrap();
+    assert_eq!(ech.ech.as_deref(), Some("cloudflare-ech.com"));
+    assert_eq!(got.iter().find(|c| c.ip == "4.4.4.4").unwrap().ech, None);
+}
+
+/// 报坏把该 IP 延迟清零并沉到候选末尾，其余顺序不变。
+#[test]
+fn report_bad_sinks_ip_in_candidates() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"1.1.1.1","hosts":["github.com"],"latency":100}"#,
+        r#"{"ip":"2.2.2.2","hosts":["github.com"],"latency":200}"#,
+        r#"{"ip":"3.3.3.3","hosts":["github.com"],"latency":300}"#,
+    ]);
+    report_bad("1.1.1.1");
+    let ips: Vec<String> = candidates("github.com")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.ip)
+        .collect();
+    assert_eq!(ips, vec!["2.2.2.2", "3.3.3.3", "1.1.1.1"]);
 }

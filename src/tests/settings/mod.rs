@@ -16,10 +16,6 @@ fn parse_state(raw: &str) -> StateBlock {
     parse_settings(raw).unwrap().state
 }
 
-fn parse_last_ip(raw: &str) -> LastIpTable {
-    parse_settings(raw).unwrap().last_ip
-}
-
 fn parse_encoding_table(raw: &str) -> EncodingTable {
     parse_settings(raw).unwrap().encoding_table
 }
@@ -52,7 +48,6 @@ fn parse_keeps_mirrors() {
     "proxyBackup": "",
     "lastPac": "http://127.0.0.1:7811/proxy.pac"
   },
-  "lastIp": {"github.com": "20.205.243.166"},
   "encodingTable": {"github.com": "gzip"}
 }"#;
     let cfg = parse_config(raw);
@@ -62,7 +57,7 @@ fn parse_keeps_mirrors() {
     assert_eq!(
         cfg.worker_mirrors.iter().find(|m| m.url.contains("187920")).unwrap().template,
         "{mirror}/{url}",
-        "旧档多出的 invalid 键应被忽略"
+        "多出的 invalid 键应被忽略"
     );
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
@@ -73,65 +68,12 @@ fn parse_keeps_mirrors() {
 
 use super::*;
 
-/// 路由表未装载时保留游标。
-#[test]
-fn last_ip_preserved_before_routes_load() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    // 空表表示路由未装载。
-    crate::robot::route::install_test(Vec::new(), Vec::new());
-    let raw = r#"{
-            "config": {"closeToTray":true,"mitm":true,"winRect":[0,0,800,600]},
-            "state": {"githubPAC":true},
-            "lastIp": {"edge/content":"185.199.110.133","core/all":"20.27.177.114","empty/key":""}
-        }"#;
-    let cfg = parse_config(raw);
-    assert!(cfg.close_to_tray && cfg.mitm, "其他字段被连坐");
-    assert!(parse_state(raw).github_pac);
-    let v = parse_last_ip(raw);
-    // 保留非空游标，丢弃空串。
-    let mut marks = v.0.to_vec();
-    marks.sort();
-    assert_eq!(
-        marks,
-        vec![
-            ("core/all".to_string(), "20.27.177.114".to_string()),
-            ("edge/content".to_string(), "185.199.110.133".to_string()),
-        ],
-        "路由表未装载时应保留非空游标并丢弃空串"
-    );
-
-    // 缺失视为空表。
-    let cfg = parse_config(r#"{"config":{"mitm":true}}"#);
-    assert!(cfg.mitm);
-    assert!(parse_last_ip("{}").0.is_empty());
-}
-
-/// 路由表装载后只保留有效非空游标。
-#[test]
-fn last_ip_canonicalizes_once_routes_are_loaded() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
-    let keys = crate::robot::route::cursor_keys();
-    let first = keys[0].clone();
-    let raw = format!(
-        r#"{{"lastIp":{{"{first}":"140.82.114.6","core/all":"1.1.1.1","stale/key":"9.9.9.9","empty":" "}}}}"#
-    );
-    let v = parse_last_ip(&raw);
-    assert_eq!(v.0, vec![(first, "140.82.114.6".to_string())]);
-}
-
 #[test]
 fn save_emits_full_schema_in_canonical_order() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route_store::install_seed_routes();
-    let keys = crate::robot::route::cursor_keys();
-    let first = keys[0].clone();
+    crate::resolver::install_seed_routes();
     let cfg = ConfigBlock {
         close_to_tray: true,
         mitm: false,
@@ -150,17 +92,15 @@ fn save_emits_full_schema_in_canonical_order() {
         github_pac: false,
         ..Default::default()
     };
-    let last_ip = LastIpTable::from_marks(vec![(first.clone(), "140.82.114.6".to_string())]);
     let g = SettingsState {
         saved_value: None,
         config: cfg,
         state: st,
-        last_ip: last_ip.clone(),
         encoding_table: Default::default(),
     };
     let doc = build_doc(&g);
     let json = render_settings(&doc);
-    // 顶层四区按固定顺序输出。
+    // 顶层三区按固定顺序输出。
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
     let keys: Vec<&str> = saved
         .as_object()
@@ -170,19 +110,11 @@ fn save_emits_full_schema_in_canonical_order() {
         .collect();
     assert_eq!(
         keys,
-        vec!["config", "state", "lastIp", "encodingTable"],
-        "顶层四区顺序固定"
+        vec!["config", "state", "encodingTable"],
+        "顶层三区顺序固定"
     );
-    assert_eq!(last_ip.0.len(), 1, "不得补齐全部路由键位");
-    assert_eq!(
-        saved["lastIp"].as_object().unwrap().len(),
-        1,
-        "只写非空游标"
-    );
-    assert_eq!(saved["lastIp"][&first], "140.82.114.6");
     // 写盘后回读须同值。
     let back = parse_settings(&json).unwrap();
-    assert_eq!(back.last_ip.0, last_ip.0);
     assert_eq!(back.config.win_rect, [1, 2, 3, 4]);
     assert_eq!(back.config.worker_mirrors.len(), 1);
     assert!(!back.state.github_pac);
@@ -191,7 +123,7 @@ fn save_emits_full_schema_in_canonical_order() {
 /// 紧凑排版与模板排版同值加载不算改动。
 #[test]
 fn compact_layout_with_same_values_is_unchanged_after_load() {
-    let raw = r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"lastIp":{},"encodingTable":{}}"#;
+    let raw = r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"encodingTable":{}}"#;
     let mut g = parse_settings(raw).unwrap();
     let saved = serde_json::to_value(build_doc(&g)).unwrap();
     g.saved_value = Some(saved.clone());
@@ -200,29 +132,13 @@ fn compact_layout_with_same_values_is_unchanged_after_load() {
 }
 
 #[test]
-fn empty_last_ip_serializes_as_empty_object() {
-    let doc = SettingsDoc {
-        config: empty_obj(),
-        state: empty_obj(),
-        last_ip: serde_json::to_value(LastIpTable::from_marks(vec![(
-            "github.com".to_string(),
-            String::new(),
-        )]))
-        .unwrap(),
-        encoding_table: empty_obj(),
-    };
-    let json = render_settings(&doc);
-    assert!(json.contains("\"lastIp\": {}"), "{json}");
-}
-
-#[test]
 fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route::install_test(Vec::new(), Vec::new());
+    crate::resolver::install_test(Vec::new(), Vec::new());
     // 任一区块不合法整份拒绝。
-    let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"},"lastIp":{"edge/io":"1.1.1.1"}}"#;
+    let raw = r#"{"config":{"closeToTray":true,"mitm":true,"winRect":"oops"}}"#;
     let err = parse_settings_err(raw);
     assert!(err.contains("区块 config 不合法"), "应指明坏分区: {err}");
     let err = parse_settings_err("not json");
@@ -231,7 +147,6 @@ fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
     let g = parse_settings(r#"{"config":{"closeToTray":true,"mitm":true}}"#).unwrap();
     assert!(g.config.close_to_tray && g.config.mitm);
     assert_eq!(g.config.win_rect, [0; 4]);
-    assert!(g.last_ip.0.is_empty());
 }
 
 #[test]
@@ -239,14 +154,14 @@ fn settings_invalid_section_rejects_whole_file() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::robot::route::install_test(Vec::new(), Vec::new());
+    crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{
             "config": {"mitm": true},
-            "lastIp": "oops",
+            "state": "oops",
             "encodingTable": {"a.example": "br"}
         }"#;
     let err = parse_settings_err(raw);
-    assert!(err.contains("区块 lastIp 不合法"), "{err}");
+    assert!(err.contains("区块 state 不合法"), "{err}");
     // 镜像地址值不合法不阻止装载，留给使用方处理。
     let raw = r#"{"config":{"mitm":true,"workerMirrors":[{"url":"http://bad.example"}]}}"#;
     let g = parse_settings(raw).unwrap();
@@ -431,7 +346,7 @@ fn save_waits_one_second_and_flushes_on_exit() {
     let dir = std::env::temp_dir().join(format!("gitport_settings_save_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let compact = r#"{"config":{"closeToTray":false,"mitm":false,"winRect":[0,0,0,0],"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":false,"proxyBackup":"","lastPac":""},"lastIp":{},"encodingTable":{}}"#;
+    let compact = r#"{"config":{"closeToTray":false,"mitm":false,"winRect":[0,0,0,0],"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":false,"proxyBackup":"","lastPac":""},"encodingTable":{}}"#;
     let path = dir.join("settings.json");
     std::fs::write(&path, compact).unwrap();
     init_exe_dir(&dir);
