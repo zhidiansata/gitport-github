@@ -48,11 +48,14 @@ fn save_results_persists_latency_and_clears_cursor_file() {
         None,
         "测速收尾必须清掉内存游标"
     );
+    let saved_runtime = std::fs::read_to_string(dir.join(".cache").join("runtime.json")).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&saved_runtime).unwrap();
     assert_eq!(
-        std::fs::read_to_string(dir.join(".cache").join("cursor.json")).unwrap(),
-        "{\n}\n",
-        "测速收尾游标文件落盘为空"
+        val["cursors"],
+        serde_json::json!({}),
+        "测速收尾游标落盘为空"
     );
+    assert_eq!(val["encoding"], serde_json::json!({}), "压缩表原样保留");
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("routes.json")).unwrap()).unwrap();
     let hit = saved["ips"]

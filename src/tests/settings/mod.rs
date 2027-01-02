@@ -16,15 +16,21 @@ fn parse_state(raw: &str) -> StateBlock {
     parse_settings(raw).unwrap().state
 }
 
-fn parse_encoding_table(raw: &str) -> EncodingTable {
-    parse_settings(raw).unwrap().encoding_table
-}
-
 fn parse_settings_err(raw: &str) -> String {
     match parse_settings(raw) {
         Ok(_) => panic!("应解析失败: {raw}"),
         Err(e) => e,
     }
+}
+
+fn test_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gitport_settings_disk_{}_{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 /// 模板解析往返不丢各分区。
@@ -47,8 +53,7 @@ fn parse_keeps_mirrors() {
     "githubPAC": true,
     "proxyBackup": "",
     "lastPac": "http://127.0.0.1:7811/proxy.pac"
-  },
-  "encodingTable": {"github.com": "gzip"}
+  }
 }"#;
     let cfg = parse_config(raw);
     assert_eq!(cfg.worker_mirrors.len(), 2, "镜像条目不得丢失");
@@ -62,8 +67,6 @@ fn parse_keeps_mirrors() {
     let st = parse_state(raw);
     assert!(st.github_pac, "githubPAC 应住在 state 分区");
     assert_eq!(st.last_pac, "http://127.0.0.1:7811/proxy.pac");
-    let enc = parse_encoding_table(raw);
-    assert_eq!(enc.get("github.com").map(String::as_str), Some("gzip"));
 }
 
 use super::*;
@@ -73,34 +76,31 @@ fn save_emits_full_schema_in_canonical_order() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::resolver::install_seed_routes();
-    let cfg = ConfigBlock {
-        close_to_tray: true,
-        mitm: false,
-        win_rect: [1, 2, 3, 4],
-        download_path: String::new(),
-        download_done_hide_window: false,
-        download_open_page: true,
-        worker_mirrors: vec![WorkerMirror {
-            url: "https://my.worker".to_string(),
-            on: true,
-            template: String::new(),
-        }],
-        light_theme: false,
+    let dir = test_dir("schema");
+    init_exe_dir(&dir);
+    let doc = SettingsDoc {
+        config: ConfigBlock {
+            close_to_tray: true,
+            mitm: false,
+            win_rect: [1, 2, 3, 4],
+            download_path: String::new(),
+            download_done_hide_window: false,
+            download_open_page: true,
+            worker_mirrors: vec![WorkerMirror {
+                url: "https://my.worker".to_string(),
+                on: true,
+                template: String::new(),
+            }],
+            light_theme: false,
+        },
+        state: StateBlock {
+            github_pac: false,
+            ..Default::default()
+        },
     };
-    let st = StateBlock {
-        github_pac: false,
-        ..Default::default()
-    };
-    let g = SettingsState {
-        saved_value: None,
-        config: cfg,
-        state: st,
-        encoding_table: Default::default(),
-    };
-    let doc = build_doc(&g);
-    let json = render_settings(&doc);
-    // 顶层三区按固定顺序输出。
+    write_doc(&doc).unwrap();
+    let json = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    // 顶层两区按固定顺序输出。
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
     let keys: Vec<&str> = saved
         .as_object()
@@ -108,27 +108,13 @@ fn save_emits_full_schema_in_canonical_order() {
         .keys()
         .map(|k| k.as_str())
         .collect();
-    assert_eq!(
-        keys,
-        vec!["config", "state", "encodingTable"],
-        "顶层三区顺序固定"
-    );
+    assert_eq!(keys, vec!["config", "state"], "顶层两区顺序固定");
     // 写盘后回读须同值。
     let back = parse_settings(&json).unwrap();
     assert_eq!(back.config.win_rect, [1, 2, 3, 4]);
     assert_eq!(back.config.worker_mirrors.len(), 1);
     assert!(!back.state.github_pac);
-}
-
-/// 紧凑排版与模板排版同值加载不算改动。
-#[test]
-fn compact_layout_with_same_values_is_unchanged_after_load() {
-    let raw = r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":true},"encodingTable":{}}"#;
-    let mut g = parse_settings(raw).unwrap();
-    let saved = serde_json::to_value(build_doc(&g)).unwrap();
-    g.saved_value = Some(saved.clone());
-    let current = serde_json::to_value(build_doc(&g)).unwrap();
-    assert_eq!(current, saved, "同值加载不得判成改动");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -157,8 +143,7 @@ fn settings_invalid_section_rejects_whole_file() {
     crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{
             "config": {"mitm": true},
-            "state": "oops",
-            "encodingTable": {"a.example": "br"}
+            "state": "oops"
         }"#;
     let err = parse_settings_err(raw);
     assert!(err.contains("区块 state 不合法"), "{err}");
@@ -274,36 +259,83 @@ fn bom_is_rejected_strictly() {
     assert!(err.contains("expected value"), "实际: {err}");
 }
 
-// 压缩能力表
-
+/// 设置不常驻内存：缺文件默认值，外部改盘立刻可见，修改立即落盘且只写两块。
 #[test]
-fn encoding_table_states_and_unknown() {
+fn settings_read_fresh_from_disk_and_write_immediately() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    super::clear_encoding_table();
-    use crate::settings::Encoding;
-    assert_eq!(super::encoding_of("unknown.example"), Encoding::Any);
-    super::set_encoding_for_test("a.example", "br");
-    super::set_encoding_for_test("b.example", "zstd");
-    super::set_encoding_for_test("c.example", "gzip");
-    super::set_encoding_for_test("d.example", "deflate");
-    super::set_encoding_for_test("e.example", "none");
-    assert_eq!(super::encoding_of("A.EXAMPLE"), Encoding::Br);
-    assert_eq!(super::encoding_of("b.example"), Encoding::Zstd);
-    assert_eq!(super::encoding_of("c.example"), Encoding::Gzip);
-    assert_eq!(super::encoding_of("d.example"), Encoding::Deflate);
-    // 旧版 none 按未知处理。
-    assert_eq!(super::encoding_of("e.example"), Encoding::Any);
-    // 坏值与未知字符串按未知处理。
-    super::set_encoding_for_test("f.example", "br;q=1");
-    assert_eq!(super::encoding_of("f.example"), Encoding::Any);
-    super::clear_encoding_table();
+    let dir = test_dir("fresh");
+    init_exe_dir(&dir);
+    assert!(!mitm().unwrap(), "缺文件按默认值");
+    assert!(!close_to_tray().unwrap());
+
+    let compact = r#"{"config":{"mitm":true,"winRect":[1,2,3,4],"closeToTray":false,"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":false,"proxyBackup":"","lastPac":""}}"#;
+    let path = dir.join("settings.json");
+    std::fs::write(&path, compact).unwrap();
+    assert!(mitm().unwrap(), "直接改盘后下一次读取应立刻看到");
+
+    // 同值不写盘，紧凑原样保留。
+    set_mitm(true).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), compact, "值没变不写盘");
+
+    // 值变立即写盘，不等不补写。
+    set_mitm(false).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("    \"mitm\": false,"), "{saved}");
+    let saved_doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved_doc["config"]["winRect"], serde_json::json!([1, 2, 3, 4]));
+    assert!(saved_doc.get("encodingTable").is_none(), "设置不再写编码表: {saved}");
+    let keys: Vec<&str> = saved_doc.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    assert_eq!(keys, vec!["config", "state"]);
+
+    // 写回后外部再改盘，下一次读取仍以盘上为准。
+    let edited = saved.replace("\"mitm\": false", "\"mitm\": true");
+    std::fs::write(&path, edited).unwrap();
+    assert!(mitm().unwrap(), "不得有内存缓存挡住外部修改");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 并发改不同字段不互相覆盖：写操作串行读改写。
+#[test]
+fn concurrent_updates_preserve_each_other() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = test_dir("concurrent");
+    init_exe_dir(&dir);
+    let a = std::thread::spawn(|| set_mitm(true));
+    let b = std::thread::spawn(|| set_close_to_tray(true));
+    let c = std::thread::spawn(|| set_light_theme(true));
+    a.join().unwrap().unwrap();
+    b.join().unwrap().unwrap();
+    c.join().unwrap().unwrap();
+    let doc = read_doc().unwrap();
+    assert!(doc.config.mitm && doc.config.close_to_tray && doc.config.light_theme);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 坏设置文件直接报错，悄悄用默认值顶替是不允许的。
+#[test]
+fn bad_settings_file_returns_error() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = test_dir("bad");
+    init_exe_dir(&dir);
+    let path = dir.join("settings.json");
+    std::fs::write(&path, "{ broken").unwrap();
+    let err = mitm().unwrap_err();
+    assert!(err.contains("不是合法 JSON"), "{err}");
+    let err = set_mitm(true).unwrap_err();
+    assert!(err.contains("不是合法 JSON"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken", "坏文件不被覆盖");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn encoding_accept_intersects_client_ability() {
-    use crate::settings::Encoding;
+    use crate::encoding::Encoding;
     // 按标记申请且不硬塞客户端不支持的编码。
     assert_eq!(
         Encoding::Br.accept_value(true, true, true, true),
@@ -336,70 +368,4 @@ fn encoding_accept_intersects_client_ability() {
         Some("zstd".to_string())
     );
     assert_eq!(Encoding::Any.accept_value(false, false, false, false), None);
-}
-
-#[test]
-fn save_waits_one_second_and_flushes_on_exit() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_settings_save_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let compact = r#"{"config":{"closeToTray":false,"mitm":false,"winRect":[0,0,0,0],"downloadPath":"","downloadDoneHideWindow":false,"downloadOpenPage":true,"workerMirrors":[]},"state":{"githubPAC":false,"proxyBackup":"","lastPac":""},"encodingTable":{}}"#;
-    let path = dir.join("settings.json");
-    std::fs::write(&path, compact).unwrap();
-    init_exe_dir(&dir);
-    load().unwrap();
-
-    set_mitm(true).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        compact,
-        "改动后未静置满 1 秒不得写盘"
-    );
-    set_mitm(false).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1200));
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        compact,
-        "值恢复原样后不应写盘"
-    );
-
-    set_mitm(true).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        compact,
-        "1 秒内不得提前写盘"
-    );
-    std::thread::sleep(std::time::Duration::from_millis(1000));
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("    \"mitm\": true,"), "{saved}");
-    let saved_doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(saved_doc["config"]["winRect"], serde_json::json!([0, 0, 0, 0]));
-    assert!(saved.starts_with("{\n  \"config\": {\n"), "盘上必须是缩进 JSON: {saved}");
-
-    set_mitm(false).unwrap();
-    flush();
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("    \"mitm\": false,"), "{saved}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn note_encoding_records_once_and_never_overwrites() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    super::clear_encoding_table();
-    use crate::settings::Encoding;
-    // 仅首次记录，已有结论不覆盖。
-    assert!(super::note_encoding_in_memory("x.example", Encoding::Br));
-    assert!(!super::note_encoding_in_memory("x.example", Encoding::Gzip));
-    assert!(!super::note_encoding_in_memory("y.example", Encoding::Any));
-    assert_eq!(super::encoding_of("x.example"), Encoding::Br);
-    assert_eq!(super::encoding_of("y.example"), Encoding::Any);
-    super::clear_encoding_table();
 }

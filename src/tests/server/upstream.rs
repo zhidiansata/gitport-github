@@ -199,7 +199,7 @@ fn credentials_stripped_only_on_pure_cdn_hosts() {
 /// 仅发过 br 且返回已知编码时更新结论。
 #[test]
 fn infer_encoding_only_when_br_offered() {
-    use crate::settings::Encoding;
+    use crate::encoding::Encoding;
     // 发送全档时四种编码都记录。
     assert_eq!(
         infer_encoding(Some("br, zstd, gzip, deflate"), Some("br")),
@@ -241,7 +241,7 @@ fn upstream_request_uses_encoding_mark() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::settings::clear_encoding_table();
+    crate::runtime::clear_encoding_table();
     let req = hyper::Request::builder()
         .uri("https://githubassets.example/a.js")
         .header("accept-encoding", "gzip, deflate, br, zstd")
@@ -267,5 +267,5 @@ fn upstream_request_uses_encoding_mark() {
         .unwrap();
     let out = upstream_request(&req_gz, "githubassets.example", crate::encoding::Encoding::Br).unwrap();
     assert!(out.headers().get("accept-encoding").is_none());
-    crate::settings::clear_encoding_table();
+    crate::runtime::clear_encoding_table();
 }

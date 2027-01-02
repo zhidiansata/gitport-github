@@ -10,6 +10,7 @@ mod logger;
 mod pool;
 mod resolver;
 mod robot;
+pub mod runtime;
 mod server;
 mod settings;
 mod tls;
@@ -32,7 +33,6 @@ fn main() {
     if crashed.is_err() {
         let _ = settings::sysproxy::remove_system_proxy();
         crate::gitclone::kill_on_exit();
-        settings::flush();
     }
 }
 
@@ -88,10 +88,7 @@ fn run() {
     let _ = std::fs::create_dir_all(&cache_dir);
     logger::set_crash_path(&cache_dir);
     settings::init_exe_dir(&exe_dir);
-    if let Err(e) = settings::load() {
-        fail_startup(headless, "settings.json", &e);
-    }
-    let t_settings = t0.elapsed();
+    let t_routes_start = t0.elapsed();
 
     let web_url = format!("http://127.0.0.1:{}", base::webui_port());
 
@@ -101,10 +98,12 @@ fn run() {
         fail_startup(headless, "routes.json", &e);
     }
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
-    if let Err(e) = crate::robot::cursor::init(&exe_dir) {
-        fail_startup(headless, ".cache\\cursor.json", &e);
+    if let Err(e) = crate::runtime::init(&exe_dir) {
+        fail_startup(headless, ".cache\\runtime.json", &e);
     }
-    settings::heal_on_start();
+    if let Err(e) = settings::heal_on_start() {
+        fail_startup(headless, "settings.json", &e);
+    }
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
         Ok(c) => Some(c),
@@ -139,10 +138,9 @@ fn run() {
 
     // 启动打点定位卡在路由表、CA 还是系统代理。
     log_fn(&format!(
-        "[启动] 核心 {}ms（配置 {} / 路由表 {} / CA {} / 代理 {}）",
+        "[启动] 核心 {}ms（路由表 {} / CA {} / 代理 {}）",
         t_proxy.as_millis(),
-        t_settings.as_millis(),
-        t_routes.saturating_sub(t_settings).as_millis(),
+        t_routes.saturating_sub(t_routes_start).as_millis(),
         t_ca.saturating_sub(t_routes).as_millis(),
         t_proxy.saturating_sub(t_ca).as_millis(),
     ));
@@ -185,7 +183,6 @@ fn run() {
         // 系统代理还原失败必须留痕。
         let _ = settings::sysproxy::remove_system_proxy();
         crate::gitclone::kill_on_exit();
-        settings::flush();
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);

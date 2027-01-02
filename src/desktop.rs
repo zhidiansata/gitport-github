@@ -551,7 +551,13 @@ fn create_window(
         let y = ((sh as f64 - WIN_H) / 2.0 + WIN_DY).max(0.0) as i32;
         (x, y, WIN_W as i32, WIN_H as i32)
     };
-    let saved_rect = settings::window_rect();
+    let saved_rect = match settings::window_rect() {
+        Ok(v) => v,
+        Err(e) => {
+            crate::logger::crash(&format!("[设置] 读取窗口位置失败: {e}"));
+            return false;
+        }
+    };
     let (l, t, w, h) = match saved_rect {
         Some((l, t, w, h)) if l < sw && t < sh && l + w > 0 && t + h > 0 => (l, t, w, h),
         _ => default_rect(),
@@ -559,7 +565,14 @@ fn create_window(
     if saved_rect != Some((l, t, w, h)) {
         let _ = settings::set_window_rect(l, t, w, h);
     }
-    let (theme, bg) = theme_spec(settings::light_theme());
+    let light = match settings::light_theme() {
+        Ok(v) => v,
+        Err(e) => {
+            crate::logger::crash(&format!("[设置] 读取主题失败: {e}"));
+            return false;
+        }
+    };
+    let (theme, bg) = theme_spec(light);
     let mut builder = WindowBuilder::new()
         .with_title("GitPort GitHub")
         .with_inner_size(tao::dpi::PhysicalSize::new(w, h))
@@ -809,7 +822,14 @@ pub fn run(args: DesktopArgs) -> ! {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if settings::close_to_tray() {
+                let hide = match settings::close_to_tray() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::logger::crash(&format!("[设置] 读取关闭行为失败: {e}"));
+                        false
+                    }
+                };
+                if hide {
                     hide_to_tray(&slot, &tray_hidden);
                 } else {
                     do_quit(control_flow);

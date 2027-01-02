@@ -1,15 +1,14 @@
 //! 设置持久化与系统代理接管。
+//! `settings.json` 不常驻内存：每次读取直接读盘，每次修改当场读改写并原子落盘。
+
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+
 use crate::base::lock;
 
 pub(crate) mod autostart;
 pub(crate) mod sysproxy;
-
-pub use crate::encoding::Encoding;
 
 /// 镜像条目：地址、开关与 URL 模板，代码不内置种子表。
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -20,31 +19,12 @@ pub struct WorkerMirror {
     pub template: String,
 }
 
-/// 进程内设置真源，启动时整份解析装载，四分区常驻内存；持锁时勿重入读取。
-static SETTINGS: OnceLock<Mutex<SettingsState>> = OnceLock::new();
-static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// 保存状态：等待与写盘共用同一把锁，写盘持锁即与 flush 串行，防旧快照覆写。
-struct SaveWait {
-    pending: bool,
-    deadline: Option<Instant>,
-}
-static SAVE_WAIT: Mutex<SaveWait> = Mutex::new(SaveWait {
-    pending: false,
-    deadline: None,
-});
-static SAVE_CV: Condvar = Condvar::new();
-static SAVE_WORKER: Once = Once::new();
-
-fn settings() -> std::sync::MutexGuard<'static, SettingsState> {
-    SETTINGS
-        .get_or_init(|| Mutex::new(SettingsState::default()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
+static EXE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// 所有设置写操作共用：锁内完成读盘、改一项、原子写回，防并发覆盖。
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn init_exe_dir(dir: &Path) {
-    let _ = EXE_DIR.set(dir.to_path_buf());
+    *lock(&EXE_DIR) = Some(dir.to_path_buf());
 }
 
 /// 当前 exe 文件名。
@@ -57,24 +37,7 @@ pub fn exe_name() -> String {
 
 /// exe 所在目录。
 pub fn exe_dir() -> PathBuf {
-    EXE_DIR.get().cloned().unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn github_pac() -> bool {
-    settings().state.github_pac
-}
-
-pub fn set_github_pac(on: bool) -> Result<(), String> {
-    update(|g| &mut g.state.github_pac, on)
-}
-
-pub fn download_path() -> String {
-    settings().config.download_path.clone()
-}
-
-/// 保存下载目录，入口先清洗路径。
-pub fn set_download_path(p: String) -> Result<(), String> {
-    update(|g| &mut g.config.download_path, normalize_dir(&p))
+    lock(&EXE_DIR).clone().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 清洗目录串并规范分隔符。
@@ -96,122 +59,46 @@ fn normalize_dir(p: &str) -> String {
     }
 }
 
-/// 下载完成后自动收窗。
-pub fn download_done_hide_window() -> bool {
-    settings().config.download_done_hide_window
-}
-
-pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
-    update(|g| &mut g.config.download_done_hide_window, on)
-}
-
-/// 下载开始时自动弹窗并切到下载页。
-pub fn download_open_page() -> bool {
-    settings().config.download_open_page
-}
-
-pub fn set_download_open_page(on: bool) -> Result<(), String> {
-    update(|g| &mut g.config.download_open_page, on)
-}
-
-pub fn close_to_tray() -> bool {
-    settings().config.close_to_tray
-}
-
-pub fn mitm() -> bool {
-    settings().config.mitm
-}
-
-pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
-    let v = settings().config.win_rect;
-    if v[2] < 400 || v[3] < 300 {
-        return None;
-    }
-    Some((v[0], v[1], v[2], v[3]))
-}
-
-pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
-    update(|g| &mut g.config.win_rect, [l, t, w, h])
-}
-
-/// 更新字段，变化时延迟落盘。
-fn update<T: PartialEq>(
-    get: impl FnOnce(&mut SettingsState) -> &mut T,
-    val: T,
-) -> Result<(), String> {
-    {
-        let mut g = settings();
-        let slot = get(&mut g);
-        if *slot == val {
-            return Ok(());
-        }
-        *slot = val;
-    }
-    schedule_save();
-    Ok(())
-}
-
-pub fn set_close_to_tray(on: bool) -> Result<(), String> {
-    update(|g| &mut g.config.close_to_tray, on)
-}
-
-pub fn set_mitm(on: bool) -> Result<(), String> {
-    update(|g| &mut g.config.mitm, on)
-}
-
-/// 亮色主题（纸质白）：false=暗色默认。
-pub fn light_theme() -> bool {
-    settings().config.light_theme
-}
-
-pub fn set_light_theme(on: bool) -> Result<(), String> {
-    update(|g| &mut g.config.light_theme, on)
-}
-
-/// 清洗并校验镜像地址。
-fn sanitize_mirror_url(raw: &str) -> Option<String> {
-    let u = raw.trim().trim_end_matches('/');
-    (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
-}
-
 /// 界面开关与镜像注册表。
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct ConfigBlock {
-    close_to_tray: bool,
-    mitm: bool,
-    win_rect: [i32; 4],
+pub(crate) struct ConfigBlock {
+    pub(crate) close_to_tray: bool,
+    pub(crate) mitm: bool,
+    pub(crate) win_rect: [i32; 4],
     /// 下载保存目录。
-    download_path: String,
+    pub(crate) download_path: String,
     /// 下载完成后自动收窗。
-    download_done_hide_window: bool,
+    pub(crate) download_done_hide_window: bool,
     /// 下载开始时自动弹窗并切页。
-    download_open_page: bool,
+    pub(crate) download_open_page: bool,
     /// 镜像注册表。
-    worker_mirrors: Vec<WorkerMirror>,
+    pub(crate) worker_mirrors: Vec<WorkerMirror>,
     /// 亮色主题（纸质白）；false=暗色。
-    light_theme: bool,
+    pub(crate) light_theme: bool,
 }
 
 /// 系统接管状态。
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
-struct StateBlock {
+pub(crate) struct StateBlock {
     #[serde(rename = "githubPAC")]
-    github_pac: bool,
-    proxy_backup: String,
-    last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
+    pub(crate) github_pac: bool,
+    pub(crate) proxy_backup: String,
+    pub(crate) last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
 }
 
-type EncodingTable = HashMap<String, String>;
-
-/// 三分区常驻内存（游标已拆出独立文件），启动时由 parse_settings 反序列化后装载。
-#[derive(Default)]
-struct SettingsState {
-    saved_value: Option<serde_json::Value>,
+/// 落盘视图：只含 config 与 state 两块，按固定顺序输出。
+#[derive(Default, Serialize, Deserialize)]
+struct SettingsDoc {
+    #[serde(default)]
     config: ConfigBlock,
+    #[serde(default)]
     state: StateBlock,
-    encoding_table: EncodingTable,
+}
+
+fn settings_path() -> PathBuf {
+    exe_dir().join("settings.json")
 }
 
 /// 解析一个顶层分区：缺省取默认值，JSON 类型不匹配直接报错。
@@ -225,8 +112,8 @@ fn parse_settings_block<T: serde::de::DeserializeOwned + Default>(
     serde_json::from_value(v).map_err(|e| format!("区块 {key} 不合法: {e}"))
 }
 
-/// 解析整份 settings.json：已知区块反序列化成功才返回。
-fn parse_settings(raw: &str) -> Result<SettingsState, String> {
+/// 解析整份 settings.json：只认 config 与 state 两块，其他顶层键不读。
+fn parse_settings(raw: &str) -> Result<SettingsDoc, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
     let mut map = match root {
@@ -235,138 +122,142 @@ fn parse_settings(raw: &str) -> Result<SettingsState, String> {
     };
     let config = parse_settings_block(&mut map, "config")?;
     let state = parse_settings_block(&mut map, "state")?;
-    let encoding_table = parse_settings_block(&mut map, "encodingTable")?;
-    Ok(SettingsState {
-        saved_value: None,
-        config,
-        state,
-        encoding_table,
-    })
+    Ok(SettingsDoc { config, state })
 }
 
-fn settings_path() -> PathBuf {
-    exe_dir().join("settings.json")
-}
-
-/// 落盘视图：三区块按固定顺序输出。
-#[derive(Serialize)]
-struct SettingsDoc {
-    config: serde_json::Value,
-    state: serde_json::Value,
-    #[serde(rename = "encodingTable")]
-    encoding_table: serde_json::Value,
-}
-
-fn build_doc(g: &SettingsState) -> SettingsDoc {
-    let sorted: std::collections::BTreeMap<&str, &str> = g
-        .encoding_table
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    SettingsDoc {
-        config: serde_json::to_value(&g.config).expect("JSON 序列化不会失败"),
-        state: serde_json::to_value(&g.state).expect("JSON 序列化不会失败"),
-        encoding_table: serde_json::to_value(sorted).expect("JSON 序列化不会失败"),
+/// 读盘；文件不存在按默认值，存在但解析失败直接报错。
+fn read_doc() -> Result<SettingsDoc, String> {
+    match std::fs::read_to_string(settings_path()) {
+        Ok(raw) => parse_settings(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsDoc::default()),
+        Err(e) => Err(format!("读取失败: {e}")),
     }
 }
 
-/// 启动读取：整份解析四分区，JSON 语法或字段类型错误返回错误且不装载。
-pub fn load() -> Result<(), String> {
-    let raw = std::fs::read_to_string(settings_path()).map_err(|e| format!("读取失败: {e}"))?;
-    let mut parsed = parse_settings(&raw)?;
-    parsed.saved_value = Some(
-        serde_json::to_value(build_doc(&parsed)).expect("JSON 序列化不会失败"),
-    );
-    *settings() = parsed;
-    Ok(())
-}
-
-/// 启动钩子：配置校验通过后自愈系统代理残留。
-pub fn heal_on_start() {
-    sysproxy::heal_stale_proxy();
-}
-
-/// 按固定缩进排版 settings.json 输出文本。
-fn render_settings(doc: &SettingsDoc) -> String {
-    format!(
+fn write_doc(doc: &SettingsDoc) -> Result<(), String> {
+    let json = format!(
         "{}\n",
-        serde_json::to_string_pretty(doc).expect("JSON 序列化不会失败")
-    )
-}
-
-/// 请求保存：防抖 1 秒后落盘。
-fn schedule_save() {
-    SAVE_WORKER.call_once(|| {
-        std::thread::Builder::new()
-            .name("settings-save".to_string())
-            .spawn(save_worker_loop)
-            .expect("设置保存线程创建失败");
-    });
-    let mut st = lock(&SAVE_WAIT);
-    st.pending = true;
-    st.deadline = Some(Instant::now() + Duration::from_secs(1));
-    SAVE_CV.notify_one();
-}
-
-fn save_worker_loop() {
-    let mut st = lock(&SAVE_WAIT);
-    loop {
-        // 等「有改动且静置满 1 秒」；期间新请求推迟 deadline，合批落盘。
-        while !st.pending || st.deadline.is_some_and(|d| Instant::now() < d) {
-            st = match st.deadline.map(|d| d.saturating_duration_since(Instant::now())) {
-                Some(left) => SAVE_CV
-                    .wait_timeout(st, left)
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0,
-                None => SAVE_CV.wait(st).unwrap_or_else(|p| p.into_inner()),
-            };
-        }
-        st.pending = false;
-        st.deadline = None;
-        // 持锁写盘：与 flush 天然串行，值没变时 save_if_changed 跳过。
-        if let Err(e) = save_if_changed_locked() {
-            crate::logger::crash(&format!("[设置] settings.json 落盘失败: {e}"));
-        }
-    }
-}
-
-/// 退出前补写未落盘改动。
-pub fn flush() {
-    let mut st = lock(&SAVE_WAIT);
-    st.pending = false;
-    st.deadline = None;
-    if let Err(e) = save_if_changed_locked() {
-        crate::logger::crash(&format!("[设置] settings.json 退出落盘失败: {e}"));
-    }
-}
-
-/// 调用方须持保存锁，配置无变化时跳过写盘。
-fn save_if_changed_locked() -> Result<(), String> {
-    // 持设置锁直到写完，避免旧快照覆盖新值。
-    let mut g = settings();
-    let doc = build_doc(&g);
-    let current = serde_json::to_value(&doc).expect("JSON 序列化不会失败");
-    if g.saved_value.as_ref() == Some(&current) {
-        return Ok(());
-    }
-    let json = render_settings(&doc);
+        serde_json::to_string_pretty(doc).map_err(|e| format!("序列化失败: {e}"))?
+    );
     let p = settings_path();
-    crate::base::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;
+    crate::base::write_atomic(&p, json.as_bytes()).map_err(|e| format!("写入失败: {e}"))?;
     // rename 后重收紧文件 ACL。
     let _ = crate::winsec::restrict_to_current_user(&p.to_string_lossy());
-    g.saved_value = Some(current);
     Ok(())
 }
 
-pub fn worker_mirrors() -> Vec<WorkerMirror> {
-    settings().config.worker_mirrors.clone()
+/// 改一个配置字段：值相同不写盘，值变化立即原子写回。
+fn update_config<T: PartialEq>(
+    pick: impl FnOnce(&mut ConfigBlock) -> &mut T,
+    val: T,
+) -> Result<(), String> {
+    let _g = lock(&WRITE_LOCK);
+    let mut doc = read_doc()?;
+    let slot = pick(&mut doc.config);
+    if *slot == val {
+        return Ok(());
+    }
+    *slot = val;
+    write_doc(&doc)
 }
 
-/// 测试专用：整表覆盖镜像，仅改内存。
-#[cfg(test)]
-pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
-    let mut g = settings();
-    g.config.worker_mirrors = list;
+pub(crate) fn read_state() -> Result<StateBlock, String> {
+    Ok(read_doc()?.state)
+}
+
+/// 整块替换接管状态：先重读当前文件保留 config 新改动，值没变不写盘。
+pub(crate) fn write_state(state: &StateBlock) -> Result<(), String> {
+    let _g = lock(&WRITE_LOCK);
+    let mut doc = read_doc()?;
+    if doc.state == *state {
+        return Ok(());
+    }
+    doc.state = state.clone();
+    write_doc(&doc)
+}
+
+pub fn github_pac() -> Result<bool, String> {
+    Ok(read_doc()?.state.github_pac)
+}
+
+pub fn set_github_pac(on: bool) -> Result<(), String> {
+    let _g = lock(&WRITE_LOCK);
+    let mut doc = read_doc()?;
+    if doc.state.github_pac == on {
+        return Ok(());
+    }
+    doc.state.github_pac = on;
+    write_doc(&doc)
+}
+
+pub fn download_path() -> Result<String, String> {
+    Ok(read_doc()?.config.download_path)
+}
+
+/// 保存下载目录，入口先清洗路径。
+pub fn set_download_path(p: String) -> Result<(), String> {
+    update_config(|c| &mut c.download_path, normalize_dir(&p))
+}
+
+/// 下载完成后自动收窗。
+pub fn download_done_hide_window() -> Result<bool, String> {
+    Ok(read_doc()?.config.download_done_hide_window)
+}
+
+pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
+    update_config(|c| &mut c.download_done_hide_window, on)
+}
+
+/// 下载开始时自动弹窗并切到下载页。
+pub fn download_open_page() -> Result<bool, String> {
+    Ok(read_doc()?.config.download_open_page)
+}
+
+pub fn set_download_open_page(on: bool) -> Result<(), String> {
+    update_config(|c| &mut c.download_open_page, on)
+}
+
+pub fn close_to_tray() -> Result<bool, String> {
+    Ok(read_doc()?.config.close_to_tray)
+}
+
+pub fn mitm() -> Result<bool, String> {
+    Ok(read_doc()?.config.mitm)
+}
+
+pub fn window_rect() -> Result<Option<(i32, i32, i32, i32)>, String> {
+    let v = read_doc()?.config.win_rect;
+    if v[2] < 400 || v[3] < 300 {
+        return Ok(None);
+    }
+    Ok(Some((v[0], v[1], v[2], v[3])))
+}
+
+pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
+    update_config(|c| &mut c.win_rect, [l, t, w, h])
+}
+
+pub fn set_close_to_tray(on: bool) -> Result<(), String> {
+    update_config(|c| &mut c.close_to_tray, on)
+}
+
+pub fn set_mitm(on: bool) -> Result<(), String> {
+    update_config(|c| &mut c.mitm, on)
+}
+
+/// 亮色主题（纸质白）：false=暗色默认。
+pub fn light_theme() -> Result<bool, String> {
+    Ok(read_doc()?.config.light_theme)
+}
+
+pub fn set_light_theme(on: bool) -> Result<(), String> {
+    update_config(|c| &mut c.light_theme, on)
+}
+
+/// 清洗并校验镜像地址。
+fn sanitize_mirror_url(raw: &str) -> Option<String> {
+    let u = raw.trim().trim_end_matches('/');
+    (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
 }
 
 /// 清洗镜像清单，保留模板并去重。
@@ -392,82 +283,43 @@ fn normalize_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<WorkerMirror>
     Ok(norm)
 }
 
+pub fn worker_mirrors() -> Result<Vec<WorkerMirror>, String> {
+    Ok(read_doc()?.config.worker_mirrors)
+}
+
 /// 更新镜像表：校验去重并落盘，模板不兜底。
 pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<(), String> {
     let norm = normalize_worker_mirrors(list)?;
-    let changed = {
-        let mut g = settings();
-        let guard = &mut g.config;
-        if guard.worker_mirrors != norm {
-            guard.worker_mirrors = norm;
-            true
-        } else {
-            false
-        }
-    };
-    if changed {
-        schedule_save();
-    }
-    Ok(())
+    update_config(|c| &mut c.worker_mirrors, norm)
 }
 
-/// 查询域名压缩能力，未知返回 Any。
-pub fn encoding_of(host: &str) -> Encoding {
-    let h = host.to_ascii_lowercase();
-    match settings().encoding_table.get(&h).map(|s| s.as_str()) {
-        Some(code) => Encoding::from_code(code),
-        None => Encoding::Any,
-    }
+/// 管理界面设置页一次读完所需字段。
+pub struct SettingsView {
+    pub close_to_tray: bool,
+    pub github_pac: bool,
+    pub download_path: String,
+    pub download_done_hide_window: bool,
+    pub download_open_page: bool,
+    pub worker_mirrors: Vec<WorkerMirror>,
+    pub light_theme: bool,
 }
 
-fn record_in(table: &mut EncodingTable, host: &str, enc: Encoding) -> bool {
-    // Any 不写盘。
-    let Some(value) = enc.code() else {
-        return false;
-    };
-    let h = host.to_ascii_lowercase();
-    // 已有结论不覆盖。
-    if table.contains_key(&h) {
-        return false;
-    }
-    table.insert(h, value.to_string());
-    true
+pub fn settings_view() -> Result<SettingsView, String> {
+    let doc = read_doc()?;
+    Ok(SettingsView {
+        close_to_tray: doc.config.close_to_tray,
+        github_pac: doc.state.github_pac,
+        download_path: doc.config.download_path,
+        download_done_hide_window: doc.config.download_done_hide_window,
+        download_open_page: doc.config.download_open_page,
+        worker_mirrors: doc.config.worker_mirrors,
+        light_theme: doc.config.light_theme,
+    })
 }
 
-/// 仅内存写入未知域名的压缩能力。
-fn record_encoding(host: &str, enc: Encoding) -> bool {
-    let mut g = settings();
-    record_in(&mut g.encoding_table, host, enc)
-}
-
-/// 记录观察到的压缩能力并请求落盘。
-pub fn note_encoding(host: &str, enc: Encoding) -> bool {
-    if !record_encoding(host, enc) {
-        return false;
-    }
-    schedule_save();
-    true
-}
-
-/// 测试专用：只改内存不写盘。
-#[cfg(test)]
-pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
-    let mut g = settings();
-    record_in(&mut g.encoding_table, host, enc)
-}
-
-/// 测试专用：清空压缩能力表。
-#[cfg(test)]
-pub fn clear_encoding_table() {
-    settings().encoding_table = EncodingTable::default();
-}
-
-/// 测试专用：写入一条压缩能力。
-#[cfg(test)]
-pub fn set_encoding_for_test(host: &str, value: &str) {
-    let mut g = settings();
-    g.encoding_table
-        .insert(host.to_ascii_lowercase(), value.to_string());
+/// 启动钩子：配置校验通过后自愈系统代理残留。
+pub fn heal_on_start() -> Result<(), String> {
+    sysproxy::heal_stale_proxy()
 }
 
 #[cfg(test)]

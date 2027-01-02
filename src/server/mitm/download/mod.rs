@@ -48,7 +48,9 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
         return Err("已有下载任务进行中".to_string());
     }
     let running = RunningGuard;
-    let mut mirrors: Vec<(String, String, bool)> = crate::settings::worker_mirrors()
+    let save_dir = crate::settings::download_path()?;
+    let open_page = crate::settings::download_open_page()?;
+    let mut mirrors: Vec<(String, String, bool)> = crate::settings::worker_mirrors()?
         .into_iter()
         .filter(|m| m.on)
         .map(|m| {
@@ -67,12 +69,12 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
     crate::webui::reset_download_status();
     // 浏览器转交的下载按开关弹窗并切到下载页。
-    if handoff && crate::settings::download_open_page() {
+    if handoff && open_page {
         crate::desktop::show_download_page_via_proxy();
     }
     tokio::spawn(async move {
         let _running = running;
-        run(url, handoff, log, mirrors, cov).await;
+        run(url, handoff, log, mirrors, cov, save_dir).await;
     });
     Ok(())
 }
@@ -83,8 +85,8 @@ async fn run(
     log: LogFn,
     mirrors: Vec<(String, String, bool)>,
     cov: Shared,
+    save_dir: String,
 ) {
-    let save_dir = crate::settings::download_path();
     let sources: Vec<Arc<Source>> = mirrors
         .into_iter()
         .map(|(label, full, off_table)| Arc::new(Source::new(label, full, off_table)))

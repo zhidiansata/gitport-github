@@ -21,11 +21,14 @@ mod switchboard;
 use defuse::gh_defuse;
 use packet::Packet;
 
-pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
-    if authority.is_none() || !crate::settings::mitm() {
-        return false;
+pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> Result<bool, String> {
+    if authority.is_none() {
+        return Ok(false);
     }
-    crate::resolver::is_managed(host)
+    if !crate::settings::mitm()? {
+        return Ok(false);
+    }
+    Ok(crate::resolver::is_managed(host))
 }
 pub async fn handle_connect_mitm<S>(
     srv: &crate::server::ProxyServer,
@@ -114,7 +117,7 @@ pub(super) fn prepare_upstream<B>(
 > {
     let route = crate::resolver::route_info(host)
         .ok_or_else(|| format!("域名不在路由表({host})"))?;
-    let encoding = crate::settings::encoding_of(host);
+    let encoding = crate::runtime::encoding_of(host);
     let out = upstream::upstream_request(req, host, encoding)?;
     Ok((route, encoding, out))
 }

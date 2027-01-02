@@ -49,7 +49,6 @@ fn bad_ip_value_loads_verbatim() {
     // 语义坏值照常装载，不改动原文件。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     crate::resolver::install_test(Vec::new(), Vec::new());
     let raw = r#"{
   "ips": [
@@ -76,7 +75,6 @@ fn bad_ip_value_loads_verbatim() {
 fn old_format_routes_rejected_not_rebuilt() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     crate::resolver::install_test(Vec::new(), Vec::new());
     let old = r#"{
   "routes": [
@@ -95,7 +93,6 @@ fn old_format_routes_rejected_not_rebuilt() {
 fn former_direct_domains_now_pooled() {
     // 受管且有路由 IP 的域进入连接池。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::settings::save_worker_mirrors(Vec::new());
     crate::resolver::install_seed_routes();
     for host in [
         "objects-origin.githubusercontent.com",
@@ -114,7 +111,6 @@ fn healthy_start_reads_disk_only() {
     // 只使用磁盘路由表，不修改文件。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     let raw = r#"{
   "ips": [{"ip": "9.9.9.9", "hosts": ["*.githubusercontent.com"]}],
   "routes": {"content": []}
@@ -147,7 +143,6 @@ fn invalid_routes_rejected_and_leave_file_untouched() {
     // 文件缺失或损坏时直接报错拒绝，不装载也不写盘。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     crate::resolver::install_test(Vec::new(), Vec::new());
     let err = load(&dir, None).unwrap_err();
     assert!(err.contains("文件不存在"), "{err}");
@@ -356,7 +351,6 @@ fn grouped_routes_format_readable_and_content_classed() {
 fn cursor_park_is_memory_only_and_freezes_order() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
     serial_load_noop(dir.as_path());
     crate::robot::cursor::init(&dir).unwrap();
@@ -376,11 +370,11 @@ fn cursor_park_is_memory_only_and_freezes_order() {
         file_before,
         "游标驻留不写 routes.json"
     );
-    let cursor_file = dir.join(".cache").join("cursor.json");
+    let cursor_file = dir.join(".cache").join("runtime.json");
     let saved = std::fs::read_to_string(&cursor_file).unwrap();
     assert!(
         saved.contains(&format!("\"{key}\": \"{target}\"")),
-        "游标应独立落盘 .cache/cursor.json: {saved}"
+        "游标应落盘 .cache/runtime.json: {saved}"
     );
     assert_eq!(
         cursor_of(&key).as_deref(),
@@ -398,7 +392,6 @@ fn serial_load_noop(dir: &std::path::Path) {
 async fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
     load(&dir, None).unwrap();
     crate::robot::cursor::init(&dir).unwrap();
@@ -464,7 +457,6 @@ async fn cursor_cleared_on_failure_then_park_on_success() {
 fn content_host_success_never_parks_cursor() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     write_seed_routes(&dir);
     load(&dir, None).unwrap();
     crate::robot::cursor::init(&dir).unwrap();
@@ -493,7 +485,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     let port = ln.local_addr().unwrap().port();
     crate::robot::hands::set_dial_port(port);
     let dir = tmpdir();
-    crate::settings::save_worker_mirrors(Vec::new());
     std::fs::write(
         dir.join("routes.json"),
         r#"{
@@ -521,7 +512,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         Some("127.0.0.2"),
         "成功必须驻留新游标(下次从它起步)"
     );
-    let saved = std::fs::read_to_string(dir.join(".cache").join("cursor.json")).unwrap();
+    let saved = std::fs::read_to_string(dir.join(".cache").join("runtime.json")).unwrap();
     assert!(
         saved.contains("\"github.com\": \"127.0.0.2\""),
         "新游标应落盘: {saved}"
@@ -579,7 +570,7 @@ async fn content_domain_serial_dial_never_touches_cursor() {
         "内容域不记游标"
     );
     assert!(
-        !dir.join(".cache").join("cursor.json").exists(),
+        !dir.join(".cache").join("runtime.json").exists(),
         "内容域成功不写游标文件"
     );
     crate::robot::hands::set_dial_port(0);

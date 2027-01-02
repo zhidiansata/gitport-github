@@ -1,12 +1,16 @@
 //! 系统代理接管：PAC 写入、备份与还原。
+//! 接管状态直接从 settings.json 读写，不在内存保留副本；整段接管流程串行执行。
 use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
 };
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
-use super::{github_pac, schedule_save, settings};
+use std::sync::Mutex;
+use super::{read_state, write_state, StateBlock};
 
 const INTERNET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+static PROXY_OP: Mutex<()> = Mutex::new(());
 
 // 只修改 WinINET 的 AutoConfigURL。
 
@@ -133,15 +137,16 @@ fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
 
 /// 按开关接管或还原系统代理，只备份用户配置。
 pub fn ensure_system_proxy() -> Result<String, String> {
+    let _op = crate::base::lock(&PROXY_OP);
+    let state = read_state()?;
     let key = internet_settings_key()?;
     let cur = get_auto_config_url(&key);
     let pac = pac_url();
-    if github_pac() {
-        let before_state = settings().state.clone();
+    if state.github_pac {
+        let mut next = state.clone();
         // 用 last_pac 识别自身残留。
-        let last = before_state.last_pac.clone();
-        if should_backup_foreign(&cur, &pac, &last) {
-            settings().state.proxy_backup = cur.clone();
+        if should_backup_foreign(&cur, &pac, &state.last_pac) {
+            next.proxy_backup = cur.clone();
         }
         // 不因值相同提前返回。
         apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac))
@@ -151,15 +156,9 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         mirror_auto_config_url(Some(&pac));
         // 回读确认镜像值，未写入时在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
-        settings().state.last_pac = pac.clone();
+        next.last_pac = pac.clone();
         refresh_wininet();
-        let changed = {
-            let g = settings();
-            g.state != before_state
-        };
-        if changed {
-            schedule_save();
-        }
+        write_state(&next)?;
         let note = if mirrored {
             note
         } else {
@@ -167,29 +166,33 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         };
         return Ok(note);
     }
-    clear_if_ours(&key, &cur)?;
+    clear_if_ours(&key, &cur, &state)?;
     Ok("未开启分流, 已还原".to_string())
 }
 
 /// 只还原 last_pac 匹配的系统代理。
 pub fn remove_system_proxy() -> String {
+    let _op = crate::base::lock(&PROXY_OP);
     let key = match internet_settings_key() {
         Ok(k) => k,
         // 打不开注册表键必须报错。
         Err(e) => return format!("系统代理还原失败: {e}"),
     };
+    let state = match read_state() {
+        Ok(s) => s,
+        Err(e) => return format!("系统代理还原失败: {e}"),
+    };
     let cur = get_auto_config_url(&key);
-    match clear_if_ours(&key, &cur) {
+    match clear_if_ours(&key, &cur, &state) {
         Ok(()) => "已还原".to_string(),
         Err(e) => format!("系统代理还原失败(备份已保留): {e}"),
     }
 }
 
 /// 仅还原 last_pac 匹配的 PAC，失败保留备份。
-fn restore_or_clear(key: &RegKey) -> Result<(), String> {
-    let before = settings().state.clone();
-    let backup = before.proxy_backup.clone();
-    let last = before.last_pac.clone();
+fn restore_or_clear(key: &RegKey, state: &StateBlock) -> Result<(), String> {
+    let backup = state.proxy_backup.clone();
+    let last = state.last_pac.clone();
     let keep_manual = manual_proxy_active(key);
     // 还原除 last_pac 外的备份。
     if !backup.is_empty() && !pac_is_ours(&backup, &last) {
@@ -223,17 +226,11 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
             ));
         }
     }
-    let changed = {
-        let mut g = settings();
-        let st = &mut g.state;
-        st.proxy_backup = String::new();
-        st.last_pac = String::new();
-        *st != before
-    };
+    let mut next = state.clone();
+    next.proxy_backup = String::new();
+    next.last_pac = String::new();
     refresh_wininet();
-    if changed {
-        schedule_save();
-    }
+    write_state(&next)?;
     Ok(())
 }
 
@@ -247,42 +244,41 @@ fn manual_proxy_active(key: &RegKey) -> bool {
 }
 
 /// 仅还原上次写入的 PAC。
-fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
-    let last = settings().state.last_pac.clone();
+fn clear_if_ours(key: &RegKey, cur: &str, state: &StateBlock) -> Result<(), String> {
+    let last = state.last_pac.clone();
     // last_pac 非空时必须尝试还原。
     if !pac_is_ours(cur, &last) && !is_our_pac(&last) {
         return Ok(());
     }
-    restore_or_clear(key)
+    restore_or_clear(key, state)
 }
 
-pub(super) fn heal_stale_proxy() {
+pub(super) fn heal_stale_proxy() -> Result<(), String> {
+    let _op = crate::base::lock(&PROXY_OP);
+    let state = read_state()?;
     // 仅开关开启或有备份时才操作注册表。
-    let (touched, last) = {
-        let mut g = settings();
-        let st = &mut g.state;
-        (st.github_pac || !st.proxy_backup.trim().is_empty(), st.last_pac.clone())
-    };
+    let touched = state.github_pac || !state.proxy_backup.trim().is_empty();
     if !touched {
-        return;
+        return Ok(());
     }
     let Ok(key) = internet_settings_key() else {
-        return;
+        return Ok(());
     };
     let cur = get_auto_config_url(&key);
-    if cur.is_empty() || !pac_is_ours(&cur, &last) {
+    if cur.is_empty() || !pac_is_ours(&cur, &state.last_pac) {
         // 非本程序的 PAC 留给 ensure_system_proxy 处理。
-        return;
+        return Ok(());
     }
-    let _ = restore_or_clear(&key); // 自愈失败保留备份，下次还能重试
+    let _ = restore_or_clear(&key, &state); // 自愈失败保留备份，下次还能重试
+    Ok(())
 }
 
 /// 生成分流 PAC，拉黑统计信标。
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
-pub(crate) fn pac_script() -> String {
+pub(crate) fn pac_script() -> Result<String, String> {
     let proxy_hosts = crate::resolver::pac_lists();
-    let domains = if github_pac() {
+    let domains = if super::github_pac()? {
         proxy_hosts
     } else {
         Vec::new()
@@ -298,7 +294,7 @@ pub(crate) fn pac_script() -> String {
         .map(|d| format!("'{d}'"))
         .collect::<Vec<_>>()
         .join(",");
-    format!(
+    Ok(format!(
         "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
 function FindProxyForURL(url, host) {{\n\
   var h = (host + '').toLowerCase();\n\
@@ -319,7 +315,7 @@ function fpMatch(h) {{\n\
   }}\n\
   return false;\n\
 }}\n"
-    )
+    ))
 }
 
 #[cfg(test)]

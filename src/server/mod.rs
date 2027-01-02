@@ -162,10 +162,19 @@ impl ProxyServer {
         let (rd, wr) = client.into_split();
         let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
-        // 仅 443 走 MITM，其余走 TCP 隧道。
-        if port == 443 && mitm::mitm_scope(self.authority.as_ref(), &host) {
-            mitm::handle_connect_mitm(self, client, &host).await;
-            return;
+        // 仅 443 走 MITM，其余走 TCP 隧道；设置读失败直接拒绝连接并记日志。
+        if port == 443 {
+            match mitm::mitm_scope(self.authority.as_ref(), &host) {
+                Ok(true) => {
+                    mitm::handle_connect_mitm(self, client, &host).await;
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    (self.log)(&format!("[MITM] {host} 读取设置失败, 拒绝连接: {e}"));
+                    return;
+                }
+            }
         }
         let route = if port == 443 {
             crate::resolver::route_info(&host)

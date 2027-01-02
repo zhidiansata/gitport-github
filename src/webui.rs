@@ -181,7 +181,13 @@ async fn index() -> Response {
         "content-type",
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    (headers, render_index(settings::light_theme())).into_response()
+    let light = match settings::light_theme() {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("设置读取失败: {e}")).into_response();
+        }
+    };
+    (headers, render_index(light)).into_response()
 }
 
 /// 静态资源响应：no-cache 与 MIME。
@@ -201,14 +207,17 @@ async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
 }
 async fn proxy_pac() -> Response {
-    (
-        [
-            ("content-type", "application/x-ns-proxy-autoconfig"),
-            ("cache-control", "no-cache"),
-        ],
-        settings::sysproxy::pac_script(),
-    )
-        .into_response()
+    match settings::sysproxy::pac_script() {
+        Ok(script) => (
+            [
+                ("content-type", "application/x-ns-proxy-autoconfig"),
+                ("cache-control", "no-cache"),
+            ],
+            script,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("PAC 生成失败: {e}")).into_response(),
+    }
 }
 
 #[derive(Serialize)]
@@ -227,11 +236,15 @@ struct StatusResp {
 async fn api_status(State(st): State<Arc<App>>) -> Response {
     let domain_count = crate::resolver::route_count();
     let pool_total: usize = crate::resolver::ip_count();
+    let mitm = match settings::mitm() {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
     write_json(&StatusResp {
         version: st.version.to_string(),
         running: crate::server::running(),
         port: base::proxy_port(),
-        mitm: settings::mitm(),
+        mitm,
         domain_count,
         pool_total,
     })
@@ -305,9 +318,10 @@ async fn api_worker_mirrors(
     axum::Json(body): axum::Json<WorkerMirrorsBody>,
 ) -> Response {
     match settings::set_worker_mirrors(body.mirrors) {
-        Ok(()) => write_json(
-            &serde_json::json!({"ok": true, "workerMirrors": settings::worker_mirrors()}),
-        ),
+        Ok(()) => match settings::worker_mirrors() {
+            Ok(list) => write_json(&serde_json::json!({"ok": true, "workerMirrors": list})),
+            Err(e) => err_json(e),
+        },
         Err(e) => err_json(e),
     }
 }
@@ -320,7 +334,10 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
     if body.on && !st.ca_ready {
         return err_json("CA 未初始化");
     }
-    let prev = settings::mitm();
+    let prev = match settings::mitm() {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
     if let Err(e) = settings::set_mitm(body.on) {
         return err_json(e);
     }
@@ -359,16 +376,19 @@ struct SettingsResp {
 }
 
 async fn api_settings() -> Response {
-    write_json(&SettingsResp {
-        autostart: settings::autostart::autostart_enabled(),
-        close_to_tray: settings::close_to_tray(),
-        github_pac: settings::github_pac(),
-        download_path: settings::download_path(),
-        download_done_hide_window: settings::download_done_hide_window(),
-        download_open_page: settings::download_open_page(),
-        worker_mirrors: settings::worker_mirrors(),
-        light_theme: settings::light_theme(),
-    })
+    match settings::settings_view() {
+        Ok(v) => write_json(&SettingsResp {
+            autostart: settings::autostart::autostart_enabled(),
+            close_to_tray: v.close_to_tray,
+            github_pac: v.github_pac,
+            download_path: v.download_path,
+            download_done_hide_window: v.download_done_hide_window,
+            download_open_page: v.download_open_page,
+            worker_mirrors: v.worker_mirrors,
+            light_theme: v.light_theme,
+        }),
+        Err(e) => err_json(e),
+    }
 }
 
 /// 弹出系统目录选择框并立即保存结果。
@@ -534,7 +554,14 @@ pub(crate) fn report_download_status(body: serde_json::Value) {
     let hide = {
         let mut g = crate::base::lock(&DL_STATUS);
         let prev_finished = g.as_ref().is_some_and(|s| s.finished);
-        let hide = should_hide_window(&body, prev_finished, settings::download_done_hide_window());
+        let hide_setting = match settings::download_done_hide_window() {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logger::crash(&format!("[设置] 读取失败: {e}"));
+                false
+            }
+        };
+        let hide = should_hide_window(&body, prev_finished, hide_setting);
         *g = Some(DlStatus {
             snap: body,
             ts: crate::base::now_ms(),

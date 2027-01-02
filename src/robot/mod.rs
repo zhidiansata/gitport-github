@@ -1,13 +1,13 @@
 //! 通道搭建机器人：只管拨号动作、姿势与游标；只产出新连接，不碰通道池。
 
-pub mod cursor;
+pub use crate::runtime as cursor;
 pub mod hands;
 pub mod h2client;
 pub mod probe;
 
-pub use cursor::{clear_cursors, cursor_note};
+pub use crate::runtime::{clear_cursors, cursor_note};
 #[cfg(test)]
-pub(crate) use cursor::{cursor_entry_of, cursor_of, install_test as cursor_install_test};
+pub(crate) use crate::runtime::{cursor_entry_of, cursor_of, install_test as cursor_install_test};
 
 use crate::resolver::{self, Candidate, RouteInfo};
 use crate::robot::h2client::H2ConnHandle;

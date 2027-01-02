@@ -181,7 +181,7 @@ fn run_clone(mut child: Child, target: String) {
 pub fn start(url: &str) -> Result<(), String> {
     let url = url.trim();
     let repo = repo_name_from_url(url)?;
-    let save_dir = crate::settings::download_path();
+    let save_dir = crate::settings::download_path()?;
     let save_dir = save_dir.trim();
     if save_dir.is_empty() {
         return Err("请先填写保存目录".to_string());

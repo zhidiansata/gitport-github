@@ -148,8 +148,8 @@ fn prepare_upstream_builds_route_mark_and_encoding() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
-    crate::settings::clear_encoding_table();
-    crate::settings::set_encoding_for_test("github.com", "gzip");
+    crate::runtime::clear_encoding_table();
+    crate::runtime::set_encoding_for_test("github.com", "gzip");
 
     let req = hyper::Request::builder()
         .method("GET")
@@ -183,7 +183,7 @@ fn prepare_upstream_builds_route_mark_and_encoding() {
 
     // 表外域名入口就拒绝，不构造上游请求。
     assert!(prepare_upstream(&req2, "not-managed.example").is_err());
-    crate::settings::clear_encoding_table();
+    crate::runtime::clear_encoding_table();
 }
 
 /// 出口不改写 cache-control，上游策略原样透传。
