@@ -257,6 +257,41 @@ fn invalid_rows_are_rejected() {
     assert!(!bad("*.x.com"), "子域键必须接受");
 }
 
+/// 测速目标只给纯 IP：跳过 ECH、全内容域与空 IP，去重且不丢正常节点。
+#[test]
+fn probe_targets_are_pure_ips_with_skip_rules() {
+    let _g = crate::server::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let node = |raw: &str| {
+        crate::resolver::build_node(serde_json::from_str::<IpSpec>(raw).unwrap())
+    };
+    install(
+        vec![
+            node(r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#),
+            node(r#"{"ip":"2.2.2.2","hosts":["github.com"],"ech":"ech.example"}"#),
+            node(r#"{"ip":"3.3.3.3","hosts":["raw.githubusercontent.com"]}"#),
+            node(r#"{"ip":"4.4.4.4","hosts":["github.com","raw.githubusercontent.com"]}"#),
+            node(r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#),
+            node(r#"{"ip":"","hosts":["github.com"]}"#),
+        ],
+        vec!["raw.githubusercontent.com".to_string()],
+    );
+    let targets: Vec<String> = probe_targets();
+    assert_eq!(targets, vec!["1.1.1.1", "4.4.4.4"], "目标应只剩纯 IP 字符串");
+    // 批量写结果：成功写毫秒，失败清零，表外 IP 忽略。
+    apply_probe_results(&[
+        ("1.1.1.1".to_string(), Some(120)),
+        ("4.4.4.4".to_string(), None),
+        ("9.9.9.9".to_string(), Some(50)),
+    ]);
+    let raw = dial_targets_raw("github.com").unwrap();
+    let lat = |ip: &str| raw.iter().find(|n| n.ip == ip).unwrap().latency;
+    assert_eq!(lat("1.1.1.1"), 120);
+    assert_eq!(lat("4.4.4.4"), 0, "失败清零");
+    install(vec![], Vec::new()); // 清场
+}
+
 /// 测速直写延迟，表外 IP 忽略。
 #[test]
 fn latency_note_and_sink_semantics() {
@@ -270,7 +305,8 @@ fn latency_note_and_sink_semantics() {
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     let lat = |ip: &str| {
-        probe_targets()
+        dial_targets_raw("github.com")
+            .unwrap()
             .iter()
             .find(|t| t.ip == ip)
             .map(|t| t.latency)

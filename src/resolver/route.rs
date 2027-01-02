@@ -464,13 +464,51 @@ pub fn report_bad(ip: &str) {
     set_latency(ip, 0);
 }
 
-/// 返回测速目标列表（含 ECH 名供测速跳过判断）。
-pub fn probe_targets() -> Vec<NodeIp> {
+/// 批量写入测速结果：Some(ms) 写实测延迟；None 清零沉底（落盘不写 latency 键）。
+pub fn apply_probe_results(results: &[(String, Option<u64>)]) {
+    let topo = match lock(&TABLE).as_ref() {
+        Some(t) => t.clone(),
+        None => return,
+    };
+    for (ip, ms) in results {
+        if let Some(i) = topo.nodes.iter().position(|n| n.ip == *ip) {
+            topo.nodes[i]
+                .latency
+                .store(ms.unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+}
+
+/// 测速目标：纯 IP 列表，跳过 ECH 节点与声明 host 全属内容域的节点，去重。
+pub fn probe_targets() -> Vec<String> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
         None => return Vec::new(),
     };
-    collect_nodes(topo.nodes.iter())
+    let content_keys: std::collections::HashSet<String> = topo
+        .rows
+        .iter()
+        .filter(|r| r.content)
+        .map(|r| r.key.clone())
+        .collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for n in &topo.nodes {
+        if n.ip.is_empty() || n.ech.is_some() {
+            continue;
+        }
+        let all_content = !n.hosts.is_empty()
+            && n.hosts
+                .iter()
+                .all(|raw| content_keys.contains(&split_rule(raw).0));
+        if all_content {
+            continue;
+        }
+        if seen.insert(n.ip.as_str()) {
+            out.push(n.ip.clone());
+        }
+    }
+    out
 }
 
 /// 判断域名是否受管。

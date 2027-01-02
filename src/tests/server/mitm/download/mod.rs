@@ -150,7 +150,7 @@ fn file_name_of_variants() {
     assert_eq!(file_name_of("no-slash"), "no-slash");
 }
 
-use super::template::{fill_template, UNRESERVED_SET};
+use super::{fill_template, UNRESERVED_SET};
 use percent_encoding::utf8_percent_encode;
 
 const ORIG: &str = "https://github.com/owner/repo/releases/download/v1/f.zip";

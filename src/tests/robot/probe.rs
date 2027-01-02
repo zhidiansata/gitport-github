@@ -68,6 +68,62 @@ fn save_results_persists_latency_and_clears_cursor_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// 失败只返回不通结果，清零旧延迟，保存时不写 latency 键。
+#[tokio::test]
+async fn probe_failure_clears_latency_and_omits_saved_key() {
+    let _g = crate::server::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("gitport_probe_fail_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("routes.json"),
+        r#"{
+  "ips": [{"ip": "127.0.0.1", "hosts": ["github.com"], "latency": 77}],
+  "routes": {"content": []}
+}"#,
+    )
+    .unwrap();
+    crate::resolver::load(&dir, None).unwrap();
+    crate::runtime::init(&dir).unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        p
+    };
+    crate::robot::hands::set_dial_port(port);
+    let targets = crate::resolver::probe_targets();
+    assert_eq!(targets, vec!["127.0.0.1"]);
+    let log: LogFn = Arc::new(|_| {});
+    let results = probe_serial_ips(&targets, &log).await;
+    assert_eq!(
+        results,
+        vec![ProbeResult {
+            ip: "127.0.0.1".to_string(),
+            latency_ms: None,
+        }]
+    );
+    let batch: Vec<(String, Option<u64>)> = results
+        .iter()
+        .map(|r| (r.ip.clone(), r.latency_ms))
+        .collect();
+    crate::resolver::apply_probe_results(&batch);
+    save_results();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("routes.json")).unwrap()).unwrap();
+    let hit = saved["ips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["ip"] == "127.0.0.1")
+        .unwrap();
+    assert!(hit.get("latency").is_none(), "失败后不写 latency 键: {hit}");
+    crate::robot::hands::set_dial_port(0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // 测速权获取、释放与守卫复位。
 #[test]
 fn probe_begin_guard_roundtrip() {

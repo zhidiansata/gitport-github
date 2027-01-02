@@ -1,18 +1,42 @@
 //! 内置下载器：探路选优，测速认准后按磁盘缺口分片交付，失败由次优镜像顶上。
 mod channel;
 mod coverage;
-mod template;
 mod worker;
 
 use channel::{StreamCtrl, spawn_stream};
 use coverage::{Coverage, Span};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use template::fill_template;
 use worker::{Branch, ProbeMsg, Source, host_of, probe_task, source_order};
 use crate::base::{lock, LogFn};
+
+const UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// 替换模板占位符生成镜像 URL。
+fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
+    let after_scheme = orig_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(orig_url);
+    let mut out = tpl
+        .replace("{mirror}", mirror)
+        .replace("{url}", orig_url)
+        .replace("{url_noscheme}", after_scheme);
+    if out.contains("{url_enc}") {
+        out = out.replace(
+            "{url_enc}",
+            &utf8_percent_encode(orig_url, UNRESERVED_SET).to_string(),
+        );
+    }
+    out
+}
 
 const SLICE_COUNT: u64 = 32;
 // 探路阶段共用时间预算。

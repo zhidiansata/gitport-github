@@ -1,5 +1,5 @@
 //! TLS 握手底座：Chrome 指纹上下文、限时握手与连接 IO 装箱。
-//! 拨号腿（robot::hands）与 DoH（resolver::doh）共用；不引用机器人模块。
+//! 拨号腿（robot::hands）与 DoH（resolver::dns）共用；不引用机器人模块。
 
 use boring::ssl::{
     NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslSessionCacheMode, SslVerifyMode,

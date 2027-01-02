@@ -196,5 +196,5 @@ fn ech_from_record(data: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/resolver/doh.rs"]
+#[path = "../tests/resolver/dns.rs"]
 mod resolve_ech_tests;
