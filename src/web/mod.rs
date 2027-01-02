@@ -8,9 +8,12 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const INDEX_HTML: &str = include_str!("web/index.html");
-const STYLE_CSS: &str = include_str!("web/style.css");
-const APP_JS: &str = include_str!("web/app.js");
+pub(crate) mod gitclone;
+pub(crate) mod desktop;
+
+const INDEX_HTML: &str = include_str!("index.html");
+const STYLE_CSS: &str = include_str!("style.css");
+const APP_JS: &str = include_str!("app.js");
 
 #[derive(Clone)]
 pub struct App {
@@ -327,7 +330,7 @@ async fn api_worker_mirrors(
 }
 
 #[cfg(test)]
-#[path = "tests/webui.rs"]
+#[path = "../tests/webui.rs"]
 mod tests;
 
 async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBody>) -> Response {
@@ -342,7 +345,7 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
         return err_json(e);
     }
     if body.on {
-        if let Err(e) = crate::certgen::install_ca(&st.dir) {
+        if let Err(e) = crate::server::cert::install_ca(&st.dir) {
             // 证书安装失败时恢复开关。
             let _ = settings::set_mitm(prev);
             return err_json(e);
@@ -457,10 +460,10 @@ fn pick_folder_blocking() -> Option<String> {
 
 async fn api_show() -> Response {
     // 界面已死的旧实例返回 ok:false 并退出。
-    if crate::desktop::ui_dead() {
-        crate::desktop::quit_via_proxy();
+    if crate::web::desktop::ui_dead() {
+        crate::web::desktop::quit_via_proxy();
         err_json("界面不可用, 旧实例退出中")
-    } else if crate::desktop::show_via_proxy() {
+    } else if crate::web::desktop::show_via_proxy() {
         ok_json()
     } else {
         err_json("无窗口(headless 或事件循环未就绪)")
@@ -497,7 +500,7 @@ async fn api_light_theme(axum::Json(body): axum::Json<OnBody>) -> Response {
     if let Err(e) = settings::set_light_theme(body.on) {
         return err_json(e);
     }
-    crate::desktop::set_theme_via_proxy(body.on);
+    crate::web::desktop::set_theme_via_proxy(body.on);
     ok_json()
 }
 
@@ -531,18 +534,18 @@ async fn api_download_start(
 
 /// 下载页“克隆仓库”：带临时代理参数调 git clone。
 async fn api_clone_start(axum::Json(body): axum::Json<UrlBody>) -> Response {
-    match crate::gitclone::start(body.url.trim()) {
+    match crate::web::gitclone::start(body.url.trim()) {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }
 }
 
 async fn api_clone_status() -> Response {
-    write_json(&crate::gitclone::status())
+    write_json(&crate::web::gitclone::status())
 }
 
 async fn api_clone_cancel() -> Response {
-    match crate::gitclone::cancel() {
+    match crate::web::gitclone::cancel() {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }
@@ -570,7 +573,7 @@ pub(crate) fn report_download_status(body: serde_json::Value) {
         hide
     };
     if hide {
-        crate::desktop::hide_via_proxy();
+        crate::web::desktop::hide_via_proxy();
     }
 }
 

@@ -2,19 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod base;
-mod certgen;
-mod desktop;
-mod encoding;
-mod gitclone;
 mod logger;
-mod pool;
 mod resolver;
 mod robot;
 pub mod runtime;
 mod server;
 mod settings;
 mod tls;
-mod webui;
+mod web;
 mod winsec;
 
 use std::sync::Arc;
@@ -32,7 +27,7 @@ fn main() {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     if crashed.is_err() {
         let _ = settings::sysproxy::remove_system_proxy();
-        crate::gitclone::kill_on_exit();
+        crate::web::gitclone::kill_on_exit();
     }
 }
 
@@ -43,7 +38,7 @@ fn fail_startup(headless: bool, file: &str, err: &str) -> ! {
     if headless {
         eprintln!("GitPort GitHub 启动失败: {msg}");
     } else {
-        desktop::notify_startup_error(&msg);
+        web::desktop::notify_startup_error(&msg);
     }
     std::process::exit(1);
 }
@@ -62,19 +57,19 @@ fn run() {
     if let Some(p) = arg_value(&args, "-webui") {
         base::set_webui_port(p);
     }
-    if desktop::already_running() {
-        if desktop::signal_show(base::webui_port()) {
+    if web::desktop::already_running() {
+        if web::desktop::signal_show(base::webui_port()) {
             return;
         }
         // ok:false 表示旧实例界面已死，等锁释放后接管。
         for _ in 0..20 {
-            if !desktop::already_running() {
+            if !web::desktop::already_running() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        if desktop::already_running() {
-            desktop::notify_already_running();
+        if web::desktop::already_running() {
+            web::desktop::notify_already_running();
             return;
         }
     }
@@ -105,7 +100,7 @@ fn run() {
         fail_startup(headless, "settings.json", &e);
     }
     let t_routes = t0.elapsed();
-    let ca = match certgen::load_or_generate(&exe_dir) {
+    let ca = match server::cert::load_or_generate(&exe_dir) {
         Ok(c) => Some(c),
         Err(e) => {
             log_fn(&format!("CA 初始化失败, MITM 不可用: {e}"));
@@ -153,7 +148,7 @@ fn run() {
         Err(e) => log_fn(&format!("[启动] 开机自启: 读不到 —— {e}")),
     }
 
-    let app = Arc::new(webui::App {
+    let app = Arc::new(web::App {
         logs: logs.clone(),
         ca_ready: ca.is_some(),
         dir: exe_dir.to_string_lossy().to_string(),
@@ -166,7 +161,7 @@ fn run() {
         std::thread::Builder::new()
             .name("webui".to_string())
             .spawn(move || {
-                if let Err(e) = rt.block_on(webui::serve(app)) {
+                if let Err(e) = rt.block_on(web::serve(app)) {
                     logs.log(&format!("管理界面未启动: {e}"));
                 }
             })
@@ -182,13 +177,13 @@ fn run() {
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // 系统代理还原失败必须留痕。
         let _ = settings::sysproxy::remove_system_proxy();
-        crate::gitclone::kill_on_exit();
+        crate::web::gitclone::kill_on_exit();
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);
         });
     });
-    desktop::run(desktop::DesktopArgs {
+    web::desktop::run(web::desktop::DesktopArgs {
         url: web_url.to_string(),
         log: log_fn,
         open_window: !tray_mode,

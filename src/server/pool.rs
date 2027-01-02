@@ -184,13 +184,13 @@ pub(crate) async fn get_or_build(
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-#[path = "tests/server/upstream_conn_slot_tests.rs"]
+#[path = "../tests/server/upstream_conn_slot_tests.rs"]
 mod conn_slot_tests;
 
 #[cfg(test)]
-#[path = "tests/pool/dial_tests.rs"]
+#[path = "../tests/pool/dial_tests.rs"]
 mod dial_tests;
 
 #[cfg(test)]
-#[path = "tests/pool/mod.rs"]
+#[path = "../tests/pool/mod.rs"]
 mod tests;

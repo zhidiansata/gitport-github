@@ -1,10 +1,13 @@
 //! 代理服务：CONNECT 隧道与明文 HTTP 转发。
 
 
+pub mod cert;
+pub mod encoding;
 pub mod mitm;
+pub mod pool;
 pub mod upstream;
 
-use crate::certgen::Authority;
+use crate::server::cert::Authority;
 use crate::base::{self, HEAD_TIMEOUT_SECS};
 use crate::robot::hands::Dialed;
 use crate::base::LogFn;

@@ -131,7 +131,7 @@ pub(super) async fn get_direct(
     let replay = &packet.replay;
     let budget = request_budget(packet.route.content);
     let (mut up, mut fresh) =
-        crate::pool::get_or_build(host, &packet.route, log).await?;
+        crate::server::pool::get_or_build(host, &packet.route, log).await?;
     let mut retried = false;
     let mut fresh_retried = false;
     loop {
@@ -147,7 +147,7 @@ pub(super) async fn get_direct(
                 let ip = up.ip.clone();
                 // 421 时拆通道、清游标并沉底该 IP。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    crate::pool::drop_h2_id(id);
+                    crate::server::pool::drop_h2_id(id);
                     crate::robot::mark_ip_bad(&packet.route, &ip);
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
@@ -155,7 +155,7 @@ pub(super) async fn get_direct(
                     }
                     retried = true;
                     (up, fresh) =
-                        crate::pool::get_or_build(host, &packet.route, log).await?;
+                        crate::server::pool::get_or_build(host, &packet.route, log).await?;
                     continue;
                 }
                 // 首次得知压缩能力时记表，已有结论不覆盖，失败响应不观察。
@@ -164,7 +164,7 @@ pub(super) async fn get_direct(
                         .headers()
                         .get("accept-encoding")
                         .and_then(|v| v.to_str().ok());
-                    crate::encoding::observe(host, sent, resp.headers(), log);
+                    crate::server::encoding::observe(host, sent, resp.headers(), log);
                 }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功则把该 IP 记为串发游标（内容域不记）。
@@ -173,7 +173,7 @@ pub(super) async fn get_direct(
             }
             Err(e) => {
                 // 通道失败统一摘通道、清游标并沉底延迟。
-                crate::pool::drop_h2_id(up.id);
+                crate::server::pool::drop_h2_id(up.id);
                 crate::robot::mark_ip_bad(&packet.route, &up.ip);
                 if fresh {
                     (log)(&format!(
@@ -200,7 +200,7 @@ pub(super) async fn get_direct(
                 } else {
                     retried = true;
                 }
-                (up, fresh) = crate::pool::get_or_build(host, &packet.route, log).await?;
+                (up, fresh) = crate::server::pool::get_or_build(host, &packet.route, log).await?;
             }
         }
     }

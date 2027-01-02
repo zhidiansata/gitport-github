@@ -67,10 +67,10 @@ pub fn start(url: String, handoff: bool, log: LogFn) -> Result<(), String> {
     mirrors.push(("直连".to_string(), url.clone(), false));
     let tmp = crate::settings::exe_dir().join(".cache").join("tmp").join("download.part");
     let cov = Arc::new(Mutex::new(Coverage::new(tmp)));
-    crate::webui::reset_download_status();
+    crate::web::reset_download_status();
     // 浏览器转交的下载按开关弹窗并切到下载页。
     if handoff && open_page {
-        crate::desktop::show_download_page_via_proxy();
+        crate::web::desktop::show_download_page_via_proxy();
     }
     tokio::spawn(async move {
         let _running = running;
@@ -565,7 +565,7 @@ fn gaps_even_spans(gaps: Vec<Span>, x: u64) -> Vec<Span> {
 
 fn publish(cov: &Shared, stage: &str, speed: u64, finished: bool, error: Option<&str>, handoff: bool) {
     let g = lock(cov);
-    crate::webui::report_download_status(serde_json::json!({
+    crate::web::report_download_status(serde_json::json!({
         "done": g.done(),
         "total": g.total(),
         "speed": speed,

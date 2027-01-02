@@ -4,7 +4,7 @@ use std::sync::Arc;
 // 空路由表立即返回并复位防重入标志。
 #[tokio::test]
 async fn probe_resets_running_flag_when_table_empty() {
-    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     crate::resolver::install(vec![], Vec::new());
     assert!(crate::resolver::probe_targets().is_empty(), "空表时无测速目标");
     let log: LogFn = Arc::new(|_| {});
@@ -20,7 +20,7 @@ async fn probe_resets_running_flag_when_table_empty() {
 // 测速收尾：延迟写回 routes.json，独立游标文件清空。
 #[test]
 fn save_results_persists_latency_and_clears_cursor_file() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("gitport_probe_save_{}", std::process::id()));
@@ -71,7 +71,7 @@ fn save_results_persists_latency_and_clears_cursor_file() {
 // 测速权获取、释放与守卫复位。
 #[test]
 fn probe_begin_guard_roundtrip() {
-    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     assert!(probe_begin(), "首次应获得执行权");
     assert!(!probe_begin(), "进行中再取应失败（防重入）");
     drop(crate::robot::probe::ProbeGuard);

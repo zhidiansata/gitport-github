@@ -1,6 +1,6 @@
 use super::*;
 use crate::base::LogFn;
-use crate::encoding::{accepts_token, infer_encoding};
+use crate::server::encoding::{accepts_token, infer_encoding};
 use crate::robot::h2client::{full_body, h2_spawn_pump, strip_credentials};
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -137,7 +137,7 @@ fn forced_encoding_prefers_full_negotiation() {
         .header("accept-encoding", "gzip, deflate, br, zstd")
         .body(())
         .unwrap();
-    let out = upstream_request(&req, "github.com", crate::encoding::Encoding::Any).unwrap();
+    let out = upstream_request(&req, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.headers().get("accept-encoding").unwrap(),
         "br, zstd, gzip, deflate",
@@ -149,7 +149,7 @@ fn forced_encoding_prefers_full_negotiation() {
         .header("accept-encoding", "gzip, deflate")
         .body(())
         .unwrap();
-    let out_gz = upstream_request(&req_gz, "github.com", crate::encoding::Encoding::Any).unwrap();
+    let out_gz = upstream_request(&req_gz, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out_gz.headers().get("accept-encoding").unwrap(),
         "gzip, deflate",
@@ -160,7 +160,7 @@ fn forced_encoding_prefers_full_negotiation() {
         .uri("https://github.com/a")
         .body(())
         .unwrap();
-    let out2 = upstream_request(&req2, "github.com", crate::encoding::Encoding::Any).unwrap();
+    let out2 = upstream_request(&req2, "github.com", crate::server::encoding::Encoding::Any).unwrap();
     assert!(
         out2.headers().get("accept-encoding").is_none(),
         "未声明的客户端应回身份编码"
@@ -173,7 +173,7 @@ fn forced_encoding_prefers_full_negotiation() {
     let out3 = upstream_request(
         &req3,
         "raw.githubusercontent.com",
-        crate::encoding::Encoding::Any,
+        crate::server::encoding::Encoding::Any,
     )
     .unwrap();
     assert!(
@@ -199,7 +199,7 @@ fn credentials_stripped_only_on_pure_cdn_hosts() {
 /// 仅发过 br 且返回已知编码时更新结论。
 #[test]
 fn infer_encoding_only_when_br_offered() {
-    use crate::encoding::Encoding;
+    use crate::server::encoding::Encoding;
     // 发送全档时四种编码都记录。
     assert_eq!(
         infer_encoding(Some("br, zstd, gzip, deflate"), Some("br")),
@@ -238,7 +238,7 @@ fn infer_encoding_only_when_br_offered() {
 /// 按压缩标记生成 accept-encoding。
 #[test]
 fn upstream_request_uses_encoding_mark() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::runtime::clear_encoding_table();
@@ -248,16 +248,16 @@ fn upstream_request_uses_encoding_mark() {
         .body(())
         .unwrap();
     // 未知且客户端全收时发送四档。
-    let out = upstream_request(&req, "githubassets.example", crate::encoding::Encoding::Any).unwrap();
+    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.headers().get("accept-encoding").unwrap(),
         "br, zstd, gzip, deflate"
     );
     // 标记 gzip 时单发 gzip。
-    let out = upstream_request(&req, "githubassets.example", crate::encoding::Encoding::Gzip).unwrap();
+    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Gzip).unwrap();
     assert_eq!(out.headers().get("accept-encoding").unwrap(), "gzip");
     // 标记 zstd 时单发 zstd。
-    let out = upstream_request(&req, "githubassets.example", crate::encoding::Encoding::Zstd).unwrap();
+    let out = upstream_request(&req, "githubassets.example", crate::server::encoding::Encoding::Zstd).unwrap();
     assert_eq!(out.headers().get("accept-encoding").unwrap(), "zstd");
     // 无交集时不写 accept-encoding。
     let req_gz = hyper::Request::builder()
@@ -265,7 +265,7 @@ fn upstream_request_uses_encoding_mark() {
         .header("accept-encoding", "gzip")
         .body(())
         .unwrap();
-    let out = upstream_request(&req_gz, "githubassets.example", crate::encoding::Encoding::Br).unwrap();
+    let out = upstream_request(&req_gz, "githubassets.example", crate::server::encoding::Encoding::Br).unwrap();
     assert!(out.headers().get("accept-encoding").is_none());
     crate::runtime::clear_encoding_table();
 }

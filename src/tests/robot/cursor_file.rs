@@ -13,7 +13,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn runtime_file(dir: &Path) -> PathBuf {

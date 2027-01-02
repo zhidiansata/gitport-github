@@ -1,7 +1,7 @@
-﻿//! 上游请求改写：发往上游的头契约、分片范围解析与共享常量。
+//! 上游请求改写：发往上游的头契约、分片范围解析与共享常量。
 //! h2 客户端原语与体类型归 robot::h2client。
 
-use crate::encoding::accepts_token;
+use crate::server::encoding::accepts_token;
 use crate::robot::h2client::{empty_body, BoxBody};
 use http::Uri;
 
@@ -64,7 +64,7 @@ pub(crate) fn parse_content_range(s: &str) -> Option<(u64, u64, Option<u64>)> {
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
-    mark: crate::encoding::Encoding,
+    mark: crate::server::encoding::Encoding,
 ) -> Result<hyper::Request<BoxBody>, String> {
     let method = req.method().clone();
     let path = req

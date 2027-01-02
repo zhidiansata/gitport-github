@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 /// 构造并装载注入节点与 content 名单。
 fn install_nodes(jsons: &[&str]) {
@@ -33,7 +33,7 @@ fn route_table_rows_all_valid() {
 /// 通配 content 行须在节点 hosts 中有声明。
 #[test]
 fn content_wildcard_must_have_node_declaration() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 节点声明裸键与通配，均可拨出 IP。
@@ -50,7 +50,7 @@ fn content_wildcard_must_have_node_declaration() {
 /// 括号排除把专属子域让给精确行。
 #[test]
 fn wildcard_exclusion_lets_detail_win() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -78,7 +78,7 @@ fn wildcard_exclusion_lets_detail_win() {
 /// 裸键只认自身，`*.` 只认子域。
 #[test]
 fn star_row_wins_subdomains_on_tie() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -99,7 +99,7 @@ fn star_row_wins_subdomains_on_tie() {
 /// 裸键只认自身，`*.` 认任意级子域。
 #[test]
 fn key_covers_self_and_subdomains() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -121,7 +121,7 @@ fn key_covers_self_and_subdomains() {
 /// 明细行优先于父域通配。
 #[test]
 fn detail_key_beats_parent_wildcard() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -141,7 +141,7 @@ fn detail_key_beats_parent_wildcard() {
 /// 括号排除的子域不落入父域通配。
 #[test]
 fn wildcard_exclusion_keeps_detail_rows_session() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -165,7 +165,7 @@ fn wildcard_exclusion_keeps_detail_rows_session() {
 /// 域名与 key 大小写不敏感。
 #[test]
 fn host_and_key_case_insensitive() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -176,7 +176,7 @@ fn host_and_key_case_insensitive() {
 /// 分类由路由表显式声明。
 #[test]
 fn classification_is_hardcoded() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -189,7 +189,7 @@ fn classification_is_hardcoded() {
 /// 全部路由域名进入 PAC 代理名单。
 #[test]
 fn pac_lists_proxy_only() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -204,7 +204,7 @@ fn pac_lists_proxy_only() {
 /// 仅串发域记录游标。
 #[test]
 fn cursor_keys_follow_routes() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -226,7 +226,7 @@ fn cursor_keys_follow_routes() {
 
 #[test]
 fn serial_install_keeps_only_non_empty_known_cursors() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -260,7 +260,7 @@ fn invalid_rows_are_rejected() {
 /// 测速直写延迟，表外 IP 忽略。
 #[test]
 fn latency_note_and_sink_semantics() {
-    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     install(vec![crate::resolver::build_node(
         serde_json::from_str::<IpSpec>(
             r#"{"ip":"9.9.9.9","hosts":["github.com"]}"#,
@@ -294,7 +294,7 @@ fn build_node_keeps_non_single_ip_verbatim() {
 /// dial_targets 按路由键汇总候选 IP。
 #[test]
 fn dial_targets_dedup() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -311,7 +311,7 @@ fn dial_targets_dedup() {
 /// 表外域名返回 None。
 #[test]
 fn dial_targets_none_for_offtable_host() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
@@ -322,7 +322,7 @@ fn dial_targets_none_for_offtable_host() {
 /// 渲染族六域必须拨 k8s 边缘。
 #[test]
 fn render_family_dials_k8s_edge_not_fastly() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -380,7 +380,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
 /// ech 标志全链路保留并在回写时输出。
 #[test]
 fn ech_flag_flows_to_targets_and_survives_save() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -414,7 +414,7 @@ fn ech_flag_flows_to_targets_and_survives_save() {
 /// 候选按延迟升序排列，未测/清零垫底，同分保持原顺序；每项只带 IP 与 ECH 名。
 #[test]
 fn candidates_are_latency_sorted_with_ech_only() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
@@ -439,7 +439,7 @@ fn candidates_are_latency_sorted_with_ech_only() {
 /// 报坏把该 IP 延迟清零并沉到候选末尾，其余顺序不变。
 #[test]
 fn report_bad_sinks_ip_in_candidates() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[

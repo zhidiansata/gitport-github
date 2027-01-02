@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::base::lock;
-use crate::encoding::Encoding;
+use crate::server::encoding::Encoding;
 use crate::resolver::RouteInfo;
 
 /// 一条游标：IP 与可选的 ECH 铺域名。

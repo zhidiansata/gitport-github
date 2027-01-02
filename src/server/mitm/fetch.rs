@@ -2,7 +2,7 @@
 use super::packet::Packet;
 use crate::robot::h2client::{self, BoxBody};
 use crate::server::upstream;
-use crate::encoding::Encoding;
+use crate::server::encoding::Encoding;
 use crate::base::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
@@ -19,7 +19,7 @@ fn strand_count(remaining: u64) -> u64 {
 
 /// 带响应头超时预算的整包发送；prefix 拼在超时文案前。
 async fn send_head(
-    up: &crate::pool::H2Upstream,
+    up: &crate::server::pool::H2Upstream,
     req: &hyper::Request<BoxBody>,
     prefix: &str,
 ) -> Result<(http::response::Parts, BoxBody), String> {
@@ -68,7 +68,7 @@ pub(in crate::server::mitm) async fn deliver(
         .collect();
     let pulled = async {
         let (up, _fresh) =
-            crate::pool::get_or_build(host, &packet.route, log).await?;
+            crate::server::pool::get_or_build(host, &packet.route, log).await?;
         fetch_bytes(&up, host, packet.encoding, log, &url, referer.as_deref(), &conds).await
     }
     .await;
@@ -86,7 +86,7 @@ pub(in crate::server::mitm) async fn deliver(
 
 /// 整包 GET 拉取，头与体各 30s 停滞界限。
 pub(in crate::server::mitm) async fn pull_whole_plain(
-    up: crate::pool::H2Upstream,
+    up: crate::server::pool::H2Upstream,
     url: &str,
     host: &str,
     encoding: Encoding,
@@ -106,7 +106,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
         .body(h2client::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))?;
     let (parts, body) = send_head(&up, &req, "").await?;
-    crate::encoding::observe(host, accept.as_deref(), &parts.headers, log);
+    crate::server::encoding::observe(host, accept.as_deref(), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -121,7 +121,7 @@ fn background_accept(encoding: Encoding) -> Option<String> {
 
 /// 整单拉取：初片探大小，再按需开段合并。
 pub(in crate::server::mitm) async fn fetch_bytes(
-    up: &crate::pool::H2Upstream,
+    up: &crate::server::pool::H2Upstream,
     host: &str,
     encoding: Encoding,
     log: &LogFn,
@@ -140,7 +140,7 @@ pub(in crate::server::mitm) async fn fetch_bytes(
         conds,
     )?;
     let (parts, body) = send_head(up, &req2, "").await?;
-    crate::encoding::observe(
+    crate::server::encoding::observe(
         host,
         accept.as_deref(),
         &parts.headers,
@@ -293,7 +293,7 @@ fn range_request(
 
 /// 单段拉取一次，失败即放弃整批。
 async fn pull_range(
-    up: &crate::pool::H2Upstream,
+    up: &crate::server::pool::H2Upstream,
     url: &str,
     a: u64,
     b: u64,

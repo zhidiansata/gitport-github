@@ -208,7 +208,7 @@ fn build_node_keeps_bad_values_verbatim() {
 /// 坏值照常装载且不写盘；缺文件或类型错误拒绝装载。
 #[test]
 fn serial_load_loads_bad_values_and_rejects_bad_shape() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("gitport_strict_routes_{}", std::process::id()));
@@ -270,7 +270,7 @@ fn serial_load_loads_bad_values_and_rejects_bad_shape() {
 /// 合法文件原样装载且不写盘。
 #[test]
 fn serial_load_valid_file_leaves_disk_untouched() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("gitport_strict_routes_ok_{}", std::process::id()));
@@ -297,7 +297,7 @@ fn serial_load_valid_file_leaves_disk_untouched() {
 /// 任一区块类型错整份拒绝。
 #[test]
 fn serial_load_bad_shape_rejects_whole_file() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("gitport_sections_{}", std::process::id()));

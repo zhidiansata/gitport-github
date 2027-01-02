@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn ca_generate_and_leaf_ctx() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -22,7 +22,7 @@ fn ca_generate_and_leaf_ctx() {
 /// 叶子缓存超限时淘汰最旧项。
 #[test]
 fn leaf_cache_evicts_oldest_at_cap() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -69,7 +69,7 @@ fn tls_acceptor_ok() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_handshake_roundtrip() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -145,7 +145,7 @@ async fn mitm_rejects_unmanaged_sni() {
 /// 并发首握手应共享同一上下文。
 #[test]
 fn leaf_ctx_concurrent_returns_same_context() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();

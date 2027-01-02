@@ -1,5 +1,5 @@
 use super::*;
-use crate::pool::{
+use crate::server::pool::{
     cached_for_host, conn_pool, drop_h2_id, store_h2, H2Upstream, NEXT_ID,
 };
 use crate::robot::h2client::{empty_body, h2_send};
@@ -53,7 +53,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn one_channel_one_slot_by_id() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.9.1";
@@ -110,7 +110,7 @@ async fn inflight_count_follows_response_body_lifecycle() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn shared_conn_keeps_target_authority_across_hosts() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.6.1";
@@ -149,7 +149,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 async fn conn_end_removes_itself_from_pool() {
     use std::time::Duration;
 
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
 
@@ -205,7 +205,7 @@ async fn conn_end_removes_itself_from_pool() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn get_or_build_rides_pool_channel_without_dialing() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -220,7 +220,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     store_h2(up);
     let log: LogFn = Arc::new(|_| {});
     let route = crate::resolver::route_info("github.com").expect("种子表必有 github.com 行");
-    let (got, fresh) = crate::pool::get_or_build("github.com", &route, &log)
+    let (got, fresh) = crate::server::pool::get_or_build("github.com", &route, &log)
         .await
         .expect("池里有通道应直接返回");
     assert_eq!(got.id, id, "应骑池里现成的那条");
@@ -232,7 +232,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn cached_for_host_matches_bracketed_host_rule() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 清场只留本次通道。
@@ -264,7 +264,7 @@ async fn cached_for_host_matches_bracketed_host_rule() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn drop_and_mark_clears_cursor_and_sinks_ip() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 清场复位游标与延迟。
@@ -286,7 +286,7 @@ async fn drop_and_mark_clears_cursor_and_sinks_ip() {
     crate::resolver::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // 复用失败同样作废游标。
-    crate::pool::drop_h2_id(up.id);
+    crate::server::pool::drop_h2_id(up.id);
     crate::robot::mark_ip_bad(&route, &up.ip);
     assert_eq!(
         crate::robot::cursor_of(&key),
@@ -308,7 +308,7 @@ async fn drop_and_mark_clears_cursor_and_sinks_ip() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn idle_sweep_retires_only_idle_connections() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 服务端持续在线的一对 h2 连接。
@@ -343,9 +343,9 @@ async fn idle_sweep_retires_only_idle_connections() {
     {
         let mut g = lock(conn_pool());
         let slot = g.get_mut(&id).expect("刚入池");
-        slot.last_used = crate::pool::now_secs() - 21;
+        slot.last_used = crate::server::pool::now_secs() - 21;
     }
-    crate::pool::sweep_idle();
+    crate::server::pool::sweep_idle();
     assert!(cached_for_host(idle_ip).is_none(), "闲置达标应被摘出池");
     assert!(lock(conn_pool()).get(&id).is_none(), "池里不该留这条");
 
@@ -364,9 +364,9 @@ async fn idle_sweep_retires_only_idle_connections() {
     {
         let mut g = lock(conn_pool());
         let slot = g.get_mut(&id).expect("刚入池");
-        slot.last_used = crate::pool::now_secs() - 21;
+        slot.last_used = crate::server::pool::now_secs() - 21;
     }
-    crate::pool::sweep_idle();
+    crate::server::pool::sweep_idle();
     assert!(cached_for_host(busy_ip).is_some(), "有在途流不得被回收");
     let _ = lock(conn_pool()).remove(&id);
 }

@@ -36,7 +36,7 @@ fn split_target_parses_and_defaults() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn plain_http_post_body_forwarded_intact() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // 路由表指向本机假上游。

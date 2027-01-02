@@ -73,7 +73,7 @@ use super::*;
 
 #[test]
 fn save_emits_full_schema_in_canonical_order() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = test_dir("schema");
@@ -119,7 +119,7 @@ fn save_emits_full_schema_in_canonical_order() {
 
 #[test]
 fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_test(Vec::new(), Vec::new());
@@ -137,7 +137,7 @@ fn settings_strict_parse_rejects_bad_block_and_defaults_missing_keys() {
 
 #[test]
 fn settings_invalid_section_rejects_whole_file() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_test(Vec::new(), Vec::new());
@@ -262,7 +262,7 @@ fn bom_is_rejected_strictly() {
 /// 设置不常驻内存：缺文件默认值，外部改盘立刻可见，修改立即落盘且只写两块。
 #[test]
 fn settings_read_fresh_from_disk_and_write_immediately() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = test_dir("fresh");
@@ -299,7 +299,7 @@ fn settings_read_fresh_from_disk_and_write_immediately() {
 /// 并发改不同字段不互相覆盖：写操作串行读改写。
 #[test]
 fn concurrent_updates_preserve_each_other() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = test_dir("concurrent");
@@ -318,7 +318,7 @@ fn concurrent_updates_preserve_each_other() {
 /// 坏设置文件直接报错，悄悄用默认值顶替是不允许的。
 #[test]
 fn bad_settings_file_returns_error() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let dir = test_dir("bad");
@@ -335,7 +335,7 @@ fn bad_settings_file_returns_error() {
 
 #[test]
 fn encoding_accept_intersects_client_ability() {
-    use crate::encoding::Encoding;
+    use crate::server::encoding::Encoding;
     // 按标记申请且不硬塞客户端不支持的编码。
     assert_eq!(
         Encoding::Br.accept_value(true, true, true, true),

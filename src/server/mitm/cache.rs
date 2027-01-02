@@ -2,7 +2,7 @@
 
 use super::packet::Packet;
 use crate::robot::h2client::BoxBody;
-use crate::encoding::Encoding;
+use crate::server::encoding::Encoding;
 use crate::base::{lock, LogFn};
 use bytes::Bytes;
 use futures_util::Stream;
@@ -373,7 +373,7 @@ async fn pull_asset(
     route: &crate::resolver::RouteInfo,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _fresh) = crate::pool::get_or_build(host, route, log)
+    let (up, _fresh) = crate::server::pool::get_or_build(host, route, log)
         .await
         .map_err(|e| format!("取通道失败: {e}"))?;
     if host == "viewscreen.githubusercontent.com" {

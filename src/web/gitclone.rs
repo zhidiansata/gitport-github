@@ -293,5 +293,5 @@ pub fn kill_on_exit() {
 }
 
 #[cfg(test)]
-#[path = "tests/gitclone.rs"]
+#[path = "../tests/gitclone.rs"]
 mod tests;

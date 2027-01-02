@@ -3,7 +3,7 @@
 
 use super::UpstreamInfo;
 use crate::base::LogFn;
-use crate::encoding::Encoding;
+use crate::server::encoding::Encoding;
 use crate::resolver::RouteInfo;
 use crate::robot::h2client::BoxBody;
 use bytes::Bytes;

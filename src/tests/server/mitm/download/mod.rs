@@ -18,7 +18,7 @@ fn cut_even_and_gaps() {
 /// 单任务闸门拒绝并发启动，复位后放行。
 #[tokio::test]
 async fn second_start_rejected_while_running() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     RUNNING.store(true, Ordering::SeqCst);

@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 /// 请求日志只留 4xx/5xx；遥测与库存命中任何状态都不打。
 #[test]
@@ -16,7 +16,7 @@ fn request_log_only_keeps_failures() {
 
 #[test]
 fn telemetry_paths_intercepted_only() {
-    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = crate::server::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     use crate::server::mitm::intent::{intent_of, Intent};
     crate::server::mitm::intent::intent_tests::install_fixture();
     let is_telemetry = |host: &str, path: &str| intent_of(host, path) == Some(Intent::Intercept);
@@ -134,7 +134,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
         .body(h2client::empty_body())
         .unwrap();
     let alias = codeload_alias_host("github.com", req.uri().path()).unwrap();
-    let out = upstream::upstream_request(&req, alias, crate::encoding::Encoding::Any).unwrap();
+    let out = upstream::upstream_request(&req, alias, crate::server::encoding::Encoding::Any).unwrap();
     assert_eq!(
         out.uri().to_string(),
         "https://codeload.github.com/zhidian-cmd/gitport-github/zip/refs/heads/main"
@@ -144,7 +144,7 @@ fn codeload_alias_rewrites_host_keeps_path() {
 /// 入口一次性装好路由身份、压缩标记与改写后的上游请求。
 #[test]
 fn prepare_upstream_builds_route_mark_and_encoding() {
-    let _g = crate::pool::TEST_LOCK
+    let _g = crate::server::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::resolver::install_seed_routes();
@@ -160,7 +160,7 @@ fn prepare_upstream_builds_route_mark_and_encoding() {
     let (route, enc, out) = prepare_upstream(&req, "github.com").unwrap();
     assert_eq!(route.key, "github.com");
     assert!(!route.content, "主站是会话域");
-    assert_eq!(enc, crate::encoding::Encoding::Gzip, "入口读出现有压缩标记");
+    assert_eq!(enc, crate::server::encoding::Encoding::Gzip, "入口读出现有压缩标记");
     assert_eq!(out.uri().to_string(), "https://github.com/org/repo?tab=1");
     assert_eq!(
         out.headers().get("accept-encoding").unwrap(),
@@ -177,7 +177,7 @@ fn prepare_upstream_builds_route_mark_and_encoding() {
     let (route2, enc2, out2) =
         prepare_upstream(&req2, "raw.githubusercontent.com").unwrap();
     assert!(route2.content, "raw 是内容域");
-    assert_eq!(enc2, crate::encoding::Encoding::Any);
+    assert_eq!(enc2, crate::server::encoding::Encoding::Any);
     assert!(out2.headers().get("accept-encoding").is_none());
     assert_eq!(out2.method(), http::Method::HEAD);
 

@@ -1,7 +1,7 @@
 //! MITM 代理主体：本地终结 TLS 并转发请求，分诊由 switchboard 负责。
 use super::upstream;
 use crate::robot::h2client::{self, BoxBody, Incoming};
-use crate::certgen::Authority;
+use crate::server::cert::Authority;
 use crate::base;
 use crate::base::LogFn;
 use bytes::Bytes;
@@ -46,7 +46,7 @@ pub async fn handle_connect_mitm<S>(
         return;
     }
     // 调用侧已由 mitm_scope 过滤。
-    let acceptor = crate::certgen::tls_acceptor_of(srv.authority.as_ref().expect("mitm_scope 已确认 authority"));
+    let acceptor = crate::server::cert::tls_acceptor_of(srv.authority.as_ref().expect("mitm_scope 已确认 authority"));
     let accept = tokio::time::timeout(
         Duration::from_secs(15),
         tokio_boring::accept(&acceptor, client),
@@ -110,7 +110,7 @@ pub(super) fn prepare_upstream<B>(
 ) -> Result<
     (
         crate::resolver::RouteInfo,
-        crate::encoding::Encoding,
+        crate::server::encoding::Encoding,
         hyper::Request<BoxBody>,
     ),
     String,
@@ -299,23 +299,23 @@ async fn stream_passthrough(
     let t0 = Instant::now();
     let mut body = Some(body);
     let (fut, send, guard, up) = 'conn: {
-        let cached = crate::pool::cached_for_host(host);
+        let cached = crate::server::pool::cached_for_host(host);
         if let Some(up) = cached {
             match h2client::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::drop_h2_id(up.id);
+                    crate::server::pool::drop_h2_id(up.id);
                     crate::robot::mark_ip_bad(&packet.route, &up.ip);
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
         }
         // 缓存腿开流失败必须全新拨号。
-        match crate::pool::get_or_build(host, &packet.route, log).await {
+        match crate::server::pool::get_or_build(host, &packet.route, log).await {
             Ok((up, _)) => match h2client::h2_open_stream(&up, Some(&up.inflight), out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::drop_h2_id(up.id);
+                    crate::server::pool::drop_h2_id(up.id);
                     crate::robot::mark_ip_bad(&packet.route, &up.ip);
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
