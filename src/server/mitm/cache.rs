@@ -1,6 +1,6 @@
 //! 资产磁盘缓存与交付监测：按 URL 哈希读写单文件，浏览器未收到才落盘。
 
-use super::packet::Packet;
+use super::Packet;
 use crate::robot::h2client::BoxBody;
 use crate::server::encoding::Encoding;
 use crate::base::{lock, LogFn};

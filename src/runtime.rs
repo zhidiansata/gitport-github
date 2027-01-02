@@ -1,9 +1,10 @@
-//! 运行态缓存：`.cache/runtime.json`，装串发游标与域名压缩能力两张表。
-//! 每次变化立即把两张表一起原子写回，任一写盘都保留另一边。
+//! 运行态缓存：`.cache/cursors.json` 装串发游标，`.cache/encoding.json` 装域名压缩能力。
+//! 两张表启动装进内存常驻；改动只更新内存并标记待写，静置 1 秒后一次写盘，退出时补写。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use crate::base::lock;
 use crate::server::encoding::Encoding;
@@ -33,11 +34,34 @@ impl Default for RuntimeState {
 
 /// 运行态缓存，启动装载一次后常驻内存。
 static STATE: Mutex<Option<RuntimeState>> = Mutex::new(None);
-/// 数据目录（程序目录），运行缓存文件位于其下 `.cache/runtime.json`。
+/// 数据目录（程序目录），缓存文件位于其下 `.cache`。
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn runtime_path(dir: &Path) -> PathBuf {
-    dir.join(".cache").join("runtime.json")
+/// 待写盘状态：与写盘共用同一把锁，写盘持锁即与退出补写串行，防旧快照覆写。
+struct SaveWait {
+    dirty_cursors: bool,
+    dirty_encoding: bool,
+    deadline: Option<Instant>,
+}
+static SAVE_WAIT: Mutex<SaveWait> = Mutex::new(SaveWait {
+    dirty_cursors: false,
+    dirty_encoding: false,
+    deadline: None,
+});
+static SAVE_CV: Condvar = Condvar::new();
+static SAVE_WORKER: Once = Once::new();
+const SAVE_IDLE: Duration = Duration::from_secs(1);
+
+fn cache_dir(dir: &Path) -> PathBuf {
+    dir.join(".cache")
+}
+
+fn cursors_path(dir: &Path) -> PathBuf {
+    cache_dir(dir).join("cursors.json")
+}
+
+fn encoding_path(dir: &Path) -> PathBuf {
+    cache_dir(dir).join("encoding.json")
 }
 
 #[cfg(test)]
@@ -80,41 +104,42 @@ pub(crate) fn parse_entry(raw: &str) -> Option<CursorEntry> {
     })
 }
 
-/// 解析运行缓存正文：根必须是 JSON 对象，两块存在时必须是字符串值对象。
-fn parse_runtime_file(raw: &str) -> Result<RuntimeState, String> {
+/// 解析游标表：根必须是 JSON 对象，值必须是字符串。
+fn parse_cursor_file(raw: &str) -> Result<HashMap<String, CursorEntry>, String> {
     let root: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
     let obj = root
         .as_object()
         .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
-    let mut out = RuntimeState::default();
-    if let Some(v) = obj.get("cursors") {
-        let cursors = v
-            .as_object()
-            .ok_or_else(|| "cursors 必须是 JSON 对象".to_string())?;
-        for (key, val) in cursors {
-            let value = val
-                .as_str()
-                .ok_or_else(|| format!("游标值类型不合法({key}): 必须是字符串"))?;
-            if let Some(entry) = parse_entry(value) {
-                if !key.is_empty() {
-                    out.cursors.insert(key.clone(), entry);
-                }
-            }
+    let mut out = HashMap::new();
+    for (key, val) in obj {
+        let value = val
+            .as_str()
+            .ok_or_else(|| format!("游标值类型不合法({key}): 必须是字符串"))?;
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(entry) = parse_entry(value) {
+            out.insert(key.clone(), entry);
         }
     }
-    if let Some(v) = obj.get("encoding") {
-        let encoding = v
-            .as_object()
-            .ok_or_else(|| "encoding 必须是 JSON 对象".to_string())?;
-        for (key, val) in encoding {
-            let value = val
-                .as_str()
-                .ok_or_else(|| format!("压缩值类型不合法({key}): 必须是字符串"))?;
-            if !key.is_empty() {
-                out.encoding
-                    .insert(key.to_ascii_lowercase(), value.to_string());
-            }
+    Ok(out)
+}
+
+/// 解析压缩表：根必须是 JSON 对象，值必须是字符串。
+fn parse_encoding_file(raw: &str) -> Result<HashMap<String, String>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "根必须是 JSON 对象".to_string())?;
+    let mut out = HashMap::new();
+    for (key, val) in obj {
+        let value = val
+            .as_str()
+            .ok_or_else(|| format!("压缩值类型不合法({key}): 必须是字符串"))?;
+        if !key.is_empty() {
+            out.insert(key.to_ascii_lowercase(), value.to_string());
         }
     }
     Ok(out)
@@ -142,74 +167,151 @@ fn canonicalize(
         .collect()
 }
 
-fn push_section(out: &mut String, name: &str, pairs: &[(String, String)], last: bool) {
-    out.push_str(&format!("  \"{name}\": "));
-    if pairs.is_empty() {
-        out.push_str("{}");
-    } else {
-        out.push_str("{\n");
-        for (i, (k, v)) in pairs.iter().enumerate() {
-            if i > 0 {
-                out.push_str(",\n");
-            }
-            let ks = serde_json::to_string(k).expect("JSON 序列化不会失败");
-            let vs = serde_json::to_string(v).expect("JSON 序列化不会失败");
-            out.push_str(&format!("    {ks}: {vs}"));
+fn render_object(rows: &[(String, String)]) -> String {
+    if rows.is_empty() {
+        return "{}\n".to_string();
+    }
+    let mut out = String::from("{\n");
+    for (i, (k, v)) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
         }
-        out.push_str("\n  }");
+        let ks = serde_json::to_string(k).expect("JSON 序列化不会失败");
+        let vs = serde_json::to_string(v).expect("JSON 序列化不会失败");
+        out.push_str(&format!("  {ks}: {vs}"));
     }
-    if !last {
-        out.push(',');
-    }
-    out.push('\n');
+    out.push_str("\n}\n");
+    out
 }
 
-fn render_runtime(st: &RuntimeState) -> String {
+fn render_cursors(st: &RuntimeState) -> String {
     let keys = crate::resolver::cursor_keys();
-    let cursor_rows: Vec<(String, String)> = canonicalize(st.cursors.clone(), &keys)
+    let rows: Vec<(String, String)> = canonicalize(st.cursors.clone(), &keys)
         .into_iter()
         .map(|(k, e)| (k, encode_entry(&e)))
         .collect();
-    let mut enc_rows: Vec<(String, String)> = st
+    render_object(&rows)
+}
+
+fn render_encoding(st: &RuntimeState) -> String {
+    let mut rows: Vec<(String, String)> = st
         .encoding
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    enc_rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::from("{\n");
-    push_section(&mut out, "cursors", &cursor_rows, false);
-    push_section(&mut out, "encoding", &enc_rows, true);
-    out.push_str("}\n");
-    out
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    render_object(&rows)
 }
 
-fn persist_state(st: &RuntimeState) {
+fn write_cache_file(dir: &Path, path: &Path, data: &str, name: &str) {
+    if let Err(e) = std::fs::create_dir_all(cache_dir(dir)) {
+        crate::logger::crash(&format!("[运行缓存] 建目录失败: {e}"));
+        return;
+    }
+    if let Err(e) = crate::base::write_atomic(path, data.as_bytes()) {
+        crate::logger::crash(&format!("[运行缓存] {name} 写盘失败: {e}"));
+    }
+}
+
+/// 写盘：调用方须持有保存锁；只写标记为脏的表，持表锁写完防旧快照覆写。
+fn flush_dirty(cursors: bool, encoding: bool) {
+    if !cursors && !encoding {
+        return;
+    }
     let Some(dir) = lock(&DIR).clone() else {
         return;
     };
-    let data = render_runtime(st);
-    let path = runtime_path(&dir);
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            crate::logger::crash(&format!("[运行缓存] 建目录失败: {e}"));
-            return;
-        }
+    let g = lock(&STATE);
+    let Some(st) = g.as_ref() else {
+        return;
+    };
+    if cursors {
+        let data = render_cursors(st);
+        write_cache_file(&dir, &cursors_path(&dir), &data, "cursors.json");
     }
-    if let Err(e) = crate::base::write_atomic(&path, data.as_bytes()) {
-        crate::logger::crash(&format!("[运行缓存] runtime.json 写盘失败: {e}"));
+    if encoding {
+        let data = render_encoding(st);
+        write_cache_file(&dir, &encoding_path(&dir), &data, "encoding.json");
     }
 }
 
-/// 启动时装载运行缓存；文件不存在则两张表都空着，不先写空文件。
+/// 请求写盘：改动只标记待写，静置 1 秒无新改动后一次写出。
+fn schedule_save(cursors: bool, encoding: bool) {
+    SAVE_WORKER.call_once(|| {
+        std::thread::Builder::new()
+            .name("runtime-save".to_string())
+            .spawn(save_worker_loop)
+            .expect("运行缓存写盘线程创建失败");
+    });
+    let mut st = lock(&SAVE_WAIT);
+    st.dirty_cursors |= cursors;
+    st.dirty_encoding |= encoding;
+    st.deadline = Some(Instant::now() + SAVE_IDLE);
+    SAVE_CV.notify_one();
+}
+
+fn save_worker_loop() {
+    let mut st = lock(&SAVE_WAIT);
+    loop {
+        // 等「有改动且静置满 1 秒」；期间新请求推迟 deadline，合批落盘。
+        while !(st.dirty_cursors || st.dirty_encoding)
+            || st.deadline.is_some_and(|d| Instant::now() < d)
+        {
+            if !(st.dirty_cursors || st.dirty_encoding) {
+                st = SAVE_CV.wait(st).unwrap_or_else(|p| p.into_inner());
+            } else {
+                let left = st
+                    .deadline
+                    .map(|d| d.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::ZERO);
+                st = SAVE_CV
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+        }
+        let cursors = st.dirty_cursors;
+        let encoding = st.dirty_encoding;
+        st.dirty_cursors = false;
+        st.dirty_encoding = false;
+        st.deadline = None;
+        flush_dirty(cursors, encoding);
+    }
+}
+
+/// 退出前补写未落盘改动。
+pub fn flush() {
+    let mut st = lock(&SAVE_WAIT);
+    let cursors = st.dirty_cursors;
+    let encoding = st.dirty_encoding;
+    st.dirty_cursors = false;
+    st.dirty_encoding = false;
+    st.deadline = None;
+    flush_dirty(cursors, encoding);
+}
+
+/// 启动时装载运行缓存；两个文件各自不存在则对应表空着，不先写空文件。
 pub fn init(data_dir: &Path) -> Result<(), String> {
+    let mut save = lock(&SAVE_WAIT);
+    save.dirty_cursors = false;
+    save.dirty_encoding = false;
+    save.deadline = None;
+    SAVE_CV.notify_one();
     *lock(&DIR) = Some(data_dir.to_path_buf());
-    let path = runtime_path(data_dir);
-    let mut st = if path.exists() {
-        let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取失败({e})"))?;
-        parse_runtime_file(&raw)?
-    } else {
-        RuntimeState::default()
-    };
+    let mut st = RuntimeState::default();
+    let cp = cursors_path(data_dir);
+    if cp.exists() {
+        let raw = std::fs::read_to_string(&cp)
+            .map_err(|e| format!(".cache\\cursors.json 读取失败({e})"))?;
+        st.cursors = parse_cursor_file(&raw).map_err(|e| format!(".cache\\cursors.json: {e}"))?;
+    }
+    let ep = encoding_path(data_dir);
+    if ep.exists() {
+        let raw = std::fs::read_to_string(&ep)
+            .map_err(|e| format!(".cache\\encoding.json 读取失败({e})"))?;
+        st.encoding =
+            parse_encoding_file(&raw).map_err(|e| format!(".cache\\encoding.json: {e}"))?;
+    }
     let keys = crate::resolver::cursor_keys();
     let rows = canonicalize(st.cursors, &keys);
     st.cursors = rows.into_iter().collect();
@@ -248,20 +350,27 @@ pub(crate) fn cursor_for(route_key: &str) -> Option<CursorEntry> {
         .cloned()
 }
 
-/// 提交游标并落盘（连同压缩能力表一起写）。
+/// 提交游标到内存并标记待写游标文件。
 pub(crate) fn cursor_commit(route_key: &str, entry: &CursorEntry) {
-    let mut g = lock(&STATE);
-    let Some(st) = g.as_mut() else { return };
-    st.cursors.insert(route_key.to_string(), entry.clone());
-    persist_state(st);
+    {
+        let mut g = lock(&STATE);
+        let Some(st) = g.as_mut() else { return };
+        st.cursors.insert(route_key.to_string(), entry.clone());
+    }
+    schedule_save(true, false);
 }
 
-/// 删除指定路由键游标（连 ECH 记录）并落盘；不存在则不动。
+/// 删除指定路由键游标（连 ECH 记录）并标记待写游标文件；不存在则不动。
 pub(crate) fn cursor_remove(route_key: &str) {
-    let mut g = lock(&STATE);
-    let Some(st) = g.as_mut() else { return };
-    if st.cursors.remove(route_key).is_some() {
-        persist_state(st);
+    let removed = {
+        let mut g = lock(&STATE);
+        match g.as_mut() {
+            Some(st) => st.cursors.remove(route_key).is_some(),
+            None => false,
+        }
+    };
+    if removed {
+        schedule_save(true, false);
     }
 }
 
@@ -270,12 +379,20 @@ pub fn cursor_clear_key(route_key: &str) {
     cursor_remove(route_key);
 }
 
-/// 清空内存游标并落盘，压缩能力表原样保留（测速收尾调用）。
+/// 清空内存游标并标记待写游标文件，压缩能力表与文件原样保留（测速收尾调用）。
 pub fn clear_cursors() {
-    let mut g = lock(&STATE);
-    if let Some(st) = g.as_mut() {
-        st.cursors.clear();
-        persist_state(st);
+    let cleared = {
+        let mut g = lock(&STATE);
+        match g.as_mut() {
+            Some(st) => {
+                st.cursors.clear();
+                true
+            }
+            None => false,
+        }
+    };
+    if cleared {
+        schedule_save(true, false);
     }
 }
 
@@ -289,21 +406,23 @@ pub(crate) fn encoding_of(host: &str) -> Encoding {
         .unwrap_or(Encoding::Any)
 }
 
-/// 首次得出压缩结论时记表并落盘（连同游标表一起写），已有结论不覆盖。
+/// 首次得出压缩结论时记表并标记待写压缩文件，已有结论不覆盖。
 pub(crate) fn note_encoding(host: &str, enc: Encoding) -> bool {
     let Some(value) = enc.code() else {
         return false;
     };
     let h = host.to_ascii_lowercase();
-    let mut g = lock(&STATE);
-    let Some(st) = g.as_mut() else {
-        return false;
-    };
-    if st.encoding.contains_key(&h) {
-        return false;
+    {
+        let mut g = lock(&STATE);
+        let Some(st) = g.as_mut() else {
+            return false;
+        };
+        if st.encoding.contains_key(&h) {
+            return false;
+        }
+        st.encoding.insert(h, value.to_string());
     }
-    st.encoding.insert(h, value.to_string());
-    persist_state(st);
+    schedule_save(false, true);
     true
 }
 
@@ -322,6 +441,11 @@ pub(crate) fn cursor_entry_of(route_key: &str) -> Option<CursorEntry> {
 /// 测试专用：设置数据目录和内存游标（不主动写盘）。
 #[cfg(test)]
 pub(crate) fn install_test(data_dir: &Path, marks: &[(String, String)]) {
+    let mut save = lock(&SAVE_WAIT);
+    save.dirty_cursors = false;
+    save.dirty_encoding = false;
+    save.deadline = None;
+    SAVE_CV.notify_one();
     *lock(&DIR) = Some(data_dir.to_path_buf());
     let keys: std::collections::HashSet<String> =
         crate::resolver::cursor_keys().into_iter().collect();

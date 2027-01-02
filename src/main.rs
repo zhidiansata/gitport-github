@@ -28,6 +28,7 @@ fn main() {
     if crashed.is_err() {
         let _ = settings::sysproxy::remove_system_proxy();
         crate::web::gitclone::kill_on_exit();
+        crate::runtime::flush();
     }
 }
 
@@ -94,7 +95,7 @@ fn run() {
     }
     crate::server::mitm::intent::install_rows(crate::resolver::intent_rows());
     if let Err(e) = crate::runtime::init(&exe_dir) {
-        fail_startup(headless, ".cache\\runtime.json", &e);
+        fail_startup(headless, "运行缓存", &e);
     }
     if let Err(e) = settings::heal_on_start() {
         fail_startup(headless, "settings.json", &e);
@@ -178,6 +179,7 @@ fn run() {
         // 系统代理还原失败必须留痕。
         let _ = settings::sysproxy::remove_system_proxy();
         crate::web::gitclone::kill_on_exit();
+        crate::runtime::flush();
         let rt = rt.clone();
         std::thread::spawn(move || {
             server::stop_proxy(&rt);

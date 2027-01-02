@@ -257,7 +257,7 @@ fn invalid_rows_are_rejected() {
     assert!(!bad("*.x.com"), "子域键必须接受");
 }
 
-/// 测速目标只给纯 IP：跳过 ECH、全内容域与空 IP，去重且不丢正常节点。
+/// 测速目标只给纯 IP：跳过 ECH、全内容域与空 IP，不丢正常节点。
 #[test]
 fn probe_targets_are_pure_ips_with_skip_rules() {
     let _g = crate::server::pool::TEST_LOCK
@@ -272,7 +272,6 @@ fn probe_targets_are_pure_ips_with_skip_rules() {
             node(r#"{"ip":"2.2.2.2","hosts":["github.com"],"ech":"ech.example"}"#),
             node(r#"{"ip":"3.3.3.3","hosts":["raw.githubusercontent.com"]}"#),
             node(r#"{"ip":"4.4.4.4","hosts":["github.com","raw.githubusercontent.com"]}"#),
-            node(r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#),
             node(r#"{"ip":"","hosts":["github.com"]}"#),
         ],
         vec!["raw.githubusercontent.com".to_string()],
@@ -325,23 +324,6 @@ fn build_node_keeps_non_single_ip_verbatim() {
     for ip in ["1.2.3.4", "1.2.3.9-7", "1.2.3.0-999", "999.1.1.1"] {
         assert_eq!(crate::resolver::build_node(spec(ip)).ip, ip);
     }
-}
-
-/// dial_targets 按路由键汇总候选 IP。
-#[test]
-fn dial_targets_dedup() {
-    let _g = crate::server::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[
-        r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
-        r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
-        r#"{"ip":"2.2.2.2","hosts":["github.com"]}"#,
-    ]);
-    let t = dial_targets_raw("github.com").expect("应命中");
-    assert_eq!(t.len(), 2, "同 IP 去重");
-    assert_eq!(t[0].ip, "1.1.1.1");
-    assert_eq!(t[1].ip, "2.2.2.2");
 }
 
 /// 表外域名返回 None。

@@ -1,6 +1,6 @@
 //! 总机：URL 级分诊入口，分流下载、缓存或直连；只读请求包。
 
-use super::packet::Packet;
+use super::Packet;
 use super::super::upstream::{self, REQUEST_BUDGET};
 use crate::robot::h2client::{self, empty_body, BoxBody};
 use super::{cache, gh_defuse, mitm_unavailable};

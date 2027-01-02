@@ -370,11 +370,12 @@ fn cursor_park_is_memory_only_and_freezes_order() {
         file_before,
         "游标驻留不写 routes.json"
     );
-    let cursor_file = dir.join(".cache").join("runtime.json");
+    crate::runtime::flush();
+    let cursor_file = dir.join(".cache").join("cursors.json");
     let saved = std::fs::read_to_string(&cursor_file).unwrap();
     assert!(
         saved.contains(&format!("\"{key}\": \"{target}\"")),
-        "游标应落盘 .cache/runtime.json: {saved}"
+        "游标应落盘 .cache/cursors.json: {saved}"
     );
     assert_eq!(
         cursor_of(&key).as_deref(),
@@ -512,7 +513,8 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         Some("127.0.0.2"),
         "成功必须驻留新游标(下次从它起步)"
     );
-    let saved = std::fs::read_to_string(dir.join(".cache").join("runtime.json")).unwrap();
+    crate::runtime::flush();
+    let saved = std::fs::read_to_string(dir.join(".cache").join("cursors.json")).unwrap();
     assert!(
         saved.contains("\"github.com\": \"127.0.0.2\""),
         "新游标应落盘: {saved}"
@@ -570,7 +572,7 @@ async fn content_domain_serial_dial_never_touches_cursor() {
         "内容域不记游标"
     );
     assert!(
-        !dir.join(".cache").join("runtime.json").exists(),
+        !dir.join(".cache").join("cursors.json").exists(),
         "内容域成功不写游标文件"
     );
     crate::robot::hands::set_dial_port(0);

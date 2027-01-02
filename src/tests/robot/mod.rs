@@ -77,7 +77,7 @@ fn cursor_keeps_ech_name_from_resolver() {
         "表外 IP 取不到 ech"
     );
 
-    // 经机器人回执记游标：IP 与 ECH 名一起进内存与 `.cache/runtime.json`。
+    // 经机器人回执记游标：IP 与 ECH 名一起进内存与 `.cache/cursors.json`。
     let dir = std::env::temp_dir().join(format!(
         "gitport_cursor_ech_{}",
         std::process::id()
@@ -87,10 +87,11 @@ fn cursor_keeps_ech_name_from_resolver() {
     crate::robot::cursor_install_test(&dir, &[]);
     let route = crate::resolver::route_info("www.pixiv.net").expect("会话域");
     crate::robot::cursor_note(&route, "172.64.145.17");
+    crate::runtime::flush();
     let entry = crate::robot::cursor_entry_of(&route.key).expect("应记游标");
     assert_eq!(entry.ip, "172.64.145.17");
     assert_eq!(entry.ech.as_deref(), Some("cloudflare-ech.com"));
-    let saved = std::fs::read_to_string(dir.join(".cache").join("runtime.json")).unwrap();
+    let saved = std::fs::read_to_string(dir.join(".cache").join("cursors.json")).unwrap();
     assert!(
         saved.contains("\"www.pixiv.net\": \"172.64.145.17|ech:cloudflare-ech.com\""),
         "游标文件应写 IP|ech:铺域名: {saved}"

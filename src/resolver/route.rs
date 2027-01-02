@@ -361,21 +361,14 @@ pub fn route_info(host: &str) -> Option<RouteInfo> {
     })
 }
 
-/// 展开并去重节点 IP。
+/// 展开节点 IP。
 fn collect_nodes<'a>(it: impl Iterator<Item = &'a IpNode>) -> Vec<NodeIp> {
-    let mut out: Vec<NodeIp> = Vec::new();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for node in it {
-        if !seen.insert(node.ip.as_str()) {
-            continue;
-        }
-        out.push(NodeIp {
-            ip: node.ip.clone(),
-            latency: node.latency.load(Ordering::Relaxed),
-            ech: node.ech.clone(),
-        });
-    }
-    out
+    it.map(|node| NodeIp {
+        ip: node.ip.clone(),
+        latency: node.latency.load(Ordering::Relaxed),
+        ech: node.ech.clone(),
+    })
+    .collect()
 }
 
 /// 原始顺序的候选（未排序、带延迟），仅内部与测试用。
@@ -414,17 +407,13 @@ pub fn candidates(host: &str) -> Option<Vec<Candidate>> {
     )
 }
 
-/// 路由键下的候选数量（去重 IP）。
+/// 路由键下的节点数量。
 pub fn route_ip_count(route_key: &str) -> usize {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
         return 0;
     };
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for &ni in t.host_index.get(route_key).into_iter().flatten() {
-        seen.insert(t.nodes[ni].ip.as_str());
-    }
-    seen.len()
+    t.host_index.get(route_key).map_or(0, Vec::len)
 }
 
 /// 路由键下某 IP 的 ECH 名，静态查表。
@@ -479,7 +468,7 @@ pub fn apply_probe_results(results: &[(String, Option<u64>)]) {
     }
 }
 
-/// 测速目标：纯 IP 列表，跳过 ECH 节点与声明 host 全属内容域的节点，去重。
+/// 测速目标：纯 IP 列表，跳过 ECH 节点与声明 host 全属内容域的节点。
 pub fn probe_targets() -> Vec<String> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -491,7 +480,6 @@ pub fn probe_targets() -> Vec<String> {
         .filter(|r| r.content)
         .map(|r| r.key.clone())
         .collect();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for n in &topo.nodes {
         if n.ip.is_empty() || n.ech.is_some() {
@@ -504,9 +492,7 @@ pub fn probe_targets() -> Vec<String> {
         if all_content {
             continue;
         }
-        if seen.insert(n.ip.as_str()) {
-            out.push(n.ip.clone());
-        }
+        out.push(n.ip.clone());
     }
     out
 }
@@ -571,15 +557,9 @@ pub fn route_count() -> usize {
     lock(&TABLE).as_ref().map_or(0, |t| t.rows.len())
 }
 
-/// 去重后的具体 IP 总数。
+/// 表内节点总数即具体 IP 总数。
 pub fn ip_count() -> usize {
-    lock(&TABLE).as_ref().map_or(0, |t| {
-        t.nodes
-            .iter()
-            .map(|n| n.ip.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-    })
+    lock(&TABLE).as_ref().map_or(0, |t| t.nodes.len())
 }
 
 #[cfg(test)]

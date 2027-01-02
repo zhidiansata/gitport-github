@@ -1,5 +1,5 @@
 //! 分片拉取器：按 URL 拉取完整内容，纯拉取不查缓存、不落盘。
-use super::packet::Packet;
+use super::Packet;
 use crate::robot::h2client::{self, BoxBody};
 use crate::server::upstream;
 use crate::server::encoding::Encoding;

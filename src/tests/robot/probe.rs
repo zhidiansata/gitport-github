@@ -42,20 +42,20 @@ fn save_results_persists_latency_and_clears_cursor_file() {
 
     crate::resolver::set_latency("127.0.0.1", 77);
     save_results();
+    crate::runtime::flush();
 
     assert_eq!(
         crate::robot::cursor_of("github.com"),
         None,
         "测速收尾必须清掉内存游标"
     );
-    let saved_runtime = std::fs::read_to_string(dir.join(".cache").join("runtime.json")).unwrap();
-    let val: serde_json::Value = serde_json::from_str(&saved_runtime).unwrap();
-    assert_eq!(
-        val["cursors"],
-        serde_json::json!({}),
-        "测速收尾游标落盘为空"
+    let saved_cursors = std::fs::read_to_string(dir.join(".cache").join("cursors.json")).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&saved_cursors).unwrap();
+    assert_eq!(val, serde_json::json!({}), "测速收尾游标落盘为空");
+    assert!(
+        !dir.join(".cache").join("encoding.json").exists(),
+        "清游标不得创建压缩文件"
     );
-    assert_eq!(val["encoding"], serde_json::json!({}), "压缩表原样保留");
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("routes.json")).unwrap()).unwrap();
     let hit = saved["ips"]

@@ -114,7 +114,7 @@ pub(crate) fn infer_encoding(
     }
 }
 
-/// 首次得出压缩结论时写回 .cache/runtime.json。
+/// 首次得出压缩结论时写回 .cache/encoding.json。
 pub(crate) fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
     let got = headers.get("content-encoding").and_then(|v| v.to_str().ok());
     let Some(mark) = infer_encoding(sent, got) else {
@@ -122,7 +122,7 @@ pub(crate) fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap
     };
     if crate::runtime::note_encoding(host, mark) {
         (log)(&format!(
-            "[压缩] {host} 实测 {}, 已记入 .cache\\runtime.json",
+            "[压缩] {host} 实测 {}, 已记入 .cache\\encoding.json",
             got.unwrap_or("identity")
         ));
     }

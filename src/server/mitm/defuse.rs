@@ -1,5 +1,5 @@
 //! 嗅探 GitHub 风控页并通过换 IP 化解。
-use super::packet::Packet;
+use super::Packet;
 use super::switchboard::get_direct;
 use super::PeekRaw;
 use crate::robot::h2client::BoxBody;
